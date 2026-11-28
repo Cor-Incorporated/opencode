@@ -39,6 +39,21 @@ describe("packaged 2.x provider configuration", () => {
     })
   }
 
+  // Upstream's `cd` tool stores a session cwd that core resolves every bare path against while the `machines` flag
+  // is on (the default in local and dev builds), and under the same flag a machine-prefixed path names a file the
+  // guardrail reads as a plain file name. The plugin cannot follow either and judges a path at the session's
+  // Location, so a path could reach the plugin-owned `.opencode/guardrails` state unjudged (2026-11-28 reviews of
+  // the upstream sync). Both profiles deny the tool and switch the flag off; the launcher also sets `-machines` in
+  // OPENCODE_FLAGS, which a project config cannot shadow (machines-flag.test.ts). A denied tool is not offered to the
+  // model at all (measured on the 2.4.1 CLI: it reports that no cd tool exists).
+  for (const [name, config] of Object.entries({ managed, profile })) {
+    test(`${name}: the cd tool is denied and the machines flag is off, so a path is judged where core resolves it`, () => {
+      const typed = config as { permission: Record<string, unknown>; experimental: Record<string, unknown> }
+      expect(typed.permission.cd).toBe("deny")
+      expect(typed.experimental.machines).toBe(false)
+    })
+  }
+
   test("the admission policy loader rejects absent or malformed policies", () => {
     const dir = mkdtempSync(path.join(tmpdir(), "guardrail-policy-"))
     try {

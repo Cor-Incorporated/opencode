@@ -119,6 +119,19 @@ function extraPlugins() {
   process.env.OPENCODE_CONFIG_CONTENT = JSON.stringify({ ...current, plugins: [...plugins, ...dirs.filter((d) => !plugins.includes(d))] })
 }
 
+/**
+ * The `machines` flag (on by default in local and dev builds) lets a tool path name a machine and makes core follow
+ * a session cwd. The guardrail plugin judges a path at the session's Location and reads a machine-prefixed path as a
+ * plain file name, so under that flag a write could reach the plugin-owned runtime unjudged (2026-11-28 reviews of
+ * the upstream sync). The flag stays off for guarded sessions. OPENCODE_FLAGS is the one source a project config
+ * cannot shadow, and an explicit `machines` in the caller's own flags is left alone as their decision.
+ */
+function keepPathsLocal() {
+  const flags = process.env.OPENCODE_FLAGS ?? ""
+  if (/(^|,)\s*-?machines\s*(,|$)/.test(flags)) return
+  process.env.OPENCODE_FLAGS = ["-machines", flags].filter(Boolean).join(",")
+}
+
 const dir = path.resolve(here, "..", "profile")
 load(process.cwd())
 process.env.OPENCODE_CONFIG_DIR ||= dir
@@ -126,6 +139,7 @@ keepGlobalConfig()
 applyCorLocalDefaults()
 applyZaiAuthDefaults()
 extraPlugins()
+keepPathsLocal()
 
 const target = bin()
 const childEnv = { ...process.env }

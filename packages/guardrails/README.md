@@ -160,6 +160,8 @@ It respects an existing `OPENCODE_CONFIG_DIR` so project- or environment-specifi
 
 The packaged profile defaults to the `implement` agent. Review and release-readiness work should run through the packaged `/review`, `/ship`, and `/handoff` commands so the workflow stays read-only at the gate layer.
 
+**Working directory**: the `machines` flag stays off for guarded sessions and both profiles deny the `cd` tool (`permission.cd`). Under that flag (on by default in local and dev builds) core follows a session cwd set by `cd` and resolves a machine-prefixed path to the file it names, while the guardrail plugin cannot read that cwd, judges a path at the session's directory and reads such a path as a plain file name; after `cd ..`, or with a path such as `local:<location>/.opencode/guardrails/state.json`, a write would reach the plugin-owned state unjudged. `bin/opencode-guardrails` sets `-machines` in `OPENCODE_FLAGS` (a project config cannot shadow it; a caller that names `machines` in its own flags is left alone), both profiles also set `experimental.machines: false`, and a denied tool is not offered to the model at all. Agents change directory with a shell `workdir` or an absolute path instead (`profile/src/native-config.test.ts` and `profile/src/machines-flag.test.ts` pin both).
+
 Provider admission is packaged here. Standard work is admitted on `zai-coding-plan`, `openai`, and `deepseek`;
 OpenRouter remains available for multi-vendor routing and evaluation. Native `provider.use` policies enumerate the
 admitted providers. Model allowlists remain an independent request gate in `model-policy.json`. The `zai` platform

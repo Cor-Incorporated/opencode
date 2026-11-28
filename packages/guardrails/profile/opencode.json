@@ -45,6 +45,9 @@
     }
   ],
   "share": "disabled",
+  "experimental": {
+    "machines": false
+  },
   "formatter": {
     "prettier": {
       "command": ["npx", "prettier", "--write"],
@@ -197,6 +200,7 @@
     "task": "allow",
     "webfetch": "allow",
     "external_directory": "allow",
+    "cd": "deny",
     "bash": {
       "*": "ask",
       "node *": "allow",
