@@ -124,7 +124,9 @@ def priced(meta: dict) -> bool:
         if isinstance(node, dict):
             price = node.get("price")
             own = [price] if isinstance(price, (int, float)) and not isinstance(price, bool) else []
-            return own + [p for value in node.values() if isinstance(value, (dict, list)) for p in prices(value)]
+            # A multiplier's `price` scales a price; it is not one.
+            nested = [value for key, value in node.items() if key != "multipliers" and isinstance(value, (dict, list))]
+            return own + [found for value in nested for found in prices(value)]
         if isinstance(node, list):
             return [p for value in node for p in prices(value)]
         return []
@@ -377,6 +379,20 @@ def upstream_drift(snapshot: dict) -> list[str]:
                 f"committed snapshot (upstream has {len(models)}, snapshot has {len(snapshot.get(pid, {}))}): "
                 + ", ".join(missing[:8])
                 + (f" ... +{len(missing) - 8}" if len(missing) > 8 else "")
+                + " -- run --refresh-snapshot --apply"
+            )
+        # A price that changed without the id leaves the committed `priced` flag stale, and `paidMedia` with it.
+        reflagged = sorted(
+            mid
+            for mid, entry in models.items()
+            if mid in snapshot.get(pid, {}) and entry.get("priced") != snapshot[pid][mid].get("priced")
+        )
+        if reflagged:
+            problems.append(
+                f"{pid}: {len(reflagged)} models the bundled catalog prices differently from the committed "
+                f"snapshot ({DEFAULT_CATALOG.relative_to(ROOT)} has {len(models)}, snapshot has {len(snapshot.get(pid, {}))}): "
+                + ", ".join(reflagged[:8])
+                + (f" ... +{len(reflagged) - 8}" if len(reflagged) > 8 else "")
                 + " -- run --refresh-snapshot --apply"
             )
     return problems

@@ -136,8 +136,9 @@ describe("model whitelist stays consistent across its copies", () => {
   // or per second reads as cost 0. free() must still tell it from a free tier: `paidMedia` (and `paid` for the plan
   // providers) lists the billed ones. Billed here means the catalog's own text names a `price` above zero: read off the
   // raw snapshot, not through the sync script's `priced()`, so the two are checked against each other.
+  // (A multiplier's `price` scales a price, so `multipliers` is dropped before the text is read.)
   const billed = (cost: unknown) =>
-    JSON.stringify(cost ?? null)
+    JSON.stringify(cost ?? null, (key, value: unknown) => (key === "multipliers" ? undefined : value))
       .match(/"price":\s*\d+(?:\.\d+)?(?:e[+-]?\d+)?/gi)
       ?.some((price) => Number(price.split(":")[1]) > 0) ?? false
   const source = Bun.file(

@@ -150,13 +150,17 @@ export const MEDIA_TOOLS: Record<string, string> = {
 export type ModelRef = { providerID: string; id: string; variant?: string }
 
 /**
- * Every `providerID/modelID[#variant]` core writes for a catalog model: the model itself, then one per variant. A
- * permission request is matched on the whole string against these, which tells a model id that itself contains a `#`
- * from a variant (core's own Model.Ref.parse cannot).
+ * Every `providerID/modelID[#variant]` core writes for a catalog model of a type: the model itself, then one per
+ * variant (an image tool names a variant, a video tool never does). A permission request is matched on the whole
+ * string against these, which tells a model id that itself contains a `#` from a variant (core's own Model.Ref.parse
+ * cannot).
  */
-export function modelRefs(model: { providerID: string; id: string; variants?: readonly { id: string }[] }) {
+export function modelRefs(
+  model: { providerID: string; id: string; variants?: readonly { id: string }[] },
+  type: string,
+) {
   const base = `${model.providerID}/${model.id}`
-  return [base, ...(model.variants ?? []).map((variant) => `${base}#${variant.id}`)]
+  return [base, ...(type === "image" ? model.variants ?? [] : []).map((variant) => `${base}#${variant.id}`)]
 }
 
 /** The 1.x `server(input)` argument built from a 2.x ctx; `events` must be fed by `bridge` (shared store). */
@@ -386,37 +390,75 @@ export async function bridge(ctx: Ctx, hooks: V1Hooks, opts: { input: V1Input & 
       warn("permission.hook", "not offered by this CLI: generate_image and generate_video are not gated")
     } else {
       // What a media tool asks permission for, as core writes it: `providerID/modelID[#variant]` of the model it
-      // resolved. The catalog rows are matched on the whole string, and a request that is not exactly one model is
-      // refused rather than guessed. An automation asks whether a tool may be used at all with the pattern `*`
-      // (core automation/code.ts `authorize`): that names no model and is left as computed.
+      // resolved. The catalog rows of the type the tool picks from are matched on the whole string, and a request
+      // that is not exactly one model is refused rather than guessed.
       const named = async (e: any): Promise<{ model?: ModelRef; reason?: string }> => {
         const resource = String(e?.resources?.[0] ?? "")
-        const asked = `Guardrail policy blocked this action: ${e.action} asks for "${resource}"`
-        if (/[*?]/.test(resource)) return {}
-        const hits = (await catalogList()).filter((model: any) => MEDIA_TYPES.includes(model.type) && modelRefs(model).includes(resource))
+        // An automation asks whether a tool may be used at all with the pattern `*` (core automation/code.ts
+        // `authorize`); that names no model and is left as computed. Any other resource names one.
+        if (resource === "*") return {}
+        // Only the type the tool picks from: the same spelling can be an image variant and a video model.
+        const type = MEDIA_TOOLS[String(e?.action ?? "")]
+        const asked = `${e.action} asks for "${resource}"`
+        const hits = (await catalogList()).filter(
+          (model: any) => model.type === type && modelRefs(model, type).includes(resource),
+        )
         if (hits.length !== 1)
-          return { reason: `${asked}, which the model catalog does not list as one model, so provider policy cannot tell which model would run` }
+          return {
+            reason: `${asked}, which the model catalog does not list as one ${type} model, so provider policy cannot tell which model would run`,
+          }
         const [model] = hits
         const listed = `${model.providerID}/${model.id}`
-        // A provider's model config can map a public id to another provider model; the provider runs that one.
-        if (model.modelID !== undefined && model.modelID !== model.id)
-          return { reason: `Guardrail policy blocked this action: ${listed} is mapped to "${model.modelID}" by configuration, so provider policy cannot tell which model the provider would run` }
+        // A provider's model config can map a public id to another provider model: `modelID`, or the model the
+        // request body names (`body.model`, merged after the resolved model). The provider runs that one.
         const variant = resource.slice(listed.length).replace(/^#/, "")
+        const sent = [model, (model.variants ?? []).find((item: any) => item.id === variant)]
+          .flatMap((row: any) => [row?.modelID, row?.body?.model])
+          .filter((value: unknown) => typeof value === "string")
+        const other = sent.find((value: string) => value !== model.id)
+        if (other !== undefined)
+          return {
+            reason: `${listed} is mapped to "${other}" by configuration, so provider policy cannot tell which model the provider would run`,
+          }
         return { model: { providerID: model.providerID, id: model.id, ...(variant ? { variant } : {}) } }
       }
+      const admitHook = () => ADMITS.find((hook) => typeof hooks[hook] === "function")!
       // Why the 1.x gate refuses the model, or nothing. "model.admit" judges without counting a request that is not
       // made yet (the user may decline the permission, or a later check stop the call).
       const refused = async (e: any, model: ModelRef) => {
         try {
-          await judged({ sessionID: e?.sessionID, agent: e?.agent, model }, ADMITS.find((hook) => typeof hooks[hook] === "function")!)
+          await judged({ sessionID: e?.sessionID, agent: e?.agent, model }, admitHook())
         } catch (error) {
           return error instanceof Error ? error.message : String(error)
         }
       }
+      // A request that matched no single model is refused through the 1.x `model.refuse` where there is one, so that
+      // it leaves the same ledger row as a gate refusal.
+      const unmatched = async (e: any, reason: string) => {
+        const resource = String(e?.resources?.[0] ?? "")
+        const slash = resource.indexOf("/")
+        const spell = slash > 0
+          ? { providerID: resource.slice(0, slash), id: resource.slice(slash + 1) }
+          : { providerID: "", id: resource }
+        try {
+          await hooks["model.refuse"]?.(
+            { sessionID: e?.sessionID, agent: e?.agent, model: spell },
+            reason,
+            "permission.evaluate",
+          )
+        } catch (error) {
+          return error instanceof Error ? error.message : String(error)
+        }
+        return `Guardrail policy blocked this action: ${reason}`
+      }
       await ctx.permission.hook("evaluate", async (e: any) => {
         if (!Object.hasOwn(MEDIA_TOOLS, String(e?.action ?? ""))) return
         const { model, reason } = await named(e)
-        const refusal = model ? await refused(e, model) : reason
+        const refusal = model
+          ? await refused(e, model)
+          : reason === undefined
+            ? undefined
+            : await unmatched(e, reason)
         if (refusal === undefined) return
         e.effect = "deny"
         e.message = refusal // core hands the reason to the model as the error of the call

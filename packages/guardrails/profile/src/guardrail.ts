@@ -121,20 +121,25 @@ async function guardrailServer(input: GuardrailInput, opts?: Record<string, unkn
     }
   }
 
-  // The admission of one model request: the gate, and on a refusal the ledger row and the error. chat.params counts
-  // the request after it. A media tool's permission evaluation (v2/adapter.ts) is admitted here only: the request is
-  // not made yet, since the user may decline it or a later check stop the call.
-  const admit = async (item: ModelRequest) => {
-    const err = policyError ?? ctx.gate(item)
-    if (!err) return
+  // The refusal of one model request: the ledger row and the error. `block` names the 1.x hook that refused.
+  const refuse = async (item: ModelRequest, reason: string, block = "chat.params") => {
     await ctx.mark({
-      last_block: "chat.params",
+      last_block: block,
       last_provider: item.model.providerID,
       last_model: item.model.id,
       last_agent: item.agent,
-      last_reason: err,
+      last_reason: reason,
     })
-    throw new Error(`Guardrail policy blocked this action: ${err}`)
+    throw new Error(`Guardrail policy blocked this action: ${reason}`)
+  }
+
+  // The admission of one model request: the gate, and on a refusal the ledger row and the error. chat.params counts
+  // the request after it. A media tool's permission evaluation (v2/adapter.ts) is admitted here only: the request is
+  // not made yet, since the user may decline it or a later check stop the call. A request the adapter itself cannot
+  // match to a model is refused through `model.refuse`, so that it leaves the same ledger row.
+  const admit = async (item: ModelRequest) => {
+    const err = policyError ?? ctx.gate(item)
+    if (err) await refuse(item, err)
   }
 
   return {
@@ -659,6 +664,7 @@ async function guardrailServer(input: GuardrailInput, opts?: Record<string, unkn
       out.env.OPENCODE_GUARDRAIL_STATE = ctx.state
     },
     "model.admit": admit,
+    "model.refuse": refuse,
     "chat.params": async (
       item: ModelRequest,
       _out: {
