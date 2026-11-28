@@ -926,7 +926,7 @@ describe("F5 relative paths are judged at ctx.location.directory, not at the ser
 
   // PAIR: adapter.ts resolveIn restates where core puts a tool path. Pinned by string (core is not importable without
   // `bun install`, see .github/workflows/guardrails.yml); a core change to any of these turns this red.
-  test("PAIR: core resolves file, patch and shell workdir paths at location.directory (resolvePath, ~ and ~/ expanded)", () => {
+  test("PAIR: core resolves file, patch and shell workdir paths at the session working directory, the Location's directory unless cd moved it (resolvePath, ~ and ~/ expanded)", () => {
     const core = join(import.meta.dir, "..", "..", "..", "..", "core", "src")
     const src = (file: string) => readFileSync(join(core, file), "utf-8")
     expect(src("file-access.ts")).toContain(
@@ -934,8 +934,9 @@ describe("F5 relative paths are judged at ctx.location.directory, not at the ser
     )
     expect(src("file-access.ts")).toContain('normalized === "~"')
     expect(src("file-access.ts")).toContain('normalized.startsWith("~/")')
-    // A bare path is resolved against the session's working directory, which is the Location's directory unless an
-    // experimental session cwd is set (upstream #65445, #65633: one `place` for every caller of file access).
+    // A bare path is resolved against the session's working directory: the Location's directory unless the `cd` tool
+    // moved it under the `machines` flag (upstream #65445, #65633: one `place` for every caller of file access). The
+    // guardrail judges at the Location's directory, so both profiles deny `cd` (native-config.test.ts).
     expect(src("environment/environment.ts")).toContain(
       "const fallback = { absolute: location.directory, environment }",
     )

@@ -39,6 +39,17 @@ describe("packaged 2.x provider configuration", () => {
     })
   }
 
+  // Upstream's `cd` tool stores a session cwd that core resolves every bare path against while the `machines` flag
+  // is on (the default in local and dev builds). The guardrail plugin cannot read that cwd and judges a path at the
+  // session's Location, so after `cd ..` a path such as `<location>/.opencode/guardrails/state.json` would reach the
+  // plugin-owned state unjudged (2026-11-28 review of the upstream sync). Both profiles deny the tool; a denied tool
+  // is not offered to the model at all (measured on the 2.4.1 CLI: it reports that no cd tool exists).
+  for (const [name, config] of Object.entries({ managed, profile })) {
+    test(`${name}: the cd tool is denied, so a path is judged where core resolves it`, () => {
+      expect((config as { permission: Record<string, unknown> }).permission.cd).toBe("deny")
+    })
+  }
+
   test("the admission policy loader rejects absent or malformed policies", () => {
     const dir = mkdtempSync(path.join(tmpdir(), "guardrail-policy-"))
     try {

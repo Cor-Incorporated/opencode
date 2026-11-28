@@ -197,6 +197,7 @@
     "task": "allow",
     "webfetch": "allow",
     "external_directory": "allow",
+    "cd": "deny",
     "bash": {
       "*": "ask",
       "node *": "allow",
