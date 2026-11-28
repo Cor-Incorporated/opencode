@@ -106,6 +106,37 @@ async function guardrailServer(input: GuardrailInput, opts?: Record<string, unkn
   const worktreeBootstrapHandlers = createWorktreeBootstrapHandlers(ctx)
   let policyError: string | undefined
 
+  type ModelRequest = {
+    sessionID: string
+    agent: string
+    model: {
+      id: string
+      providerID: string
+      status: "alpha" | "beta" | "deprecated" | "active"
+      cost: {
+        input: number
+        output: number
+        cache: { read: number; write: number }
+      }
+    }
+  }
+
+  // The admission of one model request: the gate, and on a refusal the ledger row and the error. chat.params counts
+  // the request after it. A media tool's permission evaluation (v2/adapter.ts) is admitted here only: the request is
+  // not made yet, since the user may decline it or a later check stop the call.
+  const admit = async (item: ModelRequest) => {
+    const err = policyError ?? ctx.gate(item)
+    if (!err) return
+    await ctx.mark({
+      last_block: "chat.params",
+      last_provider: item.model.providerID,
+      last_model: item.model.id,
+      last_agent: item.agent,
+      last_reason: err,
+    })
+    throw new Error(`Guardrail policy blocked this action: ${err}`)
+  }
+
   return {
     config: async (cfg: GuardrailConfig) => {
       policyError = cfg.policyError
@@ -627,21 +658,9 @@ async function guardrailServer(input: GuardrailInput, opts?: Record<string, unkn
       out.env.OPENCODE_GUARDRAIL_ROOT = ctx.root
       out.env.OPENCODE_GUARDRAIL_STATE = ctx.state
     },
+    "model.admit": admit,
     "chat.params": async (
-      item: {
-        sessionID: string
-        agent: string
-        model: {
-          id: string
-          providerID: string
-          status: "alpha" | "beta" | "deprecated" | "active"
-          cost: {
-            input: number
-            output: number
-            cache: { read: number; write: number }
-          }
-        }
-      },
+      item: ModelRequest,
       _out: {
         temperature?: number
         topP?: number
@@ -650,17 +669,7 @@ async function guardrailServer(input: GuardrailInput, opts?: Record<string, unkn
         options: Record<string, unknown>
       },
     ) => {
-      const err = policyError ?? ctx.gate(item)
-      if (err) {
-        await ctx.mark({
-          last_block: "chat.params",
-          last_provider: item.model.providerID,
-          last_model: item.model.id,
-          last_agent: item.agent,
-          last_reason: err,
-        })
-        throw new Error(`Guardrail policy blocked this action: ${err}`)
-      }
+      await admit(item)
 
       const provider = str(item.model.providerID)
       const modelId = str(item.model.id)

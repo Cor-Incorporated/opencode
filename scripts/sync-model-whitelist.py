@@ -114,16 +114,22 @@ TOOL_TYPES = ("chat", "image", "video")
 
 
 def priced(meta: dict) -> bool:
-    """Whether the catalog asks a price above zero for the model, in any unit. A multiplier scales prices; it is not one."""
+    """Whether the catalog asks a price above zero for the model, whatever the unit.
 
-    def amounts(node) -> list[float]:
+    Only `price` values are prices: a `when` condition (`duration.gt: 120`) selects them and a multiplier scales them.
+    A model the catalog lists without a cost has none, and is not billed as far as the catalog says.
+    """
+
+    def prices(node) -> list[float]:
         if isinstance(node, dict):
-            return [n for key, value in node.items() if key != "multipliers" for n in amounts(value)]
+            price = node.get("price")
+            own = [price] if isinstance(price, (int, float)) and not isinstance(price, bool) else []
+            return own + [p for value in node.values() if isinstance(value, (dict, list)) for p in prices(value)]
         if isinstance(node, list):
-            return [n for value in node for n in amounts(value)]
-        return [node] if isinstance(node, (int, float)) and not isinstance(node, bool) else []
+            return [p for value in node for p in prices(value)]
+        return []
 
-    return any(amount > 0 for amount in amounts(meta.get("cost")))
+    return any(price > 0 for price in prices(meta.get("cost")))
 
 
 def usable(meta: dict) -> bool:
@@ -251,30 +257,37 @@ def set_literal(literal: str) -> dict[str, list[str]]:
     return out
 
 
-def write_set_literal(literal: str, additions: dict[str, list[str]]) -> None:
-    """Add ids into the `Set` entries of a literal, preserving every existing entry.
+def fill_set_literal(
+    text: str, literal: str, additions: dict[str, list[str]], replace: bool = False
+) -> str:
+    """The text with ids added into the `Set` entries of one literal, or with `replace` made equal to them.
 
-    The entry must already exist: filled, `new Set([...])`, or empty as prettier writes it, `new Set([])`.
-    An empty entry is looked for first, since the filled pattern would run on from it into the next entry.
+    Only the body of that literal is read, so an entry can never run on into the next one. An entry is `new Set([...])`
+    over several lines, on one line, or empty as prettier writes it, `new Set([])`; it is written back over several
+    lines, one id a line. Every entry must already exist.
     """
-    src = PATTERNS.read_text()
-    for pid, extra in additions.items():
-        if not extra:
+    head = re.search(r"export const " + re.escape(literal) + r"\b[^=]*=\s*\{", text)
+    if not head:
+        sys.exit(f"could not locate `export const {literal}` in {PATTERNS}")
+    start, end = head.end(), text.index("\n}", head.end())
+    body = text[start:end]
+    for pid, ids in additions.items():
+        if not ids and not replace:
             continue
         key = pid if re.fullmatch(r"\w+", pid) else f'"{pid}"'
-        head = r"(\n  " + re.escape(key) + r": new Set\(\[)"
-        hit = re.compile(head + r"\]\),").search(src)
-        have: list[str] = []
+        entry = re.compile(r"(\n  " + re.escape(key) + r": new Set\(\[)([^\]]*?)(\n  \]\),|\]\),)")
+        hit = entry.search(body)
         if not hit:
-            hit = re.compile(head + r"(.*?)(\n  \]\),)", re.S).search(src)
-            if not hit:
-                sys.exit(f"could not locate {literal} entry for {pid} in {PATTERNS}")
-            have = re.findall(r'"([^"]+)"', hit.group(2))
-        rendered = "".join(f'\n    "{mid}",' for mid in sorted(set(have) | set(extra)))
-        src = (
-            src[: hit.start()] + hit.group(1) + rendered + "\n  ])," + src[hit.end() :]
-        )
-    PATTERNS.write_text(src)
+            sys.exit(f"could not locate {literal} entry for {pid} in {PATTERNS}")
+        have = [] if replace else re.findall(r'"([^"]+)"', hit.group(2))
+        rendered = "".join(f'\n    "{mid}",' for mid in sorted(set(have) | set(ids)))
+        body = body[: hit.start()] + hit.group(1) + rendered + "\n  ])," + body[hit.end() :]
+    return text[:start] + body + text[end:]
+
+
+def write_set_literal(literal: str, additions: dict[str, list[str]], replace: bool = False) -> None:
+    """fill_set_literal on guardrail-patterns.ts, written back."""
+    PATTERNS.write_text(fill_set_literal(PATTERNS.read_text(), literal, additions, replace))
 
 
 def whitelists(path: Path) -> dict[str, list[str]]:
@@ -330,17 +343,22 @@ def check(snapshot: dict) -> list[str]:
                 )
         else:
             # A billed image or video model reads as cost 0 when it has no per-token text prices (MEDIA_TYPES).
-            billed = {
-                mid
-                for mid, entry in snapshot.get(pid, {}).items()
-                if entry.get("priced")
-            }
-            unclassified = sorted(billed - set(paid_media.get(pid, [])))
-            if unclassified:
+            # `paidMedia` is derived from the catalog alone, so it is kept equal to it, not only filled.
+            billed = {mid for mid, entry in snapshot.get(pid, {}).items() if entry.get("priced")}
+            listed = set(paid_media.get(pid, []))
+            missing = sorted(billed - listed)
+            if missing:
                 problems.append(
-                    f"{pid}: {len(unclassified)} billed image or video models missing from `paidMedia`, "
+                    f"{pid}: {len(missing)} billed image or video models missing from `paidMedia`, "
                     "so a paid model would be refused as a free tier: "
-                    + ", ".join(unclassified[:8])
+                    + ", ".join(missing[:8])
+                )
+            stale = sorted(listed - billed)
+            if stale:
+                problems.append(
+                    f"{pid}: {len(stale)} models in `paidMedia` the catalog no longer prices, "
+                    "so a free model would be allowed: "
+                    + ", ".join(stale[:8])
                 )
     return problems
 
@@ -391,7 +409,7 @@ def apply(snapshot: dict) -> dict[str, int]:
     write_whitelists(MANAGED, merged)
     write_whitelists(PROFILE, merged)
     write_set_literal("paid", paid_add)
-    write_set_literal("paidMedia", media_add)
+    write_set_literal("paidMedia", media_add, replace=True)
     return added
 
 

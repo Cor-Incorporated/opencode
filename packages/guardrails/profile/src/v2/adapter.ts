@@ -123,6 +123,8 @@ export function toV2Input(tool: string, args: Record<string, unknown>, original:
 
 /** The catalog model types the media tools pick from. */
 const MEDIA_TYPES = ["image", "video"]
+/** The 1.x hooks that admit a model request: `model.admit` alone, or the whole of `chat.params` on an older factory. */
+const ADMITS = ["model.admit", "chat.params"]
 
 /**
  * Tools that send a model request of their own. Core runs them outside the session hooks the gate sits on
@@ -148,21 +150,13 @@ export const MEDIA_TOOLS: Record<string, string> = {
 export type ModelRef = { providerID: string; id: string; variant?: string }
 
 /**
- * `providerID/modelID[#variant]`, read the way core reads it (Model.Ref.parse in packages/schema/src/model.ts: the
- * provider ID ends at the first slash, the variant starts at the first `#` after it) and refused where core refuses
- * it: undefined when it names no provider or no model, or carries a `#` in the provider ID or in the variant. A model
- * id that itself contains a `#` cannot be told from a variant this way; the catalog has none.
+ * Every `providerID/modelID[#variant]` core writes for a catalog model: the model itself, then one per variant. A
+ * permission request is matched on the whole string against these, which tells a model id that itself contains a `#`
+ * from a variant (core's own Model.Ref.parse cannot).
  */
-export function parseModelRef(value: string): ModelRef | undefined {
-  const providerEnd = value.indexOf("/")
-  if (providerEnd <= 0) return undefined
-  const providerID = value.slice(0, providerEnd)
-  const variantStart = value.indexOf("#", providerEnd + 1)
-  const id = value.slice(providerEnd + 1, variantStart === -1 ? undefined : variantStart)
-  const variant = variantStart === -1 ? undefined : value.slice(variantStart + 1)
-  if (!id || providerID.includes("#") || (variant !== undefined && (!variant || variant.includes("#"))))
-    return undefined
-  return { providerID, id, ...(variant ? { variant } : {}) }
+export function modelRefs(model: { providerID: string; id: string; variants?: readonly { id: string }[] }) {
+  const base = `${model.providerID}/${model.id}`
+  return [base, ...(model.variants ?? []).map((variant) => `${base}#${variant.id}`)]
 }
 
 /** The 1.x `server(input)` argument built from a 2.x ctx; `events` must be fed by `bridge` (shared store). */
@@ -297,7 +291,7 @@ export async function bridge(ctx: Ctx, hooks: V1Hooks, opts: { input: V1Input & 
   //
   // The chat models are one read. The bridge that carries the admission policy also judges the media tools (below),
   // so it reads the image and video models too: core answers the chat models unless types are named.
-  const gateMedia = typeof hooks["chat.params"] === "function" && opts.config !== undefined
+  const gateMedia = ADMITS.some((hook) => typeof hooks[hook] === "function") && opts.config !== undefined
   const catalog: Record<"chat" | "media", Map<string, any>> = { chat: new Map(), media: new Map() }
   let catalogAt = 0
   let refresh: Promise<void> | undefined
@@ -335,12 +329,14 @@ export async function bridge(ctx: Ctx, hooks: V1Hooks, opts: { input: V1Input & 
     const key = `${providerID}/${id}`
     return catalog.chat.get(key) ?? catalog.media.get(key)
   }
-  const gate = async (e: any) => {
+  // The 1.x item for a model request: the Model.Ref a 2.x hook carries, with the status and cost the catalog holds
+  // for the model, handed to the 1.x hook that admits it.
+  const judged = async (e: any, hook: string) => {
     const ref = e?.model ?? {}
     const id = String(ref.id ?? ref.modelID ?? "")
     const info = await modelInfo(String(ref.providerID ?? ""), id)
     const cost = Array.isArray(info?.cost) ? info.cost[0] : info?.cost
-    await hooks["chat.params"](
+    await hooks[hook](
       {
         sessionID: e?.sessionID,
         agent: e?.agent,
@@ -358,6 +354,7 @@ export async function bridge(ctx: Ctx, hooks: V1Hooks, opts: { input: V1Input & 
       e.options ?? (e.options = {}),
     )
   }
+  const gate = (e: any) => judged(e, "chat.params")
 
   if (typeof hooks["chat.params"] === "function" || typeof hooks["experimental.chat.system.transform"] === "function") {
     await ctx.session.hook("context", async (e: any) => {
@@ -379,32 +376,51 @@ export async function bridge(ctx: Ctx, hooks: V1Hooks, opts: { input: V1Input & 
   if (typeof hooks["chat.params"] === "function") {
     // the 1.x gate ran on every model request; auxiliary 2.x requests have their own hooks
     for (const name of ["generate", "title"]) await ctx.session.hook(name, gate)
-    // The media tools are judged on the permission evaluation core makes for the model they resolved (MEDIA_TOOLS).
-    // Only the bridge that carries the admission policy does it: team's chat.params is bridged the same way and
-    // records the model it is shown as the session's lane for its workers, so it must never be shown a media model.
-    if (gateMedia) {
-      if (typeof ctx.permission?.hook !== "function") {
-        warn("permission.hook", "not offered by this CLI: generate_image and generate_video are not gated")
-      } else {
-        // Why the evaluation is refused: the 1.x gate's message (it has written its ledger row already), or none.
-        const refusal = async (e: any) => {
-          const ref = parseModelRef(String(e?.resources?.[0] ?? ""))
-          if (!ref)
-            return `Guardrail policy blocked this action: ${e.action} did not name the model it would run, so provider policy cannot admit it`
-          try {
-            await gate({ sessionID: e?.sessionID, agent: e?.agent, model: ref })
-          } catch (error) {
-            return error instanceof Error ? error.message : String(error)
-          }
-        }
-        await ctx.permission.hook("evaluate", async (e: any) => {
-          if (!Object.hasOwn(MEDIA_TOOLS, String(e?.action ?? ""))) return
-          const reason = await refusal(e)
-          if (reason === undefined) return
-          e.effect = "deny"
-          e.message = reason // core hands the reason to the model as the error of the call
-        })
+  }
+
+  // The media tools are judged on the permission evaluation core makes for the model they resolved (MEDIA_TOOLS).
+  // Only the bridge that carries the admission policy does it: team's chat.params is bridged the same way and
+  // records the model it is shown as the session's lane for its workers, so it must never be shown a media model.
+  if (gateMedia) {
+    if (typeof ctx.permission?.hook !== "function") {
+      warn("permission.hook", "not offered by this CLI: generate_image and generate_video are not gated")
+    } else {
+      // What a media tool asks permission for, as core writes it: `providerID/modelID[#variant]` of the model it
+      // resolved. The catalog rows are matched on the whole string, and a request that is not exactly one model is
+      // refused rather than guessed. An automation asks whether a tool may be used at all with the pattern `*`
+      // (core automation/code.ts `authorize`): that names no model and is left as computed.
+      const named = async (e: any): Promise<{ model?: ModelRef; reason?: string }> => {
+        const resource = String(e?.resources?.[0] ?? "")
+        const asked = `Guardrail policy blocked this action: ${e.action} asks for "${resource}"`
+        if (/[*?]/.test(resource)) return {}
+        const hits = (await catalogList()).filter((model: any) => MEDIA_TYPES.includes(model.type) && modelRefs(model).includes(resource))
+        if (hits.length !== 1)
+          return { reason: `${asked}, which the model catalog does not list as one model, so provider policy cannot tell which model would run` }
+        const [model] = hits
+        const listed = `${model.providerID}/${model.id}`
+        // A provider's model config can map a public id to another provider model; the provider runs that one.
+        if (model.modelID !== undefined && model.modelID !== model.id)
+          return { reason: `Guardrail policy blocked this action: ${listed} is mapped to "${model.modelID}" by configuration, so provider policy cannot tell which model the provider would run` }
+        const variant = resource.slice(listed.length).replace(/^#/, "")
+        return { model: { providerID: model.providerID, id: model.id, ...(variant ? { variant } : {}) } }
       }
+      // Why the 1.x gate refuses the model, or nothing. "model.admit" judges without counting a request that is not
+      // made yet (the user may decline the permission, or a later check stop the call).
+      const refused = async (e: any, model: ModelRef) => {
+        try {
+          await judged({ sessionID: e?.sessionID, agent: e?.agent, model }, ADMITS.find((hook) => typeof hooks[hook] === "function")!)
+        } catch (error) {
+          return error instanceof Error ? error.message : String(error)
+        }
+      }
+      await ctx.permission.hook("evaluate", async (e: any) => {
+        if (!Object.hasOwn(MEDIA_TOOLS, String(e?.action ?? ""))) return
+        const { model, reason } = await named(e)
+        const refusal = model ? await refused(e, model) : reason
+        if (refusal === undefined) return
+        e.effect = "deny"
+        e.message = refusal // core hands the reason to the model as the error of the call
+      })
     }
   }
 

@@ -247,8 +247,9 @@ export const paid: Record<string, Set<string>> = {
  * Image and video models that the catalog lists at cost 0 although they are billed. Core keeps only per-token text
  * prices (packages/core/src/models-dev.ts `cost`), and a model priced per image or per second has none. `paid` cannot
  * hold them: a provider listed there must have every whitelisted model in its set (model-whitelist.test.ts), and the
- * chat models of these providers report their real cost. Same role as `paid` in free(). Filled for the providers
- * outside PAID_PROVIDERS by scripts/sync-model-whitelist.py --apply, from the `priced` flag of the snapshot.
+ * chat models of these providers report their real cost. Same role as `paid` in free(). Kept equal to the catalog by
+ * scripts/sync-model-whitelist.py --apply (from the `priced` flag of its snapshot) for the providers outside
+ * PAID_PROVIDERS; a media model the catalog lists with no price is left out and reads as a free tier.
  */
 export const paidMedia: Record<string, Set<string>> = {
   google: new Set([
