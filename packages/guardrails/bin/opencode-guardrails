@@ -14,6 +14,11 @@
 // are added with OPENCODE_GUARDRAILS_EXTRA_PLUGINS (path list, ":" separated) through the OPENCODE_CONFIG_CONTENT
 // layer — merged into an existing OPENCODE_CONFIG_CONTENT, never replacing it — so the profile file itself stays free
 // of machine-specific paths. Plugin lists of all layers are concatenated by the 2.x loader.
+//
+// Hidden providers: the profile admits providers by name and outranks every config of the user's, so a credential
+// alone never makes a provider appear. A set `*_API_KEY` environment variable that only denied providers declare is
+// named on stderr at every launch (cheap: the profile and provider-env.json), and a credential that `auth login`
+// just stored after that command (one server start). OPENCODE_GUARDRAILS_HIDDEN_NOTICE=off turns both off.
 import { spawnSync } from "node:child_process"
 import fs from "node:fs"
 import os from "node:os"
@@ -24,6 +29,15 @@ import { applyCorLocalDefaults } from "./cor-local-env.js"
 import { applyZaiAuthDefaults } from "./zai-auth-env.js"
 import { withStandalone } from "./standalone-args.js"
 import { cliCommand } from "./cli-command.js"
+import {
+  hiddenConnections,
+  hiddenNotice,
+  hiddenVariables,
+  isLogin,
+  providerPolicy,
+  readJson,
+  storedConnections,
+} from "./hidden-providers.js"
 import { runInput } from "./run-stdin.js"
 
 function fail(msg) {
@@ -132,7 +146,40 @@ function keepPathsLocal() {
   process.env.OPENCODE_FLAGS = ["-machines", flags].filter(Boolean).join(",")
 }
 
+/**
+ * Names, on stderr, providers that have a credential the packaged provider policy hides (bin/hidden-providers.js).
+ * Reads the profile and provider-env.json only, so it costs nothing on the launch path. Returns both for the check
+ * after `auth login`, or undefined when the profile does not deny by default.
+ */
+function warnHidden(argv, env) {
+  if (
+    env.OPENCODE_GUARDRAILS_HIDDEN_NOTICE === "off" ||
+    argv.some((a) => ["--help", "-h", "--version", "-v"].includes(a) || a.startsWith("--completions"))
+  )
+    return
+  const policy = providerPolicy(env.OPENCODE_CONFIG_DIR)
+  if (policy === undefined) return
+  const table = readJson(path.resolve(here, "..", "provider-env.json"))
+  if (typeof table !== "object" || table === null) return { policy }
+  for (const [name, providers] of hiddenVariables(env, table, policy))
+    console.error(hiddenNotice(`${name} is set, but it only configures`, providers))
+  return { policy, table }
+}
+
+/**
+ * After a successful `auth login` on the private server, names the catalog providers it stored a credential for that
+ * the policy hides. `hidden` is what warnHidden found; undefined turns this off with the launch warning.
+ */
+function warnHiddenConnections(hidden, binary, env) {
+  if (hidden?.table === undefined) return
+  // One private server start, here only: on the launch path it would cost every invocation half a second.
+  const connections = storedConnections(cliCommand(binary, []), env)
+  for (const id of hiddenConnections(connections, hidden.table, hidden.policy))
+    console.error(hiddenNotice("A stored credential connects", [id]))
+}
+
 const dir = path.resolve(here, "..", "profile")
+const argv = process.argv.slice(2)
 load(process.cwd())
 process.env.OPENCODE_CONFIG_DIR ||= dir
 keepGlobalConfig()
@@ -140,6 +187,7 @@ applyCorLocalDefaults()
 applyZaiAuthDefaults()
 extraPlugins()
 keepPathsLocal()
+const hidden = warnHidden(argv, process.env)
 
 const target = bin()
 const childEnv = { ...process.env }
@@ -149,11 +197,11 @@ if (/\.cjs$/i.test(target)) delete childEnv.OPENCODE_BIN_PATH
 const [command, ...args] = cliCommand(
   target,
   process.env.OPENCODE_GUARDRAILS_ALLOW_SERVICE === "1"
-    ? process.argv.slice(2)
-    : withStandalone(process.argv.slice(2), { binary: target, env: childEnv }),
+    ? argv
+    : withStandalone(argv, { binary: target, env: childEnv }),
 )
 // `run` reads a non-TTY stdin to EOF before it starts, so a socket nobody closes would hang it (bin/run-stdin.js)
-const input = await runInput(process.argv.slice(2)).catch((error) =>
+const input = await runInput(argv).catch((error) =>
   fail(`opencode-guardrails: reading stdin failed (${error.code ?? error.message})`),
 )
 const out = spawnSync(command, args, {
@@ -164,4 +212,7 @@ const out = spawnSync(command, args, {
 
 // a CLI that exits before reading the stdin we hand it (bad flag, server start failure) leaves EPIPE; its status wins
 if (out.error && !(input !== undefined && out.error.code === "EPIPE")) fail(out.error.message)
+// A login against another server (`--server`) stored its credential where this store cannot see it.
+const elsewhere = argv.some((a) => a === "--server" || a.startsWith("--server="))
+if (out.status === 0 && isLogin(argv) && !elsewhere) warnHiddenConnections(hidden, target, childEnv)
 process.exit(typeof out.status === "number" ? out.status : 1)

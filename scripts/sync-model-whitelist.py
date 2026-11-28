@@ -51,6 +51,14 @@ models.dev v1 `api.json`.
 offers as its own model id, `<id>-<mode>` and `<id>-<tier>` (packages/core/src/models-dev.ts), and the guardrail
 gate compares that id, so the snapshot carries those ids too.
 
+Provider environment variables
+------------------------------
+The same refresh writes `packages/guardrails/provider-env.json`: every catalog
+provider and the environment variables that switch it on. The launcher
+(`bin/opencode-guardrails`) reads it to name, on stderr, a provider whose key is
+set but which the packaged provider policy hides. A hidden provider is otherwise
+invisible (2026-11-28: a Gemini key was set and "Google" never appeared).
+
 Detecting drift against the *live* catalog still needs network; that stays
 with `local-dev-deploy.sh --check-openrouter-catalog`.
 
@@ -79,6 +87,7 @@ MANAGED_CONFIG = ROOT / "packages/guardrails/managed/opencode.json"
 PATTERNS = ROOT / "packages/guardrails/profile/src/guardrail-patterns.ts"
 SNAPSHOT = ROOT / "packages/guardrails/model-catalog-snapshot.json"
 DEFAULT_CATALOG = ROOT / "packages/core/src/models-dev/snapshot.txt"
+PROVIDER_ENV = ROOT / "packages/guardrails/provider-env.json"
 
 # Providers whose models report cost 0 because a plan or subscription covers
 # them (or, for cor-local and cor-os, because they are self-hosted with no
@@ -158,6 +167,38 @@ def build_snapshot(catalog_path: Path) -> dict:
     return snapshot
 
 
+def build_provider_env(catalog_path: Path) -> dict[str, list[str]]:
+    """Every catalog provider and the environment variables that switch it on."""
+    catalog = json.loads(catalog_path.read_text())
+    return {
+        pid: list(meta["env"])
+        for pid, meta in sorted(catalog.items())
+        if isinstance(meta.get("env"), list) and meta["env"]
+    }
+
+
+def write_provider_env(table: dict[str, list[str]]) -> None:
+    """One provider a line with its variables inline, the layout prettier (printWidth 120) keeps."""
+    lines = [f"  {json.dumps(pid)}: {json.dumps(names)}" for pid, names in table.items()]
+    PROVIDER_ENV.write_text("{\n" + ",\n".join(lines) + "\n}\n")
+
+
+def provider_env_drift(catalog: Path = DEFAULT_CATALOG) -> list[str]:
+    """Catalog environment variables that packages/guardrails/provider-env.json does not carry."""
+    if not catalog.exists():
+        return [f"upstream catalog missing: {catalog.relative_to(ROOT)}"]
+    try:
+        committed = json.loads(PROVIDER_ENV.read_text())
+    except (OSError, ValueError):
+        committed = None
+    if committed == build_provider_env(catalog):
+        return []
+    return [
+        f"{PROVIDER_ENV.relative_to(ROOT)} is out of step with {catalog.relative_to(ROOT)}"
+        " -- run --refresh-snapshot"
+    ]
+
+
 def read_snapshot() -> dict:
     if not SNAPSHOT.exists():
         sys.exit(f"snapshot missing: {SNAPSHOT}\nrun --refresh-snapshot first")
@@ -231,6 +272,12 @@ def check(snapshot: dict) -> list[str]:
             problems.append(
                 f"{pid}: managed and profile disagree -- "
                 f"managed-only={only_mg or '[]'} profile-only={only_pf or '[]'}"
+            )
+        if not have_mg:
+            # The runtime loader (profile/plugins/guardrail/index.ts) rejects the whole policy while one whitelist
+            # is empty, which denies every model request, so a provider is never left with no model at all.
+            problems.append(
+                f"{pid}: no model is whitelisted; name at least one model id in both model-policy.json copies"
             )
         missing = sorted(set(snapshot.get(pid, {})) - have_mg)
         if missing:
@@ -323,6 +370,9 @@ def main() -> int:
         for pid, models in snapshot.items():
             print(f"  snapshot {pid:18} {len(models):4} models")
         print(f"wrote {SNAPSHOT.relative_to(ROOT)}")
+        provider_env = build_provider_env(args.catalog)
+        write_provider_env(provider_env)
+        print(f"wrote {PROVIDER_ENV.relative_to(ROOT)} ({len(provider_env)} providers)")
 
     snapshot = read_snapshot()
 
@@ -331,7 +381,8 @@ def main() -> int:
             print(f"  {pid:18} +{n}")
         print("applied to managed, profile and `paid`")
 
-    problems = check(snapshot) + upstream_drift(snapshot)
+    # The no-argument check compares with the bundled catalog; a refresh compares with the one it was given.
+    problems = check(snapshot) + upstream_drift(snapshot) + provider_env_drift(args.catalog)
     if problems:
         print(
             "\nFAIL: whitelist is out of step with the catalog snapshot",
