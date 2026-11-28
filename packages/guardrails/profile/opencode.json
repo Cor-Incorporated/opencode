@@ -45,6 +45,9 @@
     }
   ],
   "share": "disabled",
+  "experimental": {
+    "machines": false
+  },
   "formatter": {
     "prettier": {
       "command": ["npx", "prettier", "--write"],

@@ -42,6 +42,9 @@
     }
   ],
   "share": "disabled",
+  "experimental": {
+    "machines": false
+  },
   "providers": {
     "zai-coding-plan": {
       "models": {
