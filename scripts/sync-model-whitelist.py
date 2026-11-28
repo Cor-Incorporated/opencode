@@ -101,12 +101,22 @@ def enabled_providers() -> list[str]:
     return list(json.loads(MANAGED_CONFIG.read_text()).get("providers", {}))
 
 
+# The model types an agent can reach with a tool, and so the ones the request gate has to cover: chat (every session
+# request) and, since 2026-11-28, image and video (the generate_image and generate_video tools, which
+# packages/guardrails/profile/src/v2/adapter.ts gates on the same whitelist). The other types run in voice sessions or
+# are not called from a tool.
+TOOL_TYPES = ("chat", "image", "video")
+
+
 def usable(meta: dict) -> bool:
-    """Coding-relevant: a chat model that can call tools and can emit text."""
-    # v2 entries carry `capabilities`; v1 entries carry `tool_call`.
+    """A model an agent can reach with a tool: a chat model that can call tools and can emit text, or an image or
+    video model."""
+    # v2 entries carry `capabilities` and `type`; v1 entries carry `tool_call` and are chat models.
     v2 = "capabilities" in meta
-    if v2 and meta.get("type") != "chat":
+    if v2 and meta.get("type") not in TOOL_TYPES:
         return False
+    if v2 and meta.get("type") != "chat":
+        return True
     tools = meta["capabilities"].get("tools", {}).get("supported") if v2 else meta.get("tool_call")
     if not tools:
         return False

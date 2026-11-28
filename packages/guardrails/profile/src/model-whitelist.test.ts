@@ -116,6 +116,22 @@ describe("model whitelist stays consistent across its copies", () => {
     }
   })
 
+  // The image and video tools send a model request of their own; the 2.x adapter gates them on this whitelist
+  // (2026-11-28), so every image and video model of an admitted provider has to be in it.
+  test("every image and video model the upstream catalog offers for an admitted provider is whitelisted", async () => {
+    const catalog = await offered
+    for (const config of [managed as Config, profile as Config]) {
+      const missing = providers(config).flatMap((providerID) =>
+        (catalog.get(providerID) ?? [])
+          .filter((model) => model.type === "image" || model.type === "video")
+          .map((model) => String(model.id))
+          .filter((modelID) => !whitelist(config, providerID).includes(modelID))
+          .map((modelID) => `${providerID}/${modelID}`),
+      )
+      expect(missing).toEqual([])
+    }
+  })
+
   // A fork-side copy of a catalog model freezes its prices and capabilities on the day it was copied:
   // google/gemini-3.5-flash was copied on 2026-05-20, before models.dev listed it, and still narrowed its
   // reasoning efforts after the catalog gained it. Catalog models may only be switched off here.
