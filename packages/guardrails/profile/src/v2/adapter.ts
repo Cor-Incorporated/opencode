@@ -16,9 +16,9 @@
 //   tool.execute.before(in, {args})       ctx.tool.hook("execute.before")             2.x names/keys → 1.x, written back
 //   tool.execute.after(in, {output,…})    ctx.tool.hook("execute.after")              content/metadata written back
 //   shell.env(in, {env})                  ctx.shell.hook("create.before")             keys merged into e.env
-//   chat.params(item, params)             ctx.session.hook("context" | "compaction" | "generate" | "title")
-//                                          and ctx.tool.hook("execute.before") for generate_image / generate_video,
-//                                          whose model request never reaches the session hooks
+//   chat.params(item, params)             ctx.session.hook("context" | "compaction" | "generate" | "title"), and
+//                                          ctx.permission.hook("evaluate") for generate_image / generate_video, whose
+//                                          model request never reaches the session hooks (MEDIA_TOOLS)
 //   experimental.chat.system.transform    ctx.session.hook("context")                 strings → SystemPart {type:"text"}
 //   experimental.session.compacting       ctx.session.hook("compaction")              context[] → e.system parts
 //   tool: { name: tool({...}) }           ctx.tool.transform(editor.add(...))         JSON-Schema input, defaults filled
@@ -41,7 +41,6 @@ import path from "node:path"
 import { createClient, type V1Client } from "./client"
 import { EventStore } from "./events"
 import { inputSchema, withDefaults, type ToolContext, type ToolDefinition } from "./tool"
-import { free, preview } from "../guardrail-patterns"
 
 export type V1Hooks = Record<string, any>
 
@@ -122,57 +121,48 @@ export function toV2Input(tool: string, args: Record<string, unknown>, original:
   return out
 }
 
+/** The catalog model types the media tools pick from. */
+const MEDIA_TYPES = ["image", "video"]
+
 /**
- * 2.x tools that send a model request of their own. Core runs them outside the session hooks the gate sits on
+ * Tools that send a model request of their own. Core runs them outside the session hooks the gate sits on
  * (Generate.image / Generate.video in packages/core/src/generate.ts), so until 2026-11-28 their models were the only
- * ones an agent could reach without the whitelist. Tool name → the catalog model type the tool picks from.
+ * ones an agent could reach without the whitelist.
+ *
+ * They are gated one step later than the session requests: before the paid call, each tool asks permission for the
+ * model it resolved — the one the call named, otherwise the one core picked (a configured default, the session's
+ * provider, the newest available) — as `resources: ["providerID/modelID[#variant]"]` (core tool/plugin/
+ * image-generate.ts and video-generate.ts), and core lets a plugin deny that evaluation (permission.ts
+ * `hooks.trigger("permission", "evaluate")`). So the gate judges exactly the model that will run and substitutes
+ * nothing. Tool action → the catalog model type the tool picks from. The names upstream registered before its
+ * rename of 2026-11-22 (#65682) ask the same way and are gated too.
  */
-export const MEDIA_TOOLS: Record<string, string> = { generate_image: "image", generate_video: "video" }
+export const MEDIA_TOOLS: Record<string, string> = {
+  generate_image: "image",
+  generate_video: "video",
+  experimental_image_generate: "image",
+  experimental_video_generate: "video",
+  image_generate: "image",
+}
 
 export type ModelRef = { providerID: string; id: string; variant?: string }
 
 /**
- * `providerID/modelID[#variant]` as the media tools take it, read the way core reads it (Model.Ref.parse: the
- * provider ID ends at the first slash, the variant starts at the first `#` after it). Undefined when it names no
- * provider or no model.
+ * `providerID/modelID[#variant]`, read the way core reads it (Model.Ref.parse in packages/schema/src/model.ts: the
+ * provider ID ends at the first slash, the variant starts at the first `#` after it) and refused where core refuses
+ * it: undefined when it names no provider or no model, or carries a `#` in the provider ID or in the variant. A model
+ * id that itself contains a `#` cannot be told from a variant this way; the catalog has none.
  */
 export function parseModelRef(value: string): ModelRef | undefined {
   const providerEnd = value.indexOf("/")
   if (providerEnd <= 0) return undefined
+  const providerID = value.slice(0, providerEnd)
   const variantStart = value.indexOf("#", providerEnd + 1)
   const id = value.slice(providerEnd + 1, variantStart === -1 ? undefined : variantStart)
-  if (!id) return undefined
   const variant = variantStart === -1 ? undefined : value.slice(variantStart + 1)
-  return { providerID: value.slice(0, providerEnd), id, ...(variant ? { variant } : {}) }
-}
-
-type MediaModel = {
-  providerID: string
-  id: string
-  type?: string
-  status?: string
-  cost?: unknown
-  capabilities?: { input?: unknown }
-}
-
-const takesImages = (model: MediaModel) =>
-  Array.isArray(model.capabilities?.input) && model.capabilities.input.some((item) => String(item).startsWith("image"))
-
-/**
- * The model core picks when a media call names none (core tool/plugin/image-generate.ts `defaultModel` and
- * video-generate.ts `resolveModel`: the session's provider first, otherwise the first available, and an image call
- * that passes images skips the models that take none), narrowed to the models `admits` lets through. Core would run
- * its pick unjudged, so the pick is made here and handed to the tool as an explicit model.
- */
-export function defaultMediaModel(
-  catalog: readonly MediaModel[],
-  type: string,
-  input: { providerID?: string; images: boolean },
-  admits: (model: MediaModel) => boolean,
-) {
-  const usable = catalog.filter((model) => model.type === type && (!input.images || type !== "image" || takesImages(model)))
-  const admitted = usable.filter(admits)
-  return admitted.find((model) => model.providerID === input.providerID) ?? admitted[0]
+  if (!id || providerID.includes("#") || (variant !== undefined && (!variant || variant.includes("#"))))
+    return undefined
+  return { providerID, id, ...(variant ? { variant } : {}) }
 }
 
 /** The 1.x `server(input)` argument built from a 2.x ctx; `events` must be fed by `bridge` (shared store). */
@@ -188,7 +178,11 @@ function resultText(result: unknown): string {
   if (typeof r.content === "string") return r.content
   if (Array.isArray(r.content))
     return r.content
-      .map((c) => (c && typeof c === "object" && (c as { type?: string }).type === "text" ? String((c as { text?: string }).text ?? "") : ""))
+      .map((c) =>
+        c && typeof c === "object" && (c as { type?: string }).type === "text"
+          ? String((c as { text?: string }).text ?? "")
+          : "",
+      )
       .filter(Boolean)
       .join("\n")
   return typeof r.output === "string" ? r.output : ""
@@ -300,33 +294,46 @@ export async function bridge(ctx: Ctx, hooks: V1Hooks, opts: { input: V1Input & 
   // Model.Info (status + cost: free()/preview()). The catalog snapshot is refreshed from ctx.model.list() after
   // CATALOG_TTL_MS (misses too); a model that is not in the catalog keeps cost undefined — unknown cost is not evidence of a
   // free tier (guardrail-patterns free()).
-  const catalog = new Map<string, any>()
+  //
+  // The chat models are one read. The bridge that carries the admission policy also judges the media tools (below),
+  // so it reads the image and video models too: core answers the chat models unless types are named.
+  const gateMedia = typeof hooks["chat.params"] === "function" && opts.config !== undefined
+  const catalog: Record<"chat" | "media", Map<string, any>> = { chat: new Map(), media: new Map() }
   let catalogAt = 0
-  const catalogList = async () => {
-    if (Date.now() - catalogAt > CATALOG_TTL_MS && typeof ctx.model?.list === "function") {
-      catalogAt = Date.now()
-      // A call without types lists the chat models; the media tools pick from the image and video ones.
-      const media = async () => {
-        try {
-          return (await ctx.model.list({ types: [...new Set(Object.values(MEDIA_TOOLS))] }))?.data ?? []
-        } catch (error) {
-          warn("model.list (image, video)", error)
-          return []
-        }
-      }
-      try {
-        const [chat, other] = [await ctx.model.list(), await media()]
-        catalog.clear()
-        for (const m of [...(chat?.data ?? []), ...other]) catalog.set(`${m.providerID}/${m.id}`, m)
-      } catch (error) {
-        warn("model.list", error)
-      }
+  let refresh: Promise<void> | undefined
+  const read = async (kind: keyof typeof catalog): Promise<Map<string, any> | undefined> => {
+    try {
+      const list = await ctx.model.list(kind === "media" ? { types: MEDIA_TYPES } : undefined)
+      return new Map((list?.data ?? []).map((m: any) => [`${m.providerID}/${m.id}`, m]))
+    } catch (error) {
+      warn(kind === "media" ? "model.list (image, video)" : "model.list", error)
+      return undefined // the rows of the last good read stay
     }
-    return [...catalog.values()]
+  }
+  const catalogList = async () => {
+    // A caller that arrives during a read waits for it instead of judging on the rows before it. A failed read counts
+    // as a read until the TTL has passed, as it did before the kinds were kept apart.
+    if (refresh) await refresh
+    else if (Date.now() - catalogAt > CATALOG_TTL_MS && typeof ctx.model?.list === "function") {
+      catalogAt = Date.now()
+      const pending = (async () => {
+        const chat = await read("chat")
+        if (chat) catalog.chat = chat
+        if (!gateMedia) return
+        const media = await read("media")
+        if (media) catalog.media = media
+      })()
+      refresh = pending.finally(() => {
+        refresh = undefined
+      })
+      await refresh
+    }
+    return [...catalog.chat.values(), ...catalog.media.values()]
   }
   const modelInfo = async (providerID: string, id: string) => {
     await catalogList()
-    return catalog.get(`${providerID}/${id}`)
+    const key = `${providerID}/${id}`
+    return catalog.chat.get(key) ?? catalog.media.get(key)
   }
   const gate = async (e: any) => {
     const ref = e?.model ?? {}
@@ -372,37 +379,33 @@ export async function bridge(ctx: Ctx, hooks: V1Hooks, opts: { input: V1Input & 
   if (typeof hooks["chat.params"] === "function") {
     // the 1.x gate ran on every model request; auxiliary 2.x requests have their own hooks
     for (const name of ["generate", "title"]) await ctx.session.hook(name, gate)
-    // The media tools never reach those hooks. A call that names a model is judged on it; one that names none
-    // would let core pick any available model, so the admitted pick is made here and written into the call.
-    const policy = (opts.config ?? {}) as { policyError?: string; provider?: Record<string, { whitelist?: string[] }> }
-    const admits = (model: MediaModel) => {
-      if (policy.policyError || !policy.provider?.[model.providerID]?.whitelist?.includes(model.id)) return false
-      const cost = Array.isArray(model.cost) ? model.cost[0] : model.cost
-      return !free({ providerID: model.providerID, id: model.id, cost }) && !preview(model)
-    }
-    await ctx.tool.hook("execute.before", async (e: any) => {
-      const type = MEDIA_TOOLS[String(e?.tool ?? "")]
-      if (!type) return
-      const input = (e?.input && typeof e?.input === "object" ? e.input : {}) as Record<string, unknown>
-      const names = typeof input.model === "string" && input.model.length > 0
-      let model = names ? parseModelRef(input.model as string) : undefined
-      if (!names) {
-        const session =
-          e?.sessionID === undefined
-            ? undefined
-            : await Promise.resolve(ctx.session.get({ sessionID: e.sessionID })).catch(() => undefined)
-        const catalog = await catalogList()
-        const preference = { providerID: session?.model?.providerID, images: Array.isArray(input.images) && input.images.length > 0 }
-        // The admitted model core would have picked, or else core's own pick: the gate below refuses that one by name
-        // and leaves its ledger row, which is more to go on than a refusal without a model.
-        const pick = defaultMediaModel(catalog, type, preference, admits) ?? defaultMediaModel(catalog, type, preference, () => true)
-        if (!pick) return // nothing of the type is available; the tool says so
-        model = { providerID: pick.providerID, id: pick.id }
-        e.input = { ...input, model: `${pick.providerID}/${pick.id}` }
+    // The media tools are judged on the permission evaluation core makes for the model they resolved (MEDIA_TOOLS).
+    // Only the bridge that carries the admission policy does it: team's chat.params is bridged the same way and
+    // records the model it is shown as the session's lane for its workers, so it must never be shown a media model.
+    if (gateMedia) {
+      if (typeof ctx.permission?.hook !== "function") {
+        warn("permission.hook", "not offered by this CLI: generate_image and generate_video are not gated")
+      } else {
+        // Why the evaluation is refused: the 1.x gate's message (it has written its ledger row already), or none.
+        const refusal = async (e: any) => {
+          const ref = parseModelRef(String(e?.resources?.[0] ?? ""))
+          if (!ref)
+            return `Guardrail policy blocked this action: ${e.action} did not name the model it would run, so provider policy cannot admit it`
+          try {
+            await gate({ sessionID: e?.sessionID, agent: e?.agent, model: ref })
+          } catch (error) {
+            return error instanceof Error ? error.message : String(error)
+          }
+        }
+        await ctx.permission.hook("evaluate", async (e: any) => {
+          if (!Object.hasOwn(MEDIA_TOOLS, String(e?.action ?? ""))) return
+          const reason = await refusal(e)
+          if (reason === undefined) return
+          e.effect = "deny"
+          e.message = reason // core hands the reason to the model as the error of the call
+        })
       }
-      // A named model the catalog cannot parse is left to the tool, which rejects it.
-      if (model) await gate({ sessionID: e?.sessionID, agent: e?.agent, model })
-    })
+    }
   }
 
   if (typeof hooks["experimental.session.compacting"] === "function" || typeof hooks["chat.params"] === "function") {
