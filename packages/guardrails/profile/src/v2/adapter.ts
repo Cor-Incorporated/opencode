@@ -429,10 +429,12 @@ export async function bridge(ctx: Ctx, hooks: V1Hooks, opts: { input: V1Input & 
         const variant =
           selected && selected !== "default" ? (model.variants ?? []).find((item: any) => item.id === selected) : undefined
         const provider = await Promise.resolve(ctx.provider?.get?.({ providerID: model.providerID })).catch(() => undefined)
+        // The 2.x call answers `{ location, data }`.
+        const providerSettings = (provider?.data ?? provider)?.settings
         const sent = [
           model.modelID,
           variant?.body?.model ?? model.body?.model,
-          variant?.settings?.model ?? model.settings?.model ?? provider?.settings?.model,
+          variant?.settings?.model ?? model.settings?.model ?? providerSettings?.model,
         ].filter((value: unknown) => typeof value === "string")
         const other = sent.find((value: string) => value !== model.id)
         if (other !== undefined)
@@ -548,8 +550,9 @@ export async function bridge(ctx: Ctx, hooks: V1Hooks, opts: { input: V1Input & 
           const ev = next.value
           attempt = 0
           events.apply(ev)
-        // A catalog change (a provider's models reloaded) ends the cache's life at once.
-        if ((ev as { type?: string })?.type === "model.updated") catalogAt = 0
+        // A catalog change (a provider's models reloaded) ends the cache's life at once: the next request reads
+        // again, and the media rows are not judged on until that read has succeeded.
+        if ((ev as { type?: string })?.type === "model.updated") catalogAt = mediaAt = 0
           if (typeof hooks.event !== "function") continue
           const e = ev as { type?: string; data?: Record<string, unknown>; properties?: Record<string, unknown> }
           const data = e?.data ?? e?.properties ?? {}

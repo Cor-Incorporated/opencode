@@ -261,10 +261,12 @@ describe("model whitelist stays consistent across its copies", () => {
       "spec.loader.exec_module(module)",
       'typed = {"openrouter": {"a": {"priced": True}, "b": {"priced": False}}, "google": {"c": {"priced": True}}}',
       'untyped = {"openrouter": {"a": {}}}',
+      'untyped_check = [p for p in module.check(untyped) if "paidMedia" in p]',
       'gone = {"openrouter": {"zz-gone-media": {"priced": True}}}',
       "print(json.dumps({",
       '    "billed": module.billed_media(typed),',
       '    "untyped": module.billed_media(untyped),',
+      '    "untypedCheck": untyped_check,',
       '    "gone": module.upstream_drift(gone),',
       "}, sort_keys=True))",
     ].join("\n")
@@ -283,10 +285,13 @@ describe("model whitelist stays consistent across its copies", () => {
     const out = JSON.parse(new TextDecoder().decode(run.stdout)) as {
       billed: Record<string, string[]>
       untyped: Record<string, string[]>
+      untypedCheck: string[]
       gone: string[]
     }
     expect(out.billed).toEqual({ google: ["c"], openrouter: ["a"] })
     expect(out.untyped).toEqual({})
+    // A snapshot without prices says nothing about billing: nothing in `paidMedia` is stale.
+    expect(out.untypedCheck).toEqual([])
     expect(out.gone.some((problem) => /zz-gone-media/.test(problem) && /no longer offers/.test(problem))).toBe(true)
   })
 

@@ -132,9 +132,10 @@ function fakeCtx(
       },
     },
     provider: {
+      // The 2.x call answers `{ location, data }`.
       get: async (input: { providerID: string }) => ({
-        id: input.providerID,
-        settings: opts.providerSettings?.[input.providerID],
+        location: {},
+        data: { id: input.providerID, settings: opts.providerSettings?.[input.providerID] },
       }),
     },
     permission: { hook: reg("permission") },
@@ -544,9 +545,15 @@ describe("F8 media gate: the catalog behind the gate", () => {
     expect((await evaluate(f, "generate_image", "openrouter/meta/muse-image")).effect).toBe("allow")
   })
 
-  test("a catalog event ends the rows' life at once: the next request reads again instead of waiting for the TTL", async () => {
+  test("a catalog event ends the rows' life at once: the next request reads again, and the old rows are not judged on meanwhile", async () => {
     setSystemTime(new Date(start))
-    const f = fakeCtx()
+    let failing = false
+    const f = fakeCtx({
+      read: (types) => {
+        if (types && failing) throw new Error("catalog unavailable")
+        return catalog
+      },
+    })
     await guardrailV2.setup(f.ctx)
     expect((await evaluate(f, "generate_video", "google/gemini-omni-1.2-flash")).effect).toBe("allow")
     expect(f.lists).toEqual([null, ["image", "video"]])
@@ -554,8 +561,17 @@ describe("F8 media gate: the catalog behind the gate", () => {
     setSystemTime(new Date(start + 1000))
     f.emit({ type: "model.updated", data: {} })
     await new Promise<void>((resolve) => setTimeout(resolve, 20))
-    expect((await evaluate(f, "generate_video", "google/gemini-omni-1.2-flash")).effect).toBe("allow")
+    failing = true
+    const stale = await evaluate(f, "generate_video", "google/gemini-omni-1.2-flash")
     expect(f.lists).toEqual([null, ["image", "video"], null, ["image", "video"]])
+    expect(stale.effect).toBe("deny")
+    expect(stale.message).toMatch(
+      /the model catalog could not be refreshed, so provider policy cannot tell which model would run/,
+    )
+    failing = false
+    setSystemTime(new Date(start + ttl + 2000))
+    expect((await evaluate(f, "generate_video", "google/gemini-omni-1.2-flash")).effect).toBe("allow")
+    expect(f.lists).toEqual([null, ["image", "video"], null, ["image", "video"], null, ["image", "video"]])
   })
 
   test("callers that arrive during a read wait for it and share it", async () => {

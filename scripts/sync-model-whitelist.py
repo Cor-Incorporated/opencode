@@ -355,7 +355,8 @@ def check(snapshot: dict) -> list[str]:
                     "so a paid model would be refused as a free tier: "
                     + ", ".join(missing[:8])
                 )
-            stale = sorted(listed - billed)
+            # Without one price the snapshot says nothing about billing: nothing in `paidMedia` is stale.
+            stale = sorted(listed - billed) if has_prices(snapshot) else []
             if stale:
                 problems.append(
                     f"{pid}: {len(stale)} models in `paidMedia` the catalog no longer prices, "
@@ -412,13 +413,18 @@ def upstream_drift(snapshot: dict) -> list[str]:
     return problems
 
 
+def has_prices(snapshot: dict) -> bool:
+    """Whether the snapshot carries one `priced` flag at all."""
+    return any("priced" in entry for models in snapshot.values() for entry in models.values())
+
+
 def billed_media(snapshot: dict) -> dict[str, list[str]]:
     """Per provider outside PAID_PROVIDERS, the billed image and video models `paidMedia` is made equal to.
 
     A snapshot without one `priced` flag comes from a catalog that does not type its models (a v1 `api.json`). It
     says nothing about media prices, so it must not empty the sets: nothing is returned for them.
     """
-    if not any("priced" in entry for models in snapshot.values() for entry in models.values()):
+    if not has_prices(snapshot):
         return {}
     return {
         pid: sorted(mid for mid, entry in snapshot.get(pid, {}).items() if entry.get("priced"))
