@@ -243,6 +243,105 @@ export const paid: Record<string, Set<string>> = {
   "cor-os": new Set(["cor-qwen3.6-35b", "gemma4-12b"]),
 }
 
+/**
+ * Image and video models that the catalog lists at cost 0 although they are billed. Core keeps only per-token text
+ * prices (packages/core/src/models-dev.ts `cost`), and a model priced per image or per second has none. `paid` cannot
+ * hold them: a provider listed there must have every whitelisted model in its set (model-whitelist.test.ts), and the
+ * chat models of these providers report their real cost. Same role as `paid` in free(). Filled for the providers
+ * outside PAID_PROVIDERS by scripts/sync-model-whitelist.py --apply, from the `priced` flag of the snapshot.
+ */
+export const paidMedia: Record<string, Set<string>> = {
+  google: new Set([
+    "gemini-2.5-flash-image",
+    "gemini-3-pro-image",
+    "gemini-3.1-flash-image",
+    "gemini-3.1-flash-lite-image",
+    "gemini-nano-banana-2.1",
+    "gemini-omni-1.1-flash",
+    "gemini-omni-1.2-flash",
+  ]),
+  openrouter: new Set([
+    "alibaba/happyhorse-1.0",
+    "alibaba/happyhorse-1.1",
+    "alibaba/wan-3.0",
+    "alibaba/wan-3.0-prime",
+    "black-forest-labs/flux-3-image",
+    "black-forest-labs/flux-3-image-klein",
+    "black-forest-labs/flux-3-video",
+    "black-forest-labs/flux-video-edit",
+    "black-forest-labs/flux.2-flex",
+    "black-forest-labs/flux.2-klein-4b",
+    "black-forest-labs/flux.2-max",
+    "black-forest-labs/flux.2-pro",
+    "bytedance-seed/seedream-4.5",
+    "bytedance-seed/seedream-5-0-flash",
+    "bytedance-seed/seedream-5-0-lite",
+    "bytedance-seed/seedream-5-0-pro",
+    "bytedance/seedance-2.0",
+    "bytedance/seedance-2.0-fast",
+    "bytedance/seedance-2.0-mini",
+    "bytedance/seedance-2.5",
+    "bytedance/seedance-2.5-flash",
+    "google/gemini-2.5-flash-image",
+    "google/gemini-3-pro-image",
+    "google/gemini-3-pro-image-preview",
+    "google/gemini-3.1-flash-image",
+    "google/gemini-3.1-flash-image-preview",
+    "google/gemini-3.1-flash-lite-image",
+    "google/gemini-nano-banana-2.1",
+    "google/gemini-omni-1.1-flash",
+    "google/gemini-omni-1.2-flash",
+    "google/veo-3.1",
+    "google/veo-3.1-fast",
+    "google/veo-3.1-lite",
+    "heygen/avatar-iv",
+    "heygen/heygen-avatar-6",
+    "heygen/heygen-avatar-6-turbo",
+    "meta/muse-image",
+    "microsoft/mai-image-2.5",
+    "microsoft/mai-image-2.5-pro",
+    "microsoft/mai-image-2.6",
+    "microsoft/mai-image-2.6-flash",
+    "microsoft/mai-image-2.7",
+    "microsoft/mai-image-2.7-flash",
+    "openai/gpt-5-image",
+    "openai/gpt-5-image-mini",
+    "openai/gpt-5.4-image-2",
+    "openai/gpt-image-1",
+    "openai/gpt-image-1-mini",
+    "openai/gpt-image-2",
+    "openai/gpt-image-2.5-flare",
+    "openai/gpt-image-2.5-sunburst",
+    "openai/gpt-image-2.6-flare",
+    "openai/gpt-image-2.6-sunburst",
+    "qwen/qwen-image-2.1-pro",
+    "qwen/qwen-image-2.1-turbo",
+    "qwen/qwen-image-3",
+    "qwen/qwen-image-3-pro",
+    "recraft/recraft-v3",
+    "recraft/recraft-v4",
+    "recraft/recraft-v4-pro",
+    "recraft/recraft-v4-pro-vector",
+    "recraft/recraft-v4-vector",
+    "recraft/recraft-v4.1",
+    "recraft/recraft-v4.1-flash",
+    "recraft/recraft-v4.1-flash-v2",
+    "recraft/recraft-v4.1-pro",
+    "recraft/recraft-v4.1-pro-vector",
+    "recraft/recraft-v4.1-utility",
+    "recraft/recraft-v4.1-utility-pro",
+    "recraft/recraft-v4.1-vector",
+    "runway/gen-4.5",
+    "tbc/mischief-1",
+    "tencent/hy-image-v3.5-preview",
+    "tencent/hy-world-2.1-panorama",
+    "x-ai/grok-imagine-image-2.0",
+    "x-ai/grok-imagine-video",
+    "x-ai/grok-imagine-video-1.5",
+    "x-ai/grok-imagine-video-1.5-lite",
+  ]),
+}
+
 export const secEnvExempt = /\.env\.(example|sample|template)$/i
 
 export function norm(file: string) {
@@ -508,8 +607,9 @@ export function free(data: {
   const readCost = data.cost?.cache?.read ?? 0
   const writeCost = data.cost?.cache?.write ?? 0
   if (!(inCost === 0 && outCost === 0 && readCost === 0 && writeCost === 0)) return false
-  const ids = paid[str(data.providerID)]
-  return !(ids && ids.has(str(data.id)))
+  const provider = str(data.providerID)
+  const id = str(data.id)
+  return !(paid[provider]?.has(id) || paidMedia[provider]?.has(id))
 }
 
 export function preview(data: { id?: unknown; status?: unknown }) {

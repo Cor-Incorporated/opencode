@@ -7,7 +7,7 @@ The whitelist lives in three places that must move together:
 
   1. packages/guardrails/managed/model-policy.json   (admin admission policy)
   2. packages/guardrails/profile/model-policy.json   (packaged admission policy)
-  3. guardrail-patterns.ts `paid`                (cost-0-but-billed classification)
+  3. guardrail-patterns.ts `paid` and `paidMedia`  (cost-0-but-billed classification)
 
 On 2026-09-02 all three were stale at once. `glm-5.3-flash` (released
 2026-08-26) was absent everywhere, as were `claude-opus-5`, `claude-sonnet-5`
@@ -96,16 +96,34 @@ PROVIDER_ENV = ROOT / "packages/guardrails/provider-env.json"
 # `zai` (Z.AI platform lane) is absent too: it is not an admitted provider.
 PAID_PROVIDERS = ("zai-coding-plan", "deepseek", "openai", "cor-local", "cor-os")
 
+# Model types the catalog prices per image or per second. Core keeps only per-token text prices
+# (packages/core/src/models-dev.ts `cost`), so these read as cost 0 however they are billed; the snapshot
+# records whether the catalog asks a price for them, and `paidMedia` lists the billed ones.
+MEDIA_TYPES = ("image", "video")
+
 
 def enabled_providers() -> list[str]:
     return list(json.loads(MANAGED_CONFIG.read_text()).get("providers", {}))
 
 
 # The model types an agent can reach with a tool, and so the ones the request gate has to cover: chat (every session
-# request) and, since 2026-11-28, image and video (the generate_image and generate_video tools, which
-# packages/guardrails/profile/src/v2/adapter.ts gates on the same whitelist). The other types run in voice sessions or
-# are not called from a tool.
+# request) and, since 2026-11-28, image and video (the generate_image and generate_video tools, which the 2.x adapter
+# judges on the same whitelist at the permission check they make for their model). The other types run in voice
+# sessions or are not called from a tool.
 TOOL_TYPES = ("chat", "image", "video")
+
+
+def priced(meta: dict) -> bool:
+    """Whether the catalog asks a price above zero for the model, in any unit. A multiplier scales prices; it is not one."""
+
+    def amounts(node) -> list[float]:
+        if isinstance(node, dict):
+            return [n for key, value in node.items() if key != "multipliers" for n in amounts(value)]
+        if isinstance(node, list):
+            return [n for value in node for n in amounts(value)]
+        return [node] if isinstance(node, (int, float)) and not isinstance(node, bool) else []
+
+    return any(amount > 0 for amount in amounts(meta.get("cost")))
 
 
 def usable(meta: dict) -> bool:
@@ -139,6 +157,8 @@ def catalog_entries(mid: str, meta: dict, listed: set[str]) -> dict[str, dict]:
         "release_date": meta.get("release_date") or "",
         "reasoning": bool(reasoning),
         "context": (meta.get("limit") or {}).get("context"),
+        # Whether an image or video model is billed, which its cost in the catalog does not say (MEDIA_TYPES).
+        **({"priced": priced(meta)} if meta.get("type") in MEDIA_TYPES else {}),
     }
     modes = (meta.get("experimental") or {}).get("modes") or {}
     tiers = (meta.get("capabilities") or {}).get("service_tier") or []
@@ -215,12 +235,14 @@ def read_snapshot() -> dict:
     return json.loads(SNAPSHOT.read_text())
 
 
-def paid_sets() -> dict[str, list[str]]:
-    """Parse the `paid` literal out of guardrail-patterns.ts."""
+def set_literal(literal: str) -> dict[str, list[str]]:
+    """Parse a `Record<string, Set<string>>` literal (`paid`, `paidMedia`) out of guardrail-patterns.ts."""
     src = PATTERNS.read_text()
-    body = re.search(r"export const paid[^=]*=\s*\{(.*?)\n\}", src, re.S)
+    body = re.search(
+        r"export const " + re.escape(literal) + r"\b[^=]*=\s*\{(.*?)\n\}", src, re.S
+    )
     if not body:
-        sys.exit(f"could not locate `export const paid` in {PATTERNS}")
+        sys.exit(f"could not locate `export const {literal}` in {PATTERNS}")
     out: dict[str, list[str]] = {}
     for hit in re.finditer(
         r'"?([\w-]+)"?\s*:\s*new Set\(\[(.*?)\]\)', body.group(1), re.S
@@ -229,28 +251,28 @@ def paid_sets() -> dict[str, list[str]]:
     return out
 
 
-def write_paid(additions: dict[str, list[str]]) -> None:
-    """Add ids into the `paid` sets, preserving every existing entry."""
+def write_set_literal(literal: str, additions: dict[str, list[str]]) -> None:
+    """Add ids into the `Set` entries of a literal, preserving every existing entry.
+
+    The entry must already exist: filled, `new Set([...])`, or empty as prettier writes it, `new Set([])`.
+    An empty entry is looked for first, since the filled pattern would run on from it into the next entry.
+    """
     src = PATTERNS.read_text()
     for pid, extra in additions.items():
         if not extra:
             continue
         key = pid if re.fullmatch(r"\w+", pid) else f'"{pid}"'
-        pattern = re.compile(
-            r"(\n  " + re.escape(key) + r": new Set\(\[)(.*?)(\n  \]\),)", re.S
-        )
-        hit = pattern.search(src)
+        head = r"(\n  " + re.escape(key) + r": new Set\(\[)"
+        hit = re.compile(head + r"\]\),").search(src)
+        have: list[str] = []
         if not hit:
-            sys.exit(f"could not locate paid entry for {pid} in {PATTERNS}")
-        have = re.findall(r'"([^"]+)"', hit.group(2))
-        merged = sorted(set(have) | set(extra))
-        rendered = "".join(f'\n    "{mid}",' for mid in merged)
+            hit = re.compile(head + r"(.*?)(\n  \]\),)", re.S).search(src)
+            if not hit:
+                sys.exit(f"could not locate {literal} entry for {pid} in {PATTERNS}")
+            have = re.findall(r'"([^"]+)"', hit.group(2))
+        rendered = "".join(f'\n    "{mid}",' for mid in sorted(set(have) | set(extra)))
         src = (
-            src[: hit.start()]
-            + hit.group(1)
-            + rendered
-            + hit.group(3)
-            + src[hit.end() :]
+            src[: hit.start()] + hit.group(1) + rendered + "\n  ])," + src[hit.end() :]
         )
     PATTERNS.write_text(src)
 
@@ -272,7 +294,8 @@ def write_whitelists(path: Path, merged: dict[str, list[str]]) -> None:
 
 def check(snapshot: dict) -> list[str]:
     problems: list[str] = []
-    mg, pf, paid = whitelists(MANAGED), whitelists(PROFILE), paid_sets()
+    mg, pf = whitelists(MANAGED), whitelists(PROFILE)
+    paid, paid_media = set_literal("paid"), set_literal("paidMedia")
 
     for pid in enabled_providers():
         have_mg, have_pf = set(mg.get(pid, [])), set(pf.get(pid, []))
@@ -305,6 +328,20 @@ def check(snapshot: dict) -> list[str]:
                     "so a plan-covered model would be misread as free: "
                     + ", ".join(unclassified[:8])
                 )
+        else:
+            # A billed image or video model reads as cost 0 when it has no per-token text prices (MEDIA_TYPES).
+            billed = {
+                mid
+                for mid, entry in snapshot.get(pid, {}).items()
+                if entry.get("priced")
+            }
+            unclassified = sorted(billed - set(paid_media.get(pid, [])))
+            if unclassified:
+                problems.append(
+                    f"{pid}: {len(unclassified)} billed image or video models missing from `paidMedia`, "
+                    "so a paid model would be refused as a free tier: "
+                    + ", ".join(unclassified[:8])
+                )
     return problems
 
 
@@ -328,9 +365,11 @@ def upstream_drift(snapshot: dict) -> list[str]:
 
 
 def apply(snapshot: dict) -> dict[str, int]:
-    mg, pf, paid = whitelists(MANAGED), whitelists(PROFILE), paid_sets()
+    mg, pf = whitelists(MANAGED), whitelists(PROFILE)
+    paid = set_literal("paid")
     merged: dict[str, list[str]] = {}
     paid_add: dict[str, list[str]] = {}
+    media_add: dict[str, list[str]] = {}
     added: dict[str, int] = {}
 
     for pid in enabled_providers():
@@ -343,10 +382,16 @@ def apply(snapshot: dict) -> dict[str, int]:
         merged[pid] = union
         if pid in PAID_PROVIDERS:
             paid_add[pid] = sorted(set(union) - set(paid.get(pid, [])))
+        else:
+            # A provider's chat models report their real cost; only its billed image and video models need a set.
+            media_add[pid] = sorted(
+                mid for mid in union if snapshot.get(pid, {}).get(mid, {}).get("priced")
+            )
 
     write_whitelists(MANAGED, merged)
     write_whitelists(PROFILE, merged)
-    write_paid(paid_add)
+    write_set_literal("paid", paid_add)
+    write_set_literal("paidMedia", media_add)
     return added
 
 
@@ -389,7 +434,7 @@ def main() -> int:
     if args.apply:
         for pid, n in apply(snapshot).items():
             print(f"  {pid:18} +{n}")
-        print("applied to managed, profile and `paid`")
+        print("applied to managed, profile, `paid` and `paidMedia`")
 
     # The no-argument check compares with the bundled catalog; a refresh compares with the one it was given.
     problems = check(snapshot) + upstream_drift(snapshot) + provider_env_drift(args.catalog)

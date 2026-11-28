@@ -3,7 +3,7 @@
  *
  *   1. packages/guardrails/managed/model-policy.json   (admin admission policy)
  *   2. packages/guardrails/profile/model-policy.json   (packaged admission policy)
- *   3. guardrail-patterns.ts `paid`                (free-vs-paid classification)
+ *   3. guardrail-patterns.ts `paid` and `paidMedia`  (free-vs-paid classification)
  *
  * 2026-09-02: all three were stale. `glm-5.3-flash` (released 2026-08-26) was
  * absent everywhere, as were `claude-opus-5`, `claude-sonnet-5` and
@@ -26,7 +26,7 @@ import managedConfig from "../../managed/opencode.json"
 import managedPolicy from "../../managed/model-policy.json"
 import profileConfig from "../opencode.json"
 import profilePolicy from "../model-policy.json"
-import { free, paid, preview } from "./guardrail-patterns"
+import { free, paid, paidMedia, preview } from "./guardrail-patterns"
 
 const managed = { ...managedConfig, ...managedPolicy }
 const profile = { ...profileConfig, ...profilePolicy }
@@ -116,8 +116,8 @@ describe("model whitelist stays consistent across its copies", () => {
     }
   })
 
-  // The image and video tools send a model request of their own; the 2.x adapter gates them on this whitelist
-  // (2026-11-28), so every image and video model of an admitted provider has to be in it.
+  // The image and video tools send a model request of their own; the 2.x adapter judges the model each of them
+  // resolved on this whitelist (2026-11-28), so every image and video model of an admitted provider has to be in it.
   test("every image and video model the upstream catalog offers for an admitted provider is whitelisted", async () => {
     const catalog = await offered
     for (const config of [managed as Config, profile as Config]) {
@@ -129,6 +129,53 @@ describe("model whitelist stays consistent across its copies", () => {
           .map((modelID) => `${providerID}/${modelID}`),
       )
       expect(missing).toEqual([])
+    }
+  })
+
+  // Core keeps per-token text prices only (packages/core/src/models-dev.ts `cost`), so a media model priced per image
+  // or per second reads as cost 0. free() must still tell it from a free tier: `paidMedia` (and `paid` for the plan
+  // providers) lists the billed ones. The prices here are the catalog's own, read without the sync script.
+  const prices = (node: unknown): number[] =>
+    typeof node === "number"
+      ? [node]
+      : Array.isArray(node)
+        ? node.flatMap(prices)
+        : node && typeof node === "object"
+          ? prices(
+              Object.entries(node)
+                .filter(([key]) => key !== "multipliers") // a multiplier scales prices; it is not one
+                .map(([, value]) => value),
+            )
+          : []
+  const source = Bun.file(
+    fileURLToPath(new URL("../../../core/src/models-dev/snapshot.txt", import.meta.url)),
+  ).json() as Promise<Record<string, { models: Record<string, { cost?: unknown }> }>>
+
+  test("a billed image or video model is not read as a free tier at its catalog cost, and a free one still is", async () => {
+    const [catalog, raw] = await Promise.all([offered, source])
+    const media = providers(managed as Config).flatMap((providerID) =>
+      (catalog.get(providerID) ?? [])
+        .filter((model) => model.type === "image" || model.type === "video")
+        .map((model) => ({
+          providerID,
+          id: String(model.id),
+          cost: model.cost[0],
+          billed: prices(raw[providerID]?.models?.[String(model.modelID)]?.cost).some((price) => price > 0),
+        })),
+    )
+    // Both kinds are in the catalog; otherwise the assertion below proves nothing.
+    expect(new Set(media.map((model) => model.billed))).toEqual(new Set([true, false]))
+    for (const model of media) {
+      expect(whitelist(managed as Config, model.providerID), model.id).toContain(model.id)
+      expect(free({ providerID: model.providerID, id: model.id, cost: model.cost }), model.id).toBe(!model.billed)
+    }
+  })
+
+  test("`paidMedia` names admitted providers and whitelisted models only", () => {
+    for (const [id, ids] of Object.entries(paidMedia)) {
+      expect(providers(managed as Config)).toContain(id)
+      expect(Object.keys(paid)).not.toContain(id) // a provider is classified in one of the two
+      for (const model of ids) expect(whitelist(managed as Config, id), model).toContain(model)
     }
   })
 
