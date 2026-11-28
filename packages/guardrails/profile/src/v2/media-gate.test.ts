@@ -11,7 +11,7 @@
  * Run: bun test packages/guardrails/profile/src/v2/media-gate.test.ts
  */
 import { afterAll, describe, expect, test } from "bun:test"
-import { mkdtempSync, rmSync } from "node:fs"
+import { mkdtempSync, readFileSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import guardrailV2, { admissionConfig } from "../../plugins/guardrail/index"
@@ -288,18 +288,26 @@ describe("F8 media gate: generate_image and generate_video go through the whitel
 })
 
 describe("F8 media gate without an admitted model", () => {
-  test("with no admitted model of the type the call is blocked before core picks one", async () => {
+  test("with no admitted model of the type the call names core's own pick and is refused on it", async () => {
     // Only image models outside the whitelist are on offer; the admitted video model stays for the named call.
     const models = catalog.filter((model) => model.type !== "image" || !admitted(model))
     const blocked = fakeCtx({ models, providerID: "openai" })
     const stop = await guardrailV2.setup(blocked.ctx)
     try {
-      await expect(blocked.fire("tool.execute.before", call("generate_image", { prompt: "a cat" }))).rejects.toThrow(
-        /Guardrail policy blocked this action: generate_image names no model and no image model is admitted by provider policy/,
+      const e = call("generate_image", { prompt: "a cat" })
+      await expect(blocked.fire("tool.execute.before", e)).rejects.toThrow(
+        /Guardrail policy blocked this action: openai\/not-in-policy is not admitted by provider policy/,
       )
-      const e = call("generate_video", { prompt: "waves", model: "google/gemini-omni-1.2-flash" })
-      await blocked.fire("tool.execute.before", e)
-      expect(e.input).toEqual({ prompt: "waves", model: "google/gemini-omni-1.2-flash" })
+      // The refusal is the 1.x gate's: it leaves the same ledger row as any other blocked model request.
+      const rows = readFileSync(join(blocked.ctx.location.directory, ".opencode", "guardrails", "events.jsonl"), "utf8")
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line))
+        .filter((event) => event.type === "guardrail.block")
+      expect(rows.at(-1)).toMatchObject({ tool: "chat.params", model: "not-in-policy", provider: "openai" })
+      const video = call("generate_video", { prompt: "waves", model: "google/gemini-omni-1.2-flash" })
+      await blocked.fire("tool.execute.before", video)
+      expect(video.input).toEqual({ prompt: "waves", model: "google/gemini-omni-1.2-flash" })
     } finally {
       await stop()
     }
@@ -318,7 +326,7 @@ describe("F8 media gate without an admitted model", () => {
         ),
       ).rejects.toThrow(/Guardrail model policy unavailable/)
       await expect(missing.fire("tool.execute.before", call("generate_image", { prompt: "a cat" }))).rejects.toThrow(
-        /no image model is admitted by provider policy/,
+        /Guardrail model policy unavailable/,
       )
     } finally {
       await cleanup()

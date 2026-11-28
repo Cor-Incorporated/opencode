@@ -391,12 +391,12 @@ export async function bridge(ctx: Ctx, hooks: V1Hooks, opts: { input: V1Input & 
           e?.sessionID === undefined
             ? undefined
             : await Promise.resolve(ctx.session.get({ sessionID: e.sessionID })).catch(() => undefined)
-        const images = Array.isArray(input.images) && input.images.length > 0
-        const pick = defaultMediaModel(await catalogList(), type, { providerID: session?.model?.providerID, images }, admits)
-        if (!pick)
-          throw new Error(
-            `Guardrail policy blocked this action: ${e.tool} names no model and no ${type} model is admitted by provider policy`,
-          )
+        const catalog = await catalogList()
+        const preference = { providerID: session?.model?.providerID, images: Array.isArray(input.images) && input.images.length > 0 }
+        // The admitted model core would have picked, or else core's own pick: the gate below refuses that one by name
+        // and leaves its ledger row, which is more to go on than a refusal without a model.
+        const pick = defaultMediaModel(catalog, type, preference, admits) ?? defaultMediaModel(catalog, type, preference, () => true)
+        if (!pick) return // nothing of the type is available; the tool says so
         model = { providerID: pick.providerID, id: pick.id }
         e.input = { ...input, model: `${pick.providerID}/${pick.id}` }
       }
