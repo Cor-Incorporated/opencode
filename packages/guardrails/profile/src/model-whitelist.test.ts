@@ -211,7 +211,7 @@ describe("model whitelist stays consistent across its copies", () => {
       "text = sys.argv[2]",
       'text = module.fill_set_literal(text, "paid", {"zai-coding-plan": ["glm-5.4"], "cor-os": ["gemma4-13b"]})',
       'text = module.fill_set_literal(text, "paidMedia", {"google": ["gemini-3-pro-image"]}, replace=True)',
-      "sys.stdout.write(text)",
+      "sys.stdout.buffer.write(text.encode())", // bytes: a text-mode stdout on Windows would rewrite the line endings
     ].join("\n")
     const run = Bun.spawnSync(
       [
