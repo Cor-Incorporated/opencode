@@ -39,6 +39,11 @@
       "action": "provider.use",
       "resource": "cor-os",
       "effect": "allow"
+    },
+    {
+      "action": "provider.use",
+      "resource": "google",
+      "effect": "allow"
     }
   ],
   "share": "disabled",
@@ -59,6 +64,7 @@
     "openai": {},
     "deepseek": {},
     "openrouter": {},
+    "google": {},
     "cor-local": {
       "name": "Cor local (EVO-X2 router)",
       "package": "@opencode/ai/providers/openai-compatible",
