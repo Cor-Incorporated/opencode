@@ -49,6 +49,12 @@
       "reasoning": true,
       "release_date": "2025-06-17"
     },
+    "gemini-2.5-flash-image": {
+      "context": 65536,
+      "priced": true,
+      "reasoning": false,
+      "release_date": "2025-10-02"
+    },
     "gemini-2.5-flash-lite": {
       "context": 1048576,
       "reasoning": true,
@@ -94,6 +100,18 @@
       "reasoning": true,
       "release_date": "2025-12-17"
     },
+    "gemini-3-pro-image": {
+      "context": 65536,
+      "priced": true,
+      "reasoning": true,
+      "release_date": "2026-05-28"
+    },
+    "gemini-3.1-flash-image": {
+      "context": 131072,
+      "priced": true,
+      "reasoning": true,
+      "release_date": "2026-05-28"
+    },
     "gemini-3.1-flash-lite": {
       "context": 1048576,
       "reasoning": true,
@@ -108,6 +126,12 @@
       "context": 1048576,
       "reasoning": true,
       "release_date": "2026-05-07"
+    },
+    "gemini-3.1-flash-lite-image": {
+      "context": 65536,
+      "priced": true,
+      "reasoning": true,
+      "release_date": "2026-06-30"
     },
     "gemini-3.1-pro-preview": {
       "context": 1048576,
@@ -304,6 +328,24 @@
       "reasoning": true,
       "release_date": "2026-07-21"
     },
+    "gemini-nano-banana-2.1": {
+      "context": 131072,
+      "priced": true,
+      "reasoning": true,
+      "release_date": "2026-10-06"
+    },
+    "gemini-omni-1.1-flash": {
+      "context": 131072,
+      "priced": true,
+      "reasoning": true,
+      "release_date": "2026-08-27"
+    },
+    "gemini-omni-1.2-flash": {
+      "context": 131072,
+      "priced": true,
+      "reasoning": true,
+      "release_date": "2026-11-05"
+    },
     "gemini-pro-latest": {
       "context": 1048576,
       "reasoning": true,
@@ -330,6 +372,12 @@
       "context": 400000,
       "reasoning": true,
       "release_date": "2026-05-05"
+    },
+    "chatgpt-image-latest": {
+      "context": 0,
+      "priced": true,
+      "reasoning": false,
+      "release_date": "2025-12-16"
     },
     "gpt-4.1": {
       "context": 1047576,
@@ -861,6 +909,48 @@
       "reasoning": true,
       "release_date": "2026-08-07"
     },
+    "gpt-image-1-mini": {
+      "context": 0,
+      "priced": true,
+      "reasoning": false,
+      "release_date": "2025-09-26"
+    },
+    "gpt-image-1.5": {
+      "context": 0,
+      "priced": true,
+      "reasoning": false,
+      "release_date": "2025-11-25"
+    },
+    "gpt-image-2": {
+      "context": 0,
+      "priced": true,
+      "reasoning": false,
+      "release_date": "2026-04-21"
+    },
+    "gpt-image-2.5-flare": {
+      "context": 0,
+      "priced": true,
+      "reasoning": false,
+      "release_date": "2026-09-08"
+    },
+    "gpt-image-2.5-sunburst": {
+      "context": 0,
+      "priced": true,
+      "reasoning": false,
+      "release_date": "2026-09-08"
+    },
+    "gpt-image-2.6-flare": {
+      "context": 0,
+      "priced": true,
+      "reasoning": false,
+      "release_date": "2026-10-28"
+    },
+    "gpt-image-2.6-sunburst": {
+      "context": 0,
+      "priced": true,
+      "reasoning": false,
+      "release_date": "2026-10-28"
+    },
     "o3": {
       "context": 200000,
       "reasoning": true,
@@ -907,6 +997,30 @@
       "context": 262144,
       "reasoning": true,
       "release_date": "2026-09-23"
+    },
+    "alibaba/happyhorse-1.0": {
+      "context": 0,
+      "priced": true,
+      "reasoning": false,
+      "release_date": "2026-04-22"
+    },
+    "alibaba/happyhorse-1.1": {
+      "context": 0,
+      "priced": true,
+      "reasoning": false,
+      "release_date": "2026-06-16"
+    },
+    "alibaba/wan-3.0": {
+      "context": 0,
+      "priced": true,
+      "reasoning": false,
+      "release_date": "2026-08-06"
+    },
+    "alibaba/wan-3.0-prime": {
+      "context": 0,
+      "priced": true,
+      "reasoning": false,
+      "release_date": "2026-08-20"
     },
     "amazon/nova-2-lite-v1": {
       "context": 1000000,
@@ -1023,6 +1137,60 @@
       "reasoning": true,
       "release_date": "2026-11-10"
     },
+    "black-forest-labs/flux-3-image": {
+      "context": 0,
+      "priced": true,
+      "reasoning": false,
+      "release_date": "2026-10-01"
+    },
+    "black-forest-labs/flux-3-image-klein": {
+      "context": 0,
+      "priced": true,
+      "reasoning": false,
+      "release_date": "2026-10-15"
+    },
+    "black-forest-labs/flux-3-video": {
+      "context": 0,
+      "priced": true,
+      "reasoning": false,
+      "release_date": "2026-08-04"
+    },
+    "black-forest-labs/flux-video-edit": {
+      "context": 0,
+      "priced": true,
+      "reasoning": false,
+      "release_date": "2026-09"
+    },
+    "black-forest-labs/flux-video-upscale": {
+      "context": 0,
+      "priced": false,
+      "reasoning": false,
+      "release_date": "2026-08-20"
+    },
+    "black-forest-labs/flux.2-flex": {
+      "context": 0,
+      "priced": true,
+      "reasoning": false,
+      "release_date": "2025-11-25"
+    },
+    "black-forest-labs/flux.2-klein-4b": {
+      "context": 0,
+      "priced": true,
+      "reasoning": false,
+      "release_date": "2026-01-15"
+    },
+    "black-forest-labs/flux.2-max": {
+      "context": 0,
+      "priced": true,
+      "reasoning": false,
+      "release_date": "2025-12-16"
+    },
+    "black-forest-labs/flux.2-pro": {
+      "context": 0,
+      "priced": true,
+      "reasoning": false,
+      "release_date": "2025-11-25"
+    },
     "bytedance-seed/seed-2-1-turbo": {
       "context": 262144,
       "reasoning": true,
@@ -1037,6 +1205,66 @@
       "context": 262144,
       "reasoning": true,
       "release_date": "2026-02-14"
+    },
+    "bytedance-seed/seedream-4.5": {
+      "context": 0,
+      "priced": true,
+      "reasoning": false,
+      "release_date": "2025-12-03"
+    },
+    "bytedance-seed/seedream-5-0-flash": {
+      "context": 0,
+      "priced": true,
+      "reasoning": false,
+      "release_date": "2026-09"
+    },
+    "bytedance-seed/seedream-5-0-lite": {
+      "context": 0,
+      "priced": true,
+      "reasoning": false,
+      "release_date": "2026-02-13"
+    },
+    "bytedance-seed/seedream-5-0-pro": {
+      "context": 0,
+      "priced": true,
+      "reasoning": false,
+      "release_date": "2026-07-08"
+    },
+    "bytedance-seed/seedream-5-5": {
+      "context": 0,
+      "priced": false,
+      "reasoning": false,
+      "release_date": "2026-11-12"
+    },
+    "bytedance/seedance-2.0": {
+      "context": 0,
+      "priced": true,
+      "reasoning": false,
+      "release_date": "2026-02-12"
+    },
+    "bytedance/seedance-2.0-fast": {
+      "context": 0,
+      "priced": true,
+      "reasoning": false,
+      "release_date": "2026-02-12"
+    },
+    "bytedance/seedance-2.0-mini": {
+      "context": 0,
+      "priced": true,
+      "reasoning": false,
+      "release_date": "2026-06-15"
+    },
+    "bytedance/seedance-2.5": {
+      "context": 0,
+      "priced": true,
+      "reasoning": false,
+      "release_date": "2026-07-31"
+    },
+    "bytedance/seedance-2.5-flash": {
+      "context": 0,
+      "priced": true,
+      "reasoning": false,
+      "release_date": "2026-11-12"
     },
     "cohere/command-a": {
       "context": 256000,
@@ -1148,6 +1376,12 @@
       "reasoning": true,
       "release_date": "2025-06-17"
     },
+    "google/gemini-2.5-flash-image": {
+      "context": 32768,
+      "priced": true,
+      "reasoning": false,
+      "release_date": "2025-10-02"
+    },
     "google/gemini-2.5-flash-lite": {
       "context": 1048576,
       "reasoning": true,
@@ -1168,10 +1402,40 @@
       "reasoning": true,
       "release_date": "2025-12-17"
     },
+    "google/gemini-3-pro-image": {
+      "context": 131072,
+      "priced": true,
+      "reasoning": true,
+      "release_date": "2026-05-28"
+    },
+    "google/gemini-3-pro-image-preview": {
+      "context": 65536,
+      "priced": true,
+      "reasoning": true,
+      "release_date": "2025-11-20"
+    },
+    "google/gemini-3.1-flash-image": {
+      "context": 131072,
+      "priced": true,
+      "reasoning": true,
+      "release_date": "2026-05-28"
+    },
+    "google/gemini-3.1-flash-image-preview": {
+      "context": 65536,
+      "priced": true,
+      "reasoning": true,
+      "release_date": "2026-02-26"
+    },
     "google/gemini-3.1-flash-lite": {
       "context": 1048576,
       "reasoning": true,
       "release_date": "2026-05-07"
+    },
+    "google/gemini-3.1-flash-lite-image": {
+      "context": 65536,
+      "priced": true,
+      "reasoning": true,
+      "release_date": "2026-06-30"
     },
     "google/gemini-3.1-flash-lite-preview": {
       "context": 1048576,
@@ -1233,6 +1497,24 @@
       "reasoning": true,
       "release_date": "2026-11-18"
     },
+    "google/gemini-nano-banana-2.1": {
+      "context": 65536,
+      "priced": true,
+      "reasoning": true,
+      "release_date": "2026-10-06"
+    },
+    "google/gemini-omni-1.1-flash": {
+      "context": 131072,
+      "priced": true,
+      "reasoning": true,
+      "release_date": "2026-08-27"
+    },
+    "google/gemini-omni-1.2-flash": {
+      "context": 131072,
+      "priced": true,
+      "reasoning": true,
+      "release_date": "2026-11-05"
+    },
     "google/gemma-3-12b-it": {
       "context": 131072,
       "reasoning": false,
@@ -1262,6 +1544,48 @@
       "context": 262144,
       "reasoning": true,
       "release_date": "2026-04-02"
+    },
+    "google/veo-3.1": {
+      "context": 1024,
+      "priced": true,
+      "reasoning": false,
+      "release_date": "2025-10-15"
+    },
+    "google/veo-3.1-fast": {
+      "context": 1024,
+      "priced": true,
+      "reasoning": false,
+      "release_date": "2025-10-15"
+    },
+    "google/veo-3.1-lite": {
+      "context": 1024,
+      "priced": true,
+      "reasoning": false,
+      "release_date": "2026-03-31"
+    },
+    "heygen/avatar-iv": {
+      "context": 0,
+      "priced": true,
+      "reasoning": false,
+      "release_date": "2025-05"
+    },
+    "heygen/heygen-avatar-6": {
+      "context": 0,
+      "priced": true,
+      "reasoning": false,
+      "release_date": "2026-11-17"
+    },
+    "heygen/heygen-avatar-6-turbo": {
+      "context": 0,
+      "priced": true,
+      "reasoning": false,
+      "release_date": "2026-11-17"
+    },
+    "heygen/heygen-video-1": {
+      "context": 0,
+      "priced": false,
+      "reasoning": false,
+      "release_date": "2026-09-30"
     },
     "ibm-granite/granite-4.2-8b": {
       "context": 131072,
@@ -1297,6 +1621,30 @@
       "context": 131072,
       "reasoning": true,
       "release_date": "2026-11-19"
+    },
+    "krea/k3-edit": {
+      "context": 0,
+      "priced": false,
+      "reasoning": false,
+      "release_date": "2026-10-15"
+    },
+    "krea/krea-2-large": {
+      "context": 0,
+      "priced": false,
+      "reasoning": false,
+      "release_date": "2026-05-12"
+    },
+    "krea/krea-2-medium": {
+      "context": 0,
+      "priced": false,
+      "reasoning": false,
+      "release_date": "2026-05-12"
+    },
+    "krea/krea-2-medium-turbo": {
+      "context": 0,
+      "priced": false,
+      "reasoning": false,
+      "release_date": "2026-06-03"
     },
     "kt/midm-k-3.0-pro": {
       "context": 261795,
@@ -1353,6 +1701,12 @@
       "reasoning": true,
       "release_date": "2026-08-10"
     },
+    "meta/muse-image": {
+      "context": 0,
+      "priced": true,
+      "reasoning": false,
+      "release_date": "2026-07-07"
+    },
     "meta/muse-spark-1.1": {
       "context": 1048576,
       "reasoning": true,
@@ -1387,6 +1741,42 @@
       "context": 1048576,
       "reasoning": true,
       "release_date": "2026-10-12"
+    },
+    "microsoft/mai-image-2.5": {
+      "context": 32000,
+      "priced": true,
+      "reasoning": false,
+      "release_date": "2026-06-02"
+    },
+    "microsoft/mai-image-2.5-pro": {
+      "context": 32000,
+      "priced": true,
+      "reasoning": false,
+      "release_date": "2026-07-23"
+    },
+    "microsoft/mai-image-2.6": {
+      "context": 32000,
+      "priced": true,
+      "reasoning": false,
+      "release_date": "2026-08-14"
+    },
+    "microsoft/mai-image-2.6-flash": {
+      "context": 32000,
+      "priced": true,
+      "reasoning": false,
+      "release_date": "2026-09-04"
+    },
+    "microsoft/mai-image-2.7": {
+      "context": 32000,
+      "priced": true,
+      "reasoning": false,
+      "release_date": "2026-11-17"
+    },
+    "microsoft/mai-image-2.7-flash": {
+      "context": 32000,
+      "priced": true,
+      "reasoning": false,
+      "release_date": "2026-11-17"
     },
     "minimax/minimax-m2.5": {
       "context": 65536,
@@ -1653,6 +2043,18 @@
       "reasoning": true,
       "release_date": "2025-08-07"
     },
+    "openai/gpt-5-image": {
+      "context": 400000,
+      "priced": true,
+      "reasoning": true,
+      "release_date": "2025-10-14"
+    },
+    "openai/gpt-5-image-mini": {
+      "context": 400000,
+      "priced": true,
+      "reasoning": true,
+      "release_date": "2025-10-16"
+    },
     "openai/gpt-5-mini": {
       "context": 400000,
       "reasoning": true,
@@ -1712,6 +2114,12 @@
       "context": 1050000,
       "reasoning": true,
       "release_date": "2026-03-05"
+    },
+    "openai/gpt-5.4-image-2": {
+      "context": 272000,
+      "priced": true,
+      "reasoning": true,
+      "release_date": "2026-04-21"
     },
     "openai/gpt-5.4-mini": {
       "context": 400000,
@@ -1853,6 +2261,48 @@
       "reasoning": false,
       "release_date": "2026-05-05"
     },
+    "openai/gpt-image-1": {
+      "context": 0,
+      "priced": true,
+      "reasoning": false,
+      "release_date": "2025-04-24"
+    },
+    "openai/gpt-image-1-mini": {
+      "context": 0,
+      "priced": true,
+      "reasoning": false,
+      "release_date": "2025-10-06"
+    },
+    "openai/gpt-image-2": {
+      "context": 0,
+      "priced": true,
+      "reasoning": false,
+      "release_date": "2026-04-21"
+    },
+    "openai/gpt-image-2.5-flare": {
+      "context": 0,
+      "priced": true,
+      "reasoning": false,
+      "release_date": "2026-09-08"
+    },
+    "openai/gpt-image-2.5-sunburst": {
+      "context": 0,
+      "priced": true,
+      "reasoning": false,
+      "release_date": "2026-09-08"
+    },
+    "openai/gpt-image-2.6-flare": {
+      "context": 0,
+      "priced": true,
+      "reasoning": false,
+      "release_date": "2026-10-28"
+    },
+    "openai/gpt-image-2.6-sunburst": {
+      "context": 0,
+      "priced": true,
+      "reasoning": false,
+      "release_date": "2026-10-28"
+    },
     "openai/gpt-oss-120b": {
       "context": 131072,
       "reasoning": true,
@@ -1917,6 +2367,30 @@
       "context": 32768,
       "reasoning": false,
       "release_date": "2024-09-19"
+    },
+    "qwen/qwen-image-2.1-pro": {
+      "context": 0,
+      "priced": true,
+      "reasoning": false,
+      "release_date": "2026-10-02"
+    },
+    "qwen/qwen-image-2.1-turbo": {
+      "context": 0,
+      "priced": true,
+      "reasoning": false,
+      "release_date": "2026-10-09"
+    },
+    "qwen/qwen-image-3": {
+      "context": 0,
+      "priced": true,
+      "reasoning": false,
+      "release_date": "2026-08-05"
+    },
+    "qwen/qwen-image-3-pro": {
+      "context": 0,
+      "priced": true,
+      "reasoning": false,
+      "release_date": "2026-08-05"
     },
     "qwen/qwen-plus": {
       "context": 1000000,
@@ -2108,6 +2582,114 @@
       "reasoning": true,
       "release_date": "2026-11-21"
     },
+    "recraft/recraft-v3": {
+      "context": 0,
+      "priced": true,
+      "reasoning": false,
+      "release_date": "2024-10-30"
+    },
+    "recraft/recraft-v4": {
+      "context": 0,
+      "priced": true,
+      "reasoning": false,
+      "release_date": "2026-02-17"
+    },
+    "recraft/recraft-v4-pro": {
+      "context": 0,
+      "priced": true,
+      "reasoning": false,
+      "release_date": "2026-02-17"
+    },
+    "recraft/recraft-v4-pro-vector": {
+      "context": 0,
+      "priced": true,
+      "reasoning": false,
+      "release_date": "2026-02-17"
+    },
+    "recraft/recraft-v4-styles": {
+      "context": 0,
+      "priced": false,
+      "reasoning": false,
+      "release_date": "2026-08-26"
+    },
+    "recraft/recraft-v4-styles-pro": {
+      "context": 0,
+      "priced": false,
+      "reasoning": false,
+      "release_date": "2026-08-26"
+    },
+    "recraft/recraft-v4-styles-pro-vector": {
+      "context": 0,
+      "priced": false,
+      "reasoning": false,
+      "release_date": "2026-08-26"
+    },
+    "recraft/recraft-v4-styles-vector": {
+      "context": 0,
+      "priced": false,
+      "reasoning": false,
+      "release_date": "2026-08-26"
+    },
+    "recraft/recraft-v4-vector": {
+      "context": 0,
+      "priced": true,
+      "reasoning": false,
+      "release_date": "2026-02-17"
+    },
+    "recraft/recraft-v4.1": {
+      "context": 0,
+      "priced": true,
+      "reasoning": false,
+      "release_date": "2026-05-14"
+    },
+    "recraft/recraft-v4.1-flash": {
+      "context": 0,
+      "priced": true,
+      "reasoning": false,
+      "release_date": "2026-09-23"
+    },
+    "recraft/recraft-v4.1-flash-v2": {
+      "context": 65536,
+      "priced": true,
+      "reasoning": false,
+      "release_date": "2026-11-13"
+    },
+    "recraft/recraft-v4.1-flash-v2:free": {
+      "context": 65536,
+      "priced": false,
+      "reasoning": false,
+      "release_date": "2026-11-13"
+    },
+    "recraft/recraft-v4.1-pro": {
+      "context": 0,
+      "priced": true,
+      "reasoning": false,
+      "release_date": "2026-05-14"
+    },
+    "recraft/recraft-v4.1-pro-vector": {
+      "context": 0,
+      "priced": true,
+      "reasoning": false,
+      "release_date": "2026-05-14"
+    },
+    "recraft/recraft-v4.1-utility": {
+      "context": 0,
+      "priced": true,
+      "reasoning": false,
+      "release_date": "2026-05-14"
+    },
+    "recraft/recraft-v4.1-utility-pro": {
+      "context": 0,
+      "priced": true,
+      "reasoning": false,
+      "release_date": "2026-05-14"
+    },
+    "recraft/recraft-v4.1-vector": {
+      "context": 0,
+      "priced": true,
+      "reasoning": false,
+      "release_date": "2026-05-14"
+    },
     "recursive/flint-v1.0:free": {
       "context": 262144,
       "reasoning": true,
@@ -2133,6 +2715,18 @@
       "reasoning": true,
       "release_date": "2026-11-04"
     },
+    "runway/aleph-2": {
+      "context": 0,
+      "priced": false,
+      "reasoning": false,
+      "release_date": "2026-06-02"
+    },
+    "runway/gen-4.5": {
+      "context": 0,
+      "priced": true,
+      "reasoning": false,
+      "release_date": "2025-12-01"
+    },
     "sakana/fugu-max": {
       "context": 1000000,
       "reasoning": true,
@@ -2153,6 +2747,36 @@
       "reasoning": true,
       "release_date": "2026-08-03"
     },
+    "sourceful/riverflow-v2-fast": {
+      "context": 0,
+      "priced": false,
+      "reasoning": false,
+      "release_date": "2026-02-02"
+    },
+    "sourceful/riverflow-v2-pro": {
+      "context": 0,
+      "priced": false,
+      "reasoning": false,
+      "release_date": "2026-02-02"
+    },
+    "sourceful/riverflow-v2.5-fast": {
+      "context": 0,
+      "priced": false,
+      "reasoning": false,
+      "release_date": "2026-06-05"
+    },
+    "sourceful/riverflow-v2.5-pro": {
+      "context": 0,
+      "priced": false,
+      "reasoning": false,
+      "release_date": "2026-06-05"
+    },
+    "sourceful/riverflow-v2.6-pro": {
+      "context": 32768,
+      "priced": false,
+      "reasoning": false,
+      "release_date": "2026-10-29"
+    },
     "stepfun/step-3.7-flash": {
       "context": 256000,
       "reasoning": true,
@@ -2162,6 +2786,24 @@
       "context": 1000000,
       "reasoning": true,
       "release_date": "2026-09-16"
+    },
+    "tbc/mischief-1": {
+      "context": 0,
+      "priced": true,
+      "reasoning": false,
+      "release_date": "2026-10-30"
+    },
+    "tencent/hy-image-v3.5-preview": {
+      "context": 100000,
+      "priced": true,
+      "reasoning": false,
+      "release_date": "2026-09-22"
+    },
+    "tencent/hy-world-2.1-panorama": {
+      "context": 4096,
+      "priced": true,
+      "reasoning": false,
+      "release_date": "2026-11-13"
     },
     "tencent/hy3": {
       "context": 262144,
@@ -2247,6 +2889,30 @@
       "context": 500000,
       "reasoning": true,
       "release_date": "2026-09-21"
+    },
+    "x-ai/grok-imagine-image-2.0": {
+      "context": 64000,
+      "priced": true,
+      "reasoning": false,
+      "release_date": "2026-08-07"
+    },
+    "x-ai/grok-imagine-video": {
+      "context": 0,
+      "priced": true,
+      "reasoning": false,
+      "release_date": "2026-01-28"
+    },
+    "x-ai/grok-imagine-video-1.5": {
+      "context": 1024,
+      "priced": true,
+      "reasoning": false,
+      "release_date": "2026-05-30"
+    },
+    "x-ai/grok-imagine-video-1.5-lite": {
+      "context": 1024,
+      "priced": true,
+      "reasoning": false,
+      "release_date": "2026-10-01"
     },
     "xiaomi/mimo-v2.6-flash": {
       "context": 1048576,

@@ -3,7 +3,7 @@
  *
  *   1. packages/guardrails/managed/model-policy.json   (admin admission policy)
  *   2. packages/guardrails/profile/model-policy.json   (packaged admission policy)
- *   3. guardrail-patterns.ts `paid`                (free-vs-paid classification)
+ *   3. guardrail-patterns.ts `paid` and `paidMedia`  (free-vs-paid classification)
  *
  * 2026-09-02: all three were stale. `glm-5.3-flash` (released 2026-08-26) was
  * absent everywhere, as were `claude-opus-5`, `claude-sonnet-5` and
@@ -26,7 +26,7 @@ import managedConfig from "../../managed/opencode.json"
 import managedPolicy from "../../managed/model-policy.json"
 import profileConfig from "../opencode.json"
 import profilePolicy from "../model-policy.json"
-import { free, paid, preview } from "./guardrail-patterns"
+import { free, paid, paidMedia, preview } from "./guardrail-patterns"
 
 const managed = { ...managedConfig, ...managedPolicy }
 const profile = { ...profileConfig, ...profilePolicy }
@@ -114,6 +114,185 @@ describe("model whitelist stays consistent across its copies", () => {
       )
       expect(missing).toEqual([])
     }
+  })
+
+  // The image and video tools send a model request of their own; the 2.x adapter judges the model each of them
+  // resolved on this whitelist (2026-11-28), so every image and video model of an admitted provider has to be in it.
+  test("every image and video model the upstream catalog offers for an admitted provider is whitelisted", async () => {
+    const catalog = await offered
+    for (const config of [managed as Config, profile as Config]) {
+      const missing = providers(config).flatMap((providerID) =>
+        (catalog.get(providerID) ?? [])
+          .filter((model) => model.type === "image" || model.type === "video")
+          .map((model) => String(model.id))
+          .filter((modelID) => !whitelist(config, providerID).includes(modelID))
+          .map((modelID) => `${providerID}/${modelID}`),
+      )
+      expect(missing).toEqual([])
+    }
+  })
+
+  // Core keeps per-token text prices only (packages/core/src/models-dev.ts `cost`), so a media model priced per image
+  // or per second reads as cost 0. free() must still tell it from a free tier: `paidMedia` (and `paid` for the plan
+  // providers) lists the billed ones. Billed here means the catalog's own text names a `price` above zero: read off the
+  // raw snapshot, not through the sync script's `priced()`, so the two are checked against each other.
+  // (A multiplier's `price` scales a price, so `multipliers` is dropped before the text is read.)
+  const billed = (cost: unknown) =>
+    JSON.stringify(cost ?? null, (key, value: unknown) => (key === "multipliers" ? undefined : value))
+      .match(/"price":\s*\d+(?:\.\d+)?(?:e[+-]?\d+)?/gi)
+      ?.some((price) => Number(price.split(":")[1]) > 0) ?? false
+  const source = Bun.file(
+    fileURLToPath(new URL("../../../core/src/models-dev/snapshot.txt", import.meta.url)),
+  ).json() as Promise<Record<string, { models: Record<string, { cost?: unknown }> }>>
+  const committed = Bun.file(
+    fileURLToPath(new URL("../../model-catalog-snapshot.json", import.meta.url)),
+  ).json() as Promise<Record<string, Record<string, { priced?: boolean }>>>
+
+  test("a billed image or video model is not read as a free tier at its catalog cost, and a free one still is", async () => {
+    const [catalog, raw] = await Promise.all([offered, source])
+    const media = providers(managed as Config).flatMap((providerID) =>
+      (catalog.get(providerID) ?? [])
+        .filter((model) => model.type === "image" || model.type === "video")
+        .map((model) => ({
+          providerID,
+          id: String(model.id),
+          cost: model.cost[0],
+          billed: billed(raw[providerID]?.models?.[String(model.modelID)]?.cost),
+        })),
+    )
+    // Both kinds are in the catalog; otherwise the assertion below proves nothing.
+    expect(new Set(media.map((model) => model.billed))).toEqual(new Set([true, false]))
+    for (const model of media) {
+      expect(whitelist(managed as Config, model.providerID), model.id).toContain(model.id)
+      expect(free({ providerID: model.providerID, id: model.id, cost: model.cost }), model.id).toBe(!model.billed)
+    }
+  })
+
+  test("`paidMedia` names admitted providers and holds exactly their billed image and video models", async () => {
+    // The script replaces the set from the catalog (`--apply`), so a stale id fails here too: it would let a model
+    // the catalog no longer prices through denyFree.
+    const [catalog, raw, snapshot] = await Promise.all([offered, source, committed])
+    for (const [id, ids] of Object.entries(paidMedia)) {
+      expect(providers(managed as Config)).toContain(id)
+      expect(Object.keys(paid)).not.toContain(id) // a provider is classified in one of the two
+      // Every billed media model core offers is listed. (The script's snapshot also holds ids core does not offer,
+      // such as openrouter's video models, so the sets are not compared for equality.)
+      for (const model of (catalog.get(id) ?? []).filter((model) => model.type === "image" || model.type === "video"))
+        if (billed(raw[id]?.models?.[String(model.modelID)]?.cost))
+          expect(ids, `${id}/${model.id}`).toContain(String(model.id))
+      // ...and nothing is listed that the committed snapshot does not bill.
+      for (const model of ids) expect(snapshot[id]?.[model]?.priced, `${id}/${model}`).toBe(true)
+      for (const model of ids) expect(whitelist(managed as Config, id), model).toContain(model)
+    }
+  })
+
+  // The script writes ids into the `Set` entries of guardrail-patterns.ts as text. Its first pattern searched the whole
+  // file and ran on from a one-line entry into the next literal, deleting `paidMedia` on the way; the writer now
+  // works on one literal's body. The driver imports the script and prints what the writer makes of a small text.
+  test("the sync script fills a Set entry, of any layout, without touching what follows it", () => {
+    const text = [
+      "export const paid: Record<string, Set<string>> = {",
+      '  "zai-coding-plan": new Set([',
+      '    "glm-5.3",',
+      "  ]),",
+      '  "cor-os": new Set(["cor-qwen3.6-35b"]),',
+      "}",
+      "",
+      "/** media */",
+      "export const paidMedia: Record<string, Set<string>> = {",
+      "  google: new Set([]),",
+      "}",
+      "",
+    ].join("\n")
+    const driver = [
+      "import importlib.util, sys",
+      'spec = importlib.util.spec_from_file_location("sync_model_whitelist", sys.argv[1])',
+      "module = importlib.util.module_from_spec(spec)",
+      "spec.loader.exec_module(module)",
+      "text = sys.argv[2]",
+      'text = module.fill_set_literal(text, "paid", {"zai-coding-plan": ["glm-5.4"], "cor-os": ["gemma4-13b"]})',
+      'text = module.fill_set_literal(text, "paidMedia", {"google": ["gemini-3-pro-image"]}, replace=True)',
+      "sys.stdout.buffer.write(text.encode())", // bytes: a text-mode stdout on Windows would rewrite the line endings
+    ].join("\n")
+    const run = Bun.spawnSync(
+      [
+        "python3",
+        "-B",
+        "-",
+        fileURLToPath(new URL("../../../../scripts/sync-model-whitelist.py", import.meta.url)),
+        text,
+      ],
+      { stdin: Buffer.from(driver) },
+    )
+    expect(new TextDecoder().decode(run.stderr)).toBe("")
+    expect(run.exitCode).toBe(0)
+    expect(new TextDecoder().decode(run.stdout)).toBe(
+      [
+        "export const paid: Record<string, Set<string>> = {",
+        '  "zai-coding-plan": new Set([',
+        '    "glm-5.3",',
+        '    "glm-5.4",',
+        "  ]),",
+        '  "cor-os": new Set([',
+        '    "cor-qwen3.6-35b",',
+        '    "gemma4-13b",',
+        "  ]),",
+        "}",
+        "",
+        "/** media */",
+        "export const paidMedia: Record<string, Set<string>> = {",
+        "  google: new Set([",
+        '    "gemini-3-pro-image",',
+        "  ]),",
+        "}",
+        "",
+      ].join("\n"),
+    )
+  })
+
+  // `paidMedia` is derived from the snapshot's prices, and a catalog without prices (a v1 `api.json`) leaves it alone;
+  // the no-arg check reports a billed id the bundled catalog dropped. The driver imports the script and prints what
+  // these two functions make of small inputs.
+  test("the sync script derives `paidMedia` from the prices it is given, and reports a billed id the catalog dropped", () => {
+    const driver = [
+      "import importlib.util, json, sys",
+      'spec = importlib.util.spec_from_file_location("sync_model_whitelist", sys.argv[1])',
+      "module = importlib.util.module_from_spec(spec)",
+      "spec.loader.exec_module(module)",
+      'typed = {"openrouter": {"a": {"priced": True}, "b": {"priced": False}}, "google": {"c": {"priced": True}}}',
+      'untyped = {"openrouter": {"a": {}}}',
+      'untyped_check = [p for p in module.check(untyped) if "paidMedia" in p]',
+      'gone = {"openrouter": {"zz-gone-media": {"priced": True}}}',
+      "print(json.dumps({",
+      '    "billed": module.billed_media(typed),',
+      '    "untyped": module.billed_media(untyped),',
+      '    "untypedCheck": untyped_check,',
+      '    "gone": module.upstream_drift(gone),',
+      "}, sort_keys=True))",
+    ].join("\n")
+    const run = Bun.spawnSync(
+      [
+        "python3",
+        "-B",
+        "-",
+        fileURLToPath(new URL("../../../../scripts/sync-model-whitelist.py", import.meta.url)),
+        "",
+      ],
+      { stdin: Buffer.from(driver) },
+    )
+    expect(new TextDecoder().decode(run.stderr)).toBe("")
+    expect(run.exitCode).toBe(0)
+    const out = JSON.parse(new TextDecoder().decode(run.stdout)) as {
+      billed: Record<string, string[]>
+      untyped: Record<string, string[]>
+      untypedCheck: string[]
+      gone: string[]
+    }
+    expect(out.billed).toEqual({ google: ["c"], openrouter: ["a"] })
+    expect(out.untyped).toEqual({})
+    // A snapshot without prices says nothing about billing: nothing in `paidMedia` is stale.
+    expect(out.untypedCheck).toEqual([])
+    expect(out.gone.some((problem) => /zz-gone-media/.test(problem) && /no longer offers/.test(problem))).toBe(true)
   })
 
   // A fork-side copy of a catalog model freezes its prices and capabilities on the day it was copied:

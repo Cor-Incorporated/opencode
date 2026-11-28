@@ -117,6 +117,7 @@ function fakeCtx(directory: string) {
       },
     },
     shell: { hook: reg("shell") },
+    permission: { hook: reg("permission") },
     event: {
       subscribe: () =>
         (async function* () {
@@ -147,7 +148,7 @@ describe("F1 guardrail v2 entry: hooks register on the 2.x ctx and keep their ef
   const dir = mkdtempSync(join(tmpdir(), "guardrails-v2-"))
   const f = fakeCtx(dir)
 
-  test("setup registers prompt/context/compaction/tool/shell hooks", async () => {
+  test("setup registers prompt/context/compaction/tool/shell/permission hooks", async () => {
     await guardrailV2.setup(f.ctx)
     expect([...f.hooks.keys()].sort()).toEqual(
       [
@@ -159,6 +160,7 @@ describe("F1 guardrail v2 entry: hooks register on the 2.x ctx and keep their ef
         "shell.create.before",
         "tool.execute.after",
         "tool.execute.before",
+        "permission.evaluate",
       ].sort(),
     )
   })
