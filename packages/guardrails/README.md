@@ -120,7 +120,7 @@ Current contents focus on the first thin-distribution slice:
 - packaged custom config dir profile
 - packaged plugin for runtime guardrail hooks
 - guarded `implement` and `review` agents plus packaged `/implement`, `/review`, `/ship`, and `/handoff` workflow commands
-- declarative provider admission policy for `zai-coding-plan`, `openai`, `deepseek`, and the isolated OpenRouter evaluation lane
+- declarative provider admission policy; the admitted providers are listed under "Provider admission" below
 - scenario coverage for managed config precedence, project-local asset compatibility, plugin behavior, and workflow safety defaults
 
 Planned next slices are tracked in the fork:
@@ -162,11 +162,23 @@ The packaged profile defaults to the `implement` agent. Review and release-readi
 
 **Working directory**: both profiles deny the `cd` tool (`permission.cd`). Upstream's session cwd (set by `cd` and read while the `machines` flag is on, the default in local and dev builds) moves where core resolves a bare path, while the guardrail plugin cannot read that cwd and still judges the path at the session's directory; after `cd ..` a path such as `<location>/.opencode/guardrails/state.json` would reach the plugin-owned state unjudged. A denied tool is not offered to the model at all. Agents change directory with a shell `workdir` or an absolute path instead (`profile/src/native-config.test.ts` pins the deny).
 
-Provider admission is packaged here. Standard work is admitted on `zai-coding-plan`, `openai`, and `deepseek`;
-OpenRouter remains available for multi-vendor routing and evaluation. Native `provider.use` policies enumerate the
-admitted providers. Model allowlists remain an independent request gate in `model-policy.json`. The `zai` platform
-lane (`api.z.ai/api/paas/v4`) is excluded from both provider admission and model policy; enabling it requires its own
-Standard API credential and billing entitlement.
+### Provider admission
+
+Admission is default-deny and lives in `profile/opencode.json` and `managed/opencode.json`: `policies` denies `provider.use` on `*` and allows the providers named after it, and upstream removes a denied provider before anything lists it. The profile loads before the user's global, project and `OPENCODE_CONFIG_CONTENT` layers, and the earlier-loaded document wins a policy tie, so **a credential alone never makes a provider appear, and no user or project config can add one**. On 2026-11-28 a Gemini key was set and "Google" was missing from the picker for that reason.
+
+The admitted providers are `zai-coding-plan`, `openai`, `deepseek`, `openrouter`, `google`, `cor-local` and `cor-os`. Each is also declared under `providers` (an empty block for a catalog provider) and has a whitelist in both `model-policy.json` copies. The guardrail plugin checks that whitelist on the session's model requests (the prompt, compaction, `generate` and `title` hooks). It does not run for the image and video tools, so an admitted provider's image and video models can be reached through those tools without being whitelisted; that holds for every admitted provider, `google` included (its 5 image and 2 video models are neither whitelisted nor blocked). At request time, preview ids, models whose status is not active and free-tier models are refused as for the other providers.
+
+A declared catalog provider is listed before it has a key; its requests then fail at the provider until one is set (`GEMINI_API_KEY`, `GOOGLE_GENERATIVE_AI_API_KEY` or `GOOGLE_API_KEY` for `google`, or `opencode auth login`). `google` is not in `paid`: every chat model it offers carries a price except the two Gemma models, which are a free tier. The `zai` platform lane (`api.z.ai/api/paas/v4`) is not admitted; enabling it requires its own Standard API credential and billing entitlement (see "ZHIPU_API_KEY (z.ai lane credential bridge)" below).
+
+To admit a provider, name it everywhere `profile/src/provider-admission.test.ts` reads; the test names what is missing:
+
+1. `policies`: one more `provider.use` allow after the catch-all deny, in both `opencode.json` copies.
+2. `providers`: one block in both copies (`{}` for a catalog provider; a full definition for a fork-only lane such as `cor-os`).
+3. Model ids. For a provider the catalog lists, `python3 scripts/sync-model-whitelist.py --refresh-snapshot --apply` writes its whitelist into both `model-policy.json` copies. For any other provider, write the model ids into both copies by hand, as `cor-os` does: the script only knows catalog providers, a provider it does not know gets an empty whitelist, and the runtime loader rejects the whole policy while one whitelist is empty (every model request is then denied).
+4. Cost. A provider whose models report cost 0 while a plan bills them goes into `PAID_PROVIDERS` in that script and gets a `paid` entry in `profile/src/guardrail-patterns.ts`. The script only fills entries that already exist, so add the `paid` entry first.
+5. The list of admitted providers above.
+
+Two warnings keep a hidden provider from being a mystery, and `OPENCODE_GUARDRAILS_HIDDEN_NOTICE=off` turns both off. At every launch `bin/opencode-guardrails` prints on stderr an environment variable that is set, ends in `_API_KEY`, and is declared only by providers the profile denies (`provider-env.json`, which the same script refreshes from the catalog). A variable an admitted provider also declares, such as `ZHIPU_API_KEY`, is not reported; neither is a general credential a provider merely accepts, such as `GITHUB_TOKEN` or `AWS_ACCESS_KEY_ID`. A key with another name (`BAILING_API_TOKEN`), or one the catalog does not list for its provider, is not reported either, and a few catalog names are generic enough to belong to another tool (`NOVA_API_KEY`, `ECHO_API_KEY`). After a successful `opencode auth login` on the private server, the launcher names the catalog providers a credential was stored for that the profile denies; it does not look after a login against another server. Both warnings read provider names only (`bin/hidden-providers.js`).
 
 ## Z.AI Coding Plan credentials and model access
 
