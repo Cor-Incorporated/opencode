@@ -112,6 +112,19 @@ function keepGlobalConfig() {
   }
 }
 
+/**
+ * gh reads its config from `$XDG_CONFIG_HOME/gh`. A wrapper that overrides XDG_CONFIG_HOME for opencode's own state
+ * (the live `opencode2` launcher does) thereby hides `~/.config/gh` from every gh call of the session, and the
+ * packaged `/ship` and `/review` commands fail with "not logged into any GitHub hosts" (measured 2026-11-28). Hand
+ * the real directory back through GH_CONFIG_DIR, unless gh has a config under the override or one was already set.
+ */
+function keepGhConfig() {
+  if (process.env.GH_CONFIG_DIR || !process.env.XDG_CONFIG_HOME) return
+  const real = path.join(os.homedir(), ".config", "gh")
+  if (!fs.existsSync(path.join(process.env.XDG_CONFIG_HOME, "gh", "hosts.yml")) && fs.existsSync(path.join(real, "hosts.yml")))
+    process.env.GH_CONFIG_DIR = real
+}
+
 /** OPENCODE_CONFIG_CONTENT layer with the extra plugin directories, merged into any content already there. */
 function extraPlugins() {
   const dirs = (process.env.OPENCODE_GUARDRAILS_EXTRA_PLUGINS || "")
@@ -183,6 +196,7 @@ const argv = process.argv.slice(2)
 load(process.cwd())
 process.env.OPENCODE_CONFIG_DIR ||= dir
 keepGlobalConfig()
+keepGhConfig()
 applyCorLocalDefaults()
 applyZaiAuthDefaults()
 extraPlugins()
