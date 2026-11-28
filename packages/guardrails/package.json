@@ -12,6 +12,7 @@
     "bin",
     "managed",
     "profile",
+    "provider-env.json",
     "README.md"
   ],
   "scripts": {
