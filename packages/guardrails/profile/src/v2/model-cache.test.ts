@@ -50,8 +50,9 @@ async function fixture() {
       },
     },
     model: {
-      list: async () => {
-        state.calls++
+      // One refresh reads the catalog twice: the chat models, then the image and video ones (the media gate).
+      list: async (input?: { types?: string[] }) => {
+        if (!input?.types) state.calls++
         if (state.failure) throw state.failure
         return { data: structuredClone(state.models) }
       },
