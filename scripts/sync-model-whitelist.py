@@ -395,7 +395,36 @@ def upstream_drift(snapshot: dict) -> list[str]:
                 + (f" ... +{len(reflagged) - 8}" if len(reflagged) > 8 else "")
                 + " -- run --refresh-snapshot --apply"
             )
+        # The whitelist keeps ids the catalog drops (by design); `paidMedia` must not keep their billing.
+        gone = sorted(
+            mid
+            for mid, entry in snapshot.get(pid, {}).items()
+            if entry.get("priced") and mid not in models
+        )
+        if gone:
+            problems.append(
+                f"{pid}: {len(gone)} models the committed snapshot lists as billed that "
+                f"{DEFAULT_CATALOG.relative_to(ROOT)} no longer offers: "
+                + ", ".join(gone[:8])
+                + (f" ... +{len(gone) - 8}" if len(gone) > 8 else "")
+                + " -- run --refresh-snapshot --apply"
+            )
     return problems
+
+
+def billed_media(snapshot: dict) -> dict[str, list[str]]:
+    """Per provider outside PAID_PROVIDERS, the billed image and video models `paidMedia` is made equal to.
+
+    A snapshot without one `priced` flag comes from a catalog that does not type its models (a v1 `api.json`). It
+    says nothing about media prices, so it must not empty the sets: nothing is returned for them.
+    """
+    if not any("priced" in entry for models in snapshot.values() for entry in models.values()):
+        return {}
+    return {
+        pid: sorted(mid for mid, entry in snapshot.get(pid, {}).items() if entry.get("priced"))
+        for pid in enabled_providers()
+        if pid not in PAID_PROVIDERS
+    }
 
 
 def apply(snapshot: dict) -> dict[str, int]:
@@ -403,7 +432,6 @@ def apply(snapshot: dict) -> dict[str, int]:
     paid = set_literal("paid")
     merged: dict[str, list[str]] = {}
     paid_add: dict[str, list[str]] = {}
-    media_add: dict[str, list[str]] = {}
     added: dict[str, int] = {}
 
     for pid in enabled_providers():
@@ -416,12 +444,9 @@ def apply(snapshot: dict) -> dict[str, int]:
         merged[pid] = union
         if pid in PAID_PROVIDERS:
             paid_add[pid] = sorted(set(union) - set(paid.get(pid, [])))
-        else:
-            # A provider's chat models report their real cost; only its billed image and video models need a set.
-            media_add[pid] = sorted(
-                mid for mid in union if snapshot.get(pid, {}).get(mid, {}).get("priced")
-            )
 
+    # A provider's chat models report their real cost; only its billed image and video models need a set.
+    media_add = billed_media(snapshot)
     write_whitelists(MANAGED, merged)
     write_whitelists(PROFILE, merged)
     write_set_literal("paid", paid_add)

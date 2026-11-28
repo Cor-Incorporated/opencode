@@ -249,7 +249,8 @@ export const paid: Record<string, Set<string>> = {
  * hold them: a provider listed there must have every whitelisted model in its set (model-whitelist.test.ts), and the
  * chat models of these providers report their real cost. Same role as `paid` in free(). Kept equal to the catalog by
  * scripts/sync-model-whitelist.py --apply (from the `priced` flag of its snapshot) for the providers outside
- * PAID_PROVIDERS; a media model the catalog lists with no price is left out and reads as a free tier.
+ * PAID_PROVIDERS; a media model the catalog lists with no price is left out and reads as a free tier. The gate of a
+ * media request (v2/adapter.ts) reads billed or free from these two sets alone, never from a catalog row's cost.
  */
 export const paidMedia: Record<string, Set<string>> = {
   google: new Set([

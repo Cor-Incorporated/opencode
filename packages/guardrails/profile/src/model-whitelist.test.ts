@@ -250,6 +250,46 @@ describe("model whitelist stays consistent across its copies", () => {
     )
   })
 
+  // `paidMedia` is derived from the snapshot's prices, and a catalog without prices (a v1 `api.json`) leaves it alone;
+  // the no-arg check reports a billed id the bundled catalog dropped. The driver imports the script and prints what
+  // these two functions make of small inputs.
+  test("the sync script derives `paidMedia` from the prices it is given, and reports a billed id the catalog dropped", () => {
+    const driver = [
+      "import importlib.util, json, sys",
+      'spec = importlib.util.spec_from_file_location("sync_model_whitelist", sys.argv[1])',
+      "module = importlib.util.module_from_spec(spec)",
+      "spec.loader.exec_module(module)",
+      'typed = {"openrouter": {"a": {"priced": True}, "b": {"priced": False}}, "google": {"c": {"priced": True}}}',
+      'untyped = {"openrouter": {"a": {}}}',
+      'gone = {"openrouter": {"zz-gone-media": {"priced": True}}}',
+      "print(json.dumps({",
+      '    "billed": module.billed_media(typed),',
+      '    "untyped": module.billed_media(untyped),',
+      '    "gone": module.upstream_drift(gone),',
+      "}, sort_keys=True))",
+    ].join("\n")
+    const run = Bun.spawnSync(
+      [
+        "python3",
+        "-B",
+        "-",
+        fileURLToPath(new URL("../../../../scripts/sync-model-whitelist.py", import.meta.url)),
+        "",
+      ],
+      { stdin: Buffer.from(driver) },
+    )
+    expect(new TextDecoder().decode(run.stderr)).toBe("")
+    expect(run.exitCode).toBe(0)
+    const out = JSON.parse(new TextDecoder().decode(run.stdout)) as {
+      billed: Record<string, string[]>
+      untyped: Record<string, string[]>
+      gone: string[]
+    }
+    expect(out.billed).toEqual({ google: ["c"], openrouter: ["a"] })
+    expect(out.untyped).toEqual({})
+    expect(out.gone.some((problem) => /zz-gone-media/.test(problem) && /no longer offers/.test(problem))).toBe(true)
+  })
+
   // A fork-side copy of a catalog model freezes its prices and capabilities on the day it was copied:
   // google/gemini-3.5-flash was copied on 2026-05-20, before models.dev listed it, and still narrowed its
   // reasoning efforts after the catalog gained it. Catalog models may only be switched off here.

@@ -4,11 +4,12 @@
  * could reach without the whitelist. Each tool asks permission for the model it resolved — the one the call named,
  * otherwise the one core picked — and the adapter denies that evaluation through the same 1.x gate the session hooks
  * use (`ctx.permission.hook("evaluate")`). The model is matched in the catalog and judged as it is, never substituted;
- * a request that is not exactly one catalog model of the tool's type is refused rather than guessed.
+ * a request that is not exactly one catalog model of the tool's type, or one that configuration sends elsewhere, is
+ * refused rather than guessed.
  *
  * The real v2 entries (plugins/guardrail, plugins/team) are set up on fake ctxs that record every registration; the
- * guardrail's model catalog holds a few media models with the facts the tests need (type, status, price, variants).
- * The whitelist is the profile's real model-policy.json, so a model removed from it turns these red.
+ * guardrail's model catalog holds a few media models with the facts the tests need (type, status, price, variants,
+ * overlays). The whitelist is the profile's real model-policy.json, so a model removed from it turns these red.
  *
  * Run: bun test packages/guardrails/profile/src/v2/media-gate.test.ts
  */
@@ -32,6 +33,14 @@ const withImages = { input: ["text", "image"], output: ["image"] }
 // What core reports for a model's cost: per-token text prices only, so a model priced per image or per second reads as 0.
 const perToken = { input: 1.5, output: 9, cache: { read: 0, write: 0 } }
 const zero = { input: 0, output: 0, cache: { read: 0, write: 0 } }
+const image = (id: string, extra: Record<string, unknown> = {}) => ({
+  id,
+  providerID: "openai",
+  type: "image",
+  status: "active",
+  cost: [zero],
+  ...extra,
+})
 
 /** Catalog rows for the models the tests name. `outside` ones are not in the profile's whitelist, by design. */
 const outside = [
@@ -40,6 +49,9 @@ const outside = [
   "gpt-image-2.6-sunburst#x",
   "remapped-image",
   "body-remapped",
+  "settings-remapped",
+  "variant-flip",
+  "default-flip",
   "dup",
   "dup#v",
   "gpt-image-2.6-sunburst#high",
@@ -47,23 +59,8 @@ const outside = [
 ]
 const catalog = [
   { id: "gpt-5.6-luna", providerID: "openai", type: "chat", status: "active", cost: [zero] },
-  {
-    id: "gpt-image-2.6-sunburst",
-    providerID: "openai",
-    type: "image",
-    status: "active",
-    cost: [zero],
-    capabilities: withImages,
-    variants: [{ id: "high" }, { id: "low" }],
-  },
-  {
-    id: "gpt-image-2",
-    providerID: "openai",
-    type: "image",
-    status: "deprecated",
-    cost: [zero],
-    capabilities: withImages,
-  },
+  image("gpt-image-2.6-sunburst", { capabilities: withImages, variants: [{ id: "high" }, { id: "low" }] }),
+  image("gpt-image-2", { status: "deprecated", capabilities: withImages }),
   {
     id: "meta/muse-image",
     providerID: "openrouter",
@@ -74,42 +71,44 @@ const catalog = [
   },
   { id: "recraft/recraft-v4.1-flash-v2:free", providerID: "openrouter", type: "image", status: "active", cost: [zero] },
   { id: "gemini-omni-1.2-flash", providerID: "google", type: "video", status: "active", cost: [perToken] },
-  { id: "not-in-policy", providerID: "openai", type: "image", status: "active", cost: [zero] },
+  // Whitelisted and unclassified (the catalog gives it no price): a cost set on the row must not make it billed.
+  { id: "runway/aleph-2", providerID: "openrouter", type: "video", status: "active", cost: [perToken] },
+  image("not-in-policy"),
   { id: "not-in-policy-video", providerID: "google", type: "video", status: "active", cost: [perToken] },
   // An id with a `#` in it, which core's own reference parser would read as a model and a variant.
-  { id: "gpt-image-2.6-sunburst#x", providerID: "openai", type: "image", status: "active", cost: [zero] },
-  // A public id a provider's model config maps to another provider model, by `modelID` or by the request body.
-  {
-    id: "remapped-image",
-    providerID: "openai",
-    type: "image",
-    status: "active",
-    cost: [zero],
-    modelID: "gpt-image-2-pro",
-  },
-  {
-    id: "body-remapped",
-    providerID: "openai",
-    type: "image",
-    status: "active",
-    cost: [zero],
+  image("gpt-image-2.6-sunburst#x"),
+  // Public ids that configuration sends elsewhere: by `modelID`, by the request body, by a provider option.
+  image("remapped-image", { modelID: "gpt-image-2-pro" }),
+  image("body-remapped", { body: { model: "gpt-image-2-pro" } }),
+  image("settings-remapped", { settings: { model: "gpt-image-2-pro" } }),
+  // A variant's overlay wins over the model's, and `#default` selects no variant at all.
+  image("variant-flip", {
     body: { model: "gpt-image-2-pro" },
-  },
+    variants: [{ id: "back", body: { model: "variant-flip" } }],
+  }),
+  image("default-flip", { variants: [{ id: "default", body: { model: "gpt-image-2-pro" } }] }),
   // Two image models whose reference core would spell the same way.
-  { id: "dup", providerID: "openai", type: "image", status: "active", cost: [zero], variants: [{ id: "v" }] },
-  { id: "dup#v", providerID: "openai", type: "image", status: "active", cost: [zero] },
+  image("dup", { variants: [{ id: "v" }] }),
+  image("dup#v"),
   // A video model spelled like a variant of the image model above, and an id with a wildcard character in it.
   { id: "gpt-image-2.6-sunburst#high", providerID: "openai", type: "video", status: "active", cost: [zero] },
-  { id: "star*model", providerID: "openai", type: "image", status: "active", cost: [zero] },
+  image("star*model"),
 ]
 
 const cleanups: (() => Promise<void>)[] = []
 
 /** A recording 2.x ctx on a scratch directory; the guardrail keeps its state under that directory. */
-function fakeCtx(opts: { read?: (types?: string[]) => unknown[] | Promise<unknown[]> } = {}) {
+function fakeCtx(
+  opts: {
+    read?: (types?: string[]) => unknown[] | Promise<unknown[]>
+    providerSettings?: Record<string, unknown>
+  } = {},
+) {
   const directory = mkdtempSync(join(tmpdir(), "guardrails-media-"))
   const hooks = new Map<string, Fn[]>()
   const lists: (string[] | null)[] = []
+  const queue: unknown[] = []
+  let wake: (() => void) | undefined
   const reg = (key: string) => async (name: string, fn: Fn) => {
     hooks.set(`${key}.${name}`, [...(hooks.get(`${key}.${name}`) ?? []), fn])
     return { dispose: async () => {} }
@@ -132,13 +131,25 @@ function fakeCtx(opts: { read?: (types?: string[]) => unknown[] | Promise<unknow
         }
       },
     },
+    provider: {
+      get: async (input: { providerID: string }) => ({
+        id: input.providerID,
+        settings: opts.providerSettings?.[input.providerID],
+      }),
+    },
     permission: { hook: reg("permission") },
     tool: { hook: reg("tool"), transform: async () => ({ dispose: async () => {} }) },
     shell: { hook: async () => ({ dispose: async () => {} }) },
     event: {
       subscribe: () =>
         (async function* () {
-          await new Promise<void>(() => {})
+          for (;;) {
+            if (queue.length) {
+              yield queue.shift()
+              continue
+            }
+            await new Promise<void>((resolve) => (wake = resolve))
+          }
         })(),
     },
   }
@@ -146,16 +157,25 @@ function fakeCtx(opts: { read?: (types?: string[]) => unknown[] | Promise<unknow
     (async () => {
       for (const fn of hooks.get(name) ?? []) await fn(input)
     })()
+  const emit = (event: unknown) => {
+    queue.push(event)
+    wake?.()
+  }
   const state = async () => JSON.parse(readFileSync(join(directory, ".opencode", "guardrails", "state.json"), "utf8"))
-  /** The ledger rows of one type, oldest first. */
-  const ledger = async (type: string) =>
-    readFileSync(join(directory, ".opencode", "guardrails", "events.jsonl"), "utf8")
+  /** The ledger rows of one type, oldest first; none yet is an empty list. */
+  const ledger = async (type: string) => {
+    let text = ""
+    try {
+      text = readFileSync(join(directory, ".opencode", "guardrails", "events.jsonl"), "utf8")
+    } catch {}
+    return text
       .split("\n")
       .filter(Boolean)
       .map((line) => JSON.parse(line))
       .filter((event) => event.type === type)
+  }
   cleanups.push(async () => rmSync(directory, { recursive: true, force: true }))
-  return { ctx, fire, hooks, lists, directory, state, ledger }
+  return { ctx, fire, emit, hooks, lists, directory, state, ledger }
 }
 
 /** What core hands the evaluate hook when a tool asks permission; a media tool names the model it resolved. */
@@ -174,6 +194,7 @@ async function evaluate(f: ReturnType<typeof fakeCtx>, action: string, resource?
   await f.fire("permission.evaluate", e)
   return e
 }
+const chat = { sessionID: "ses_1", agent: "implement", model: { id: "gpt-5.6-luna", providerID: "openai" } }
 
 afterAll(async () => {
   for (const cleanup of cleanups.reverse()) await cleanup()
@@ -186,10 +207,11 @@ describe("F8 media gate: generate_image and generate_video go through the whitel
       expect(policy.provider[model.providerID]?.whitelist, model.id).toContain(model.id)
     for (const id of outside) expect(policy.provider.openai?.whitelist, id).not.toContain(id)
     // A media model with no per-token text prices reads as cost 0: openai's are in `paid`, openrouter's in `paidMedia`,
-    // and a free tier is in neither.
+    // and a free or unpriced tier is in neither.
     expect(paid.openai.has("gpt-image-2.6-sunburst")).toBe(true)
     expect(paidMedia.openrouter.has("meta/muse-image")).toBe(true)
     expect(paidMedia.openrouter.has("recraft/recraft-v4.1-flash-v2:free")).toBe(false)
+    expect(paidMedia.openrouter.has("runway/aleph-2")).toBe(false)
   })
 
   test("modelRefs spells a model as each tool does: itself, plus one reference per variant for an image tool only", () => {
@@ -234,11 +256,16 @@ describe("F8 media gate: generate_image and generate_video go through the whitel
     expect(free.message).toMatch(/free-tier/)
   })
 
-  test("a model the catalog prices per image is not read as a free tier", async () => {
-    // Core keeps per-token text prices only, so this one reads as cost 0 although it is billed; `paidMedia` says so.
+  test("billed or free is the profile's classification: a per-image price passes, a cost set on an unclassified row does not", async () => {
+    // Core keeps per-token text prices only, so muse-image reads as cost 0 although it is billed; `paidMedia` says so.
     expect(await evaluate(f, "generate_image", "openrouter/meta/muse-image")).toEqual(
       ask("generate_image", "openrouter/meta/muse-image"),
     )
+    // The catalog gives runway/aleph-2 no price, so the profile does not classify it: a `cost` on its row (a provider's
+    // model config can set one) does not make it billed.
+    const lied = await evaluate(f, "generate_video", "openrouter/runway/aleph-2")
+    expect(lied.effect).toBe("deny")
+    expect(lied.message).toMatch(/openrouter\/runway\/aleph-2 is a free-tier model/)
   })
 
   test("an admitted model passes: effect and message are left as core computed them", async () => {
@@ -284,19 +311,41 @@ describe("F8 media gate: generate_image and generate_video go through the whitel
     expect(video.message).toMatch(/openai\/gpt-image-2\.6-sunburst#high is not admitted by provider policy/)
   })
 
-  test("a public id that configuration maps to another provider model, by modelID or by the request body, is refused", async () => {
-    for (const [id, how] of [
-      ["remapped-image", 'is mapped to "gpt-image-2-pro" by configuration'],
-      ["body-remapped", 'is mapped to "gpt-image-2-pro" by configuration'],
-    ]) {
+  test("a public id that configuration sends to another model is refused: modelID, the request body, a provider option", async () => {
+    for (const id of ["remapped-image", "body-remapped", "settings-remapped"]) {
       const e = await evaluate(f, "generate_image", `openai/${id}`)
-      expect(e.effect, how).toBe("deny")
-      expect(e.message, how).toMatch(
+      expect(e.effect, id).toBe("deny")
+      expect(e.message, id).toMatch(
         new RegExp(
-          `^Guardrail policy blocked this action: openai/${id} ${how}, so provider policy cannot tell which model the provider would run$`,
+          `^Guardrail policy blocked this action: openai/${id} is mapped to "gpt-image-2-pro" by configuration, so provider policy cannot tell which model the provider would run$`,
         ),
       )
     }
+    // The provider's own options come last: core merges the model's settings over the provider's.
+    const g = fakeCtx({ providerSettings: { openrouter: { model: "gpt-image-2-pro" } } })
+    const stop = await guardrailV2.setup(g.ctx)
+    try {
+      const e = await evaluate(g, "generate_image", "openrouter/meta/muse-image")
+      expect(e.message).toMatch(
+        /^Guardrail policy blocked this action: openrouter\/meta\/muse-image is mapped to "gpt-image-2-pro" by configuration/,
+      )
+    } finally {
+      await stop()
+    }
+  })
+
+  test("the overlays compose the way core composes them: a selected variant's over the model's, and `#default` is no variant", async () => {
+    // variant-flip's own body names another model, its variant `back` names the public id again.
+    expect((await evaluate(f, "generate_image", "openai/variant-flip")).message).toMatch(
+      /is mapped to "gpt-image-2-pro"/,
+    )
+    expect((await evaluate(f, "generate_image", "openai/variant-flip#back")).message).toMatch(
+      /openai\/variant-flip is not admitted by provider policy/,
+    )
+    // default-flip's `default` variant names another model, but core applies no variant to `#default`.
+    expect((await evaluate(f, "generate_image", "openai/default-flip#default")).message).toMatch(
+      /openai\/default-flip is not admitted by provider policy/,
+    )
   })
 
   test("a request that two catalog models of the type could spell is refused", async () => {
@@ -407,11 +456,7 @@ describe("F8 media gate: what reaches the 1.x gate", () => {
     expect((await evaluate(f, "generate_image", "openrouter/meta/muse-image")).effect).toBe("allow")
     // ...and not counted: no request has been made yet.
     expect((await f.state()).llm_call_count).toBeUndefined()
-    await f.fire("session.context", {
-      sessionID: "ses_1",
-      agent: "implement",
-      model: { id: "gpt-5.6-luna", providerID: "openai" },
-    })
+    await f.fire("session.context", chat)
     expect((await f.state()).llm_call_count).toBe(1)
     const hooks = await guardrail.server(v1Input(f.ctx))
     expect(typeof hooks["model.admit"]).toBe("function")
@@ -450,9 +495,7 @@ describe("F8 media gate: what reaches the 1.x gate", () => {
 })
 
 describe("F8 media gate: the catalog behind the gate", () => {
-  const chat = { sessionID: "ses_1", agent: "implement", model: { id: "gpt-5.6-luna", providerID: "openai" } }
-
-  test("a failed read of the media models keeps the last ones: their status stays known and the whitelist still decides", async () => {
+  test("a failed read of the media models refuses media until one succeeds; the session's requests keep their rows", async () => {
     setSystemTime(new Date(start))
     let failing = false
     const f = fakeCtx({
@@ -462,20 +505,22 @@ describe("F8 media gate: the catalog behind the gate", () => {
       },
     })
     await guardrailV2.setup(f.ctx)
-    const evaluateDeprecated = () => evaluate(f, "generate_image", "openai/gpt-image-2")
     // The model is whitelisted and in `paid`: only its status, read from the catalog, refuses it.
-    expect((await evaluateDeprecated()).message).toMatch(/preview-only/)
+    expect((await evaluate(f, "generate_image", "openai/gpt-image-2")).message).toMatch(/preview-only/)
     failing = true
     setSystemTime(new Date(start + ttl + 1))
-    const after = await evaluateDeprecated()
+    const stale = await evaluate(f, "generate_image", "openai/gpt-image-2.6-sunburst")
     expect(f.lists).toEqual([null, ["image", "video"], null, ["image", "video"]])
-    expect(after.effect).toBe("deny")
-    expect(after.message).toMatch(/preview-only/)
-    expect((await evaluate(f, "generate_image", "openai/not-in-policy")).message).toMatch(
-      /not admitted by provider policy/,
+    // Rows older than the TTL may no longer say where a model is sent, so they are not judged on.
+    expect(stale.effect).toBe("deny")
+    expect(stale.message).toMatch(
+      /the model catalog could not be refreshed, so provider policy cannot tell which model would run/,
     )
     // The chat models are a read of their own, so the session hooks are not held back by it.
     await f.fire("session.context", chat)
+    failing = false
+    setSystemTime(new Date(start + 2 * ttl + 2))
+    expect((await evaluate(f, "generate_image", "openai/gpt-image-2.6-sunburst")).effect).toBe("allow")
   })
 
   test("while the media models have never been read, media is refused and the session's requests are not", async () => {
@@ -490,11 +535,27 @@ describe("F8 media gate: the catalog behind the gate", () => {
     await guardrailV2.setup(f.ctx)
     const refused = await evaluate(f, "generate_image", "openrouter/meta/muse-image")
     expect(refused.effect).toBe("deny")
-    expect(refused.message).toMatch(/the model catalog does not list as one image model/)
+    expect(refused.message).toMatch(
+      /and the model catalog could not be refreshed, so provider policy cannot tell which model would run$/,
+    )
     await f.fire("session.context", chat)
     failing = false
     setSystemTime(new Date(start + ttl + 1))
     expect((await evaluate(f, "generate_image", "openrouter/meta/muse-image")).effect).toBe("allow")
+  })
+
+  test("a catalog event ends the rows' life at once: the next request reads again instead of waiting for the TTL", async () => {
+    setSystemTime(new Date(start))
+    const f = fakeCtx()
+    await guardrailV2.setup(f.ctx)
+    expect((await evaluate(f, "generate_video", "google/gemini-omni-1.2-flash")).effect).toBe("allow")
+    expect(f.lists).toEqual([null, ["image", "video"]])
+    // core publishes `model.updated` when a provider's models are reloaded: a mapping may have changed.
+    setSystemTime(new Date(start + 1000))
+    f.emit({ type: "model.updated", data: {} })
+    await new Promise<void>((resolve) => setTimeout(resolve, 20))
+    expect((await evaluate(f, "generate_video", "google/gemini-omni-1.2-flash")).effect).toBe("allow")
+    expect(f.lists).toEqual([null, ["image", "video"], null, ["image", "video"]])
   })
 
   test("callers that arrive during a read wait for it and share it", async () => {
@@ -506,8 +567,8 @@ describe("F8 media gate: the catalog behind the gate", () => {
       },
     })
     await guardrailV2.setup(f.ctx)
-    // The first call starts the read; the other two arrive while it runs. Judged on the empty rows from before it,
-    // both would be refused as not listed.
+    // The first call starts the read; the other two arrive while it runs. Judged before any row was read, both of
+    // the first two would be refused as not read.
     const calls = [
       ask("generate_image", "openai/gpt-image-2"),
       ask("generate_video", "google/gemini-omni-1.2-flash"),
@@ -522,8 +583,6 @@ describe("F8 media gate: the catalog behind the gate", () => {
 })
 
 describe("F8 media gate: only the plugin that owns the admission policy gates media", () => {
-  const chat = { sessionID: "ses_1", agent: "implement", model: { id: "gpt-5.6-luna", providerID: "openai" } }
-
   test("the team plugin's bridge registers no media gate and reads the chat models only", async () => {
     const f = fakeCtx()
     await teamV2.setup(f.ctx)
@@ -559,20 +618,22 @@ describe("PAIR: the core facts the media gate rests on", () => {
   const asksFor = (text: string) => text.search(/yield\* permission\.assert\(\{\s*action: name,\s*resources: \[ref\],/)
 
   test("both media tools ask permission for the model they resolved, as the resource of their own action, before the paid call", () => {
-    const image = src("core/src/tool/plugin/image-generate.ts")
-    const video = src("core/src/tool/plugin/video-generate.ts")
-    expect(image).toContain('export const name = "generate_image"')
-    expect(video).toContain('export const name = "generate_video"')
-    const imageRef = image.indexOf('const ref = `${model.providerID}/${model.id}${variant ? `#${variant}` : ""}`')
-    const videoRef = video.indexOf("const ref = `${model.providerID}/${model.id}`")
+    const imageText = src("core/src/tool/plugin/image-generate.ts")
+    const videoText = src("core/src/tool/plugin/video-generate.ts")
+    expect(imageText).toContain('export const name = "generate_image"')
+    expect(videoText).toContain('export const name = "generate_video"')
+    const imageRef = imageText.indexOf('const ref = `${model.providerID}/${model.id}${variant ? `#${variant}` : ""}`')
+    const videoRef = videoText.indexOf("const ref = `${model.providerID}/${model.id}`")
     expect(imageRef).toBeGreaterThan(
-      image.indexOf("const resolved = yield* resolveModel(input.model, context.sessionID"),
+      imageText.indexOf("const resolved = yield* resolveModel(input.model, context.sessionID"),
     )
-    expect(videoRef).toBeGreaterThan(video.indexOf("const model = yield* resolveModel(input.model, context.sessionID"))
-    expect(asksFor(image)).toBeGreaterThan(imageRef)
-    expect(asksFor(video)).toBeGreaterThan(videoRef)
-    expect(image.indexOf(".image({")).toBeGreaterThan(asksFor(image))
-    expect(video.indexOf("const started = yield* videos.start(")).toBeGreaterThan(asksFor(video))
+    expect(videoRef).toBeGreaterThan(
+      videoText.indexOf("const model = yield* resolveModel(input.model, context.sessionID"),
+    )
+    expect(asksFor(imageText)).toBeGreaterThan(imageRef)
+    expect(asksFor(videoText)).toBeGreaterThan(videoRef)
+    expect(imageText.indexOf(".image({")).toBeGreaterThan(asksFor(imageText))
+    expect(videoText.indexOf("const started = yield* videos.start(")).toBeGreaterThan(asksFor(videoText))
   })
 
   test("they are the only tools that send an image or video request", () => {
@@ -591,7 +652,7 @@ describe("PAIR: the core facts the media gate rests on", () => {
     )
   })
 
-  test("the model a catalog row carries to the provider can differ from its id: configuration sets modelID and the request body", () => {
+  test("the model a catalog row sends can differ from its id: configuration sets modelID, and names a model later in the request", () => {
     // The gate refuses such a row for media; judgement on the public id alone would let a remapped model through.
     expect(src("core/src/config/plugin/provider.ts")).toContain(
       "if (config.modelID !== undefined) model.modelID = config.modelID",
@@ -599,12 +660,27 @@ describe("PAIR: the core facts the media gate rests on", () => {
     expect(src("core/src/model-resolver.ts")).toContain(
       "try: () => module.model(resolved.modelID ?? resolved.id, settings),",
     )
-    // The media protocols merge the configured body after the resolved model, so `body.model` names the model sent.
+    // How the overlays compose: a selected variant's over the model's (`withVariant`), the model's options over the
+    // provider's (`prepare`); `#default` selects no variant.
+    const resolver = src("core/src/model-resolver.ts")
+    expect(resolver).toContain('const id = variantID === "default" ? undefined : variantID')
+    expect(resolver).toContain("body: Provider.mergeOverlay(model.body, variant.body),")
+    expect(resolver).toContain(
+      "settings: Provider.mergeOverlay(provider?.settings, Provider.modelSettings(selectedVariant.settings)),",
+    )
+    // A `model` among the settings travels as a provider option, and the media protocols merge those after the model.
+    expect(src("ai/src/providers/settings.ts")).toContain("{ apiKey, baseURL, body, headers, ...providerOptions }")
     expect(src("ai/src/protocols/openai-images.ts")).toMatch(/\{\s*model: request\.model\.id,[\s\S]*?\},\s*fields,/)
     expect(src("ai/src/protocols/openai-images.ts")).toMatch(/request\.http\?\.body,/)
     expect(src("ai/src/protocols/openrouter-video.ts")).toMatch(
       /\{\s*model: request\.model\.id,[\s\S]*?\},\s*request\.providerOptions,\s*request\.http\?\.body,/,
     )
+  })
+
+  test("a catalog change is published, and the catalog is read through the model list", () => {
+    expect(src("core/src/model.ts")).toContain("yield* bus.publish(")
+    expect(src("core/src/model.ts")).toContain("Model.Event.Updated,")
+    expect(src("core/src/plugin/host.ts")).toContain("list: (input) => response(models.available(input?.types)),")
   })
 
   test("core runs the evaluate hooks before it decides, and a deny carries the hook's message", () => {
@@ -620,9 +696,5 @@ describe("PAIR: the core facts the media gate rests on", () => {
       "register(host.permission.hook(name, (event) => Effect.promise(() => Promise.resolve(callback(event))))),",
     )
     expect(src("plugin/src/promise/permission.ts")).toContain("readonly evaluate: PermissionEvaluation")
-  })
-
-  test("the catalog lists the chat models unless types are named", () => {
-    expect(src("core/src/plugin/host.ts")).toContain("list: (input) => response(models.available(input?.types)),")
   })
 })

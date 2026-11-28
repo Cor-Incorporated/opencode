@@ -38,6 +38,7 @@
 // the context hook it aborts the model request (the provider gate).
 import os from "node:os"
 import path from "node:path"
+import { paid, paidMedia } from "../guardrail-patterns"
 import { createClient, type V1Client } from "./client"
 import { EventStore } from "./events"
 import { inputSchema, withDefaults, type ToolContext, type ToolDefinition } from "./tool"
@@ -123,6 +124,8 @@ export function toV2Input(tool: string, args: Record<string, unknown>, original:
 
 /** The catalog model types the media tools pick from. */
 const MEDIA_TYPES = ["image", "video"]
+/** The cost the gate reads as a free tier (guardrail-patterns free()), handed in for a model the profile does not classify. */
+const UNPRICED = { input: 0, output: 0, cache: { read: 0, write: 0 } }
 /** The 1.x hooks that admit a model request: `model.admit` alone, or the whole of `chat.params` on an older factory. */
 const ADMITS = ["model.admit", "chat.params"]
 
@@ -298,10 +301,14 @@ export async function bridge(ctx: Ctx, hooks: V1Hooks, opts: { input: V1Input & 
   const gateMedia = ADMITS.some((hook) => typeof hooks[hook] === "function") && opts.config !== undefined
   const catalog: Record<"chat" | "media", Map<string, any>> = { chat: new Map(), media: new Map() }
   let catalogAt = 0
+  // When the media rows were last read. Older than the TTL means the latest read failed, and a mapping
+  // may have changed since: the media gate then refuses instead of judging on rows it cannot vouch for.
+  let mediaAt = 0
   let refresh: Promise<void> | undefined
   const read = async (kind: keyof typeof catalog): Promise<Map<string, any> | undefined> => {
     try {
       const list = await ctx.model.list(kind === "media" ? { types: MEDIA_TYPES } : undefined)
+      if (kind === "media") mediaAt = Date.now()
       return new Map((list?.data ?? []).map((m: any) => [`${m.providerID}/${m.id}`, m]))
     } catch (error) {
       warn(kind === "media" ? "model.list (image, video)" : "model.list", error)
@@ -339,7 +346,8 @@ export async function bridge(ctx: Ctx, hooks: V1Hooks, opts: { input: V1Input & 
     const ref = e?.model ?? {}
     const id = String(ref.id ?? ref.modelID ?? "")
     const info = await modelInfo(String(ref.providerID ?? ""), id)
-    const cost = Array.isArray(info?.cost) ? info.cost[0] : info?.cost
+    // A cost handed in (the media gate's) wins over the catalog row's.
+    const cost = e?.cost !== undefined ? e.cost : Array.isArray(info?.cost) ? info.cost[0] : info?.cost
     await hooks[hook](
       {
         sessionID: e?.sessionID,
@@ -400,34 +408,48 @@ export async function bridge(ctx: Ctx, hooks: V1Hooks, opts: { input: V1Input & 
         // Only the type the tool picks from: the same spelling can be an image variant and a video model.
         const type = MEDIA_TOOLS[String(e?.action ?? "")]
         const asked = `${e.action} asks for "${resource}"`
-        const hits = (await catalogList()).filter(
-          (model: any) => model.type === type && modelRefs(model, type).includes(resource),
-        )
+        const rows = await catalogList()
+        if (Date.now() - mediaAt > CATALOG_TTL_MS)
+          return {
+            reason: `${asked}, and the model catalog could not be refreshed, so provider policy cannot tell which model would run`,
+          }
+        const hits = rows.filter((model: any) => model.type === type && modelRefs(model, type).includes(resource))
         if (hits.length !== 1)
           return {
             reason: `${asked}, which the model catalog does not list as one ${type} model, so provider policy cannot tell which model would run`,
           }
         const [model] = hits
         const listed = `${model.providerID}/${model.id}`
-        // A provider's model config can map a public id to another provider model: `modelID`, or the model the
-        // request body names (`body.model`, merged after the resolved model). The provider runs that one.
-        const variant = resource.slice(listed.length).replace(/^#/, "")
-        const sent = [model, (model.variants ?? []).find((item: any) => item.id === variant)]
-          .flatMap((row: any) => [row?.modelID, row?.body?.model])
-          .filter((value: unknown) => typeof value === "string")
+        // The model the provider is given can differ from the public id through configuration: `modelID`, or a model
+        // name placed later in the request (`body.model`, or `settings.model`, which reaches the request as a provider
+        // option). The overlays compose the way core composes them (model-resolver.ts `withVariant` and `prepare`):
+        // a selected variant's over the model's, the model's options over the provider's; `#default` selects no
+        // variant. Any name but the public id is refused: the gate admits the model as the catalog lists it.
+        const selected = resource.slice(listed.length).replace(/^#/, "")
+        const variant =
+          selected && selected !== "default" ? (model.variants ?? []).find((item: any) => item.id === selected) : undefined
+        const provider = await Promise.resolve(ctx.provider?.get?.({ providerID: model.providerID })).catch(() => undefined)
+        const sent = [
+          model.modelID,
+          variant?.body?.model ?? model.body?.model,
+          variant?.settings?.model ?? model.settings?.model ?? provider?.settings?.model,
+        ].filter((value: unknown) => typeof value === "string")
         const other = sent.find((value: string) => value !== model.id)
         if (other !== undefined)
           return {
             reason: `${listed} is mapped to "${other}" by configuration, so provider policy cannot tell which model the provider would run`,
           }
-        return { model: { providerID: model.providerID, id: model.id, ...(variant ? { variant } : {}) } }
+        return { model: { providerID: model.providerID, id: model.id, ...(variant ? { variant: selected } : {}) } }
       }
       const admitHook = () => ADMITS.find((hook) => typeof hooks[hook] === "function")!
       // Why the 1.x gate refuses the model, or nothing. "model.admit" judges without counting a request that is not
       // made yet (the user may decline the permission, or a later check stop the call).
       const refused = async (e: any, model: ModelRef) => {
         try {
-          await judged({ sessionID: e?.sessionID, agent: e?.agent, model }, admitHook())
+          // Billed or free is the profile's classification (`paid`, `paidMedia`), not the catalog row's cost: a
+          // provider's model config can set `cost` on a row. A model neither lists is handed to the gate as cost 0.
+          const classified = paid[model.providerID]?.has(model.id) || paidMedia[model.providerID]?.has(model.id)
+          await judged({ sessionID: e?.sessionID, agent: e?.agent, model, cost: classified ? undefined : UNPRICED }, admitHook())
         } catch (error) {
           return error instanceof Error ? error.message : String(error)
         }
@@ -526,6 +548,8 @@ export async function bridge(ctx: Ctx, hooks: V1Hooks, opts: { input: V1Input & 
           const ev = next.value
           attempt = 0
           events.apply(ev)
+        // A catalog change (a provider's models reloaded) ends the cache's life at once.
+        if ((ev as { type?: string })?.type === "model.updated") catalogAt = 0
           if (typeof hooks.event !== "function") continue
           const e = ev as { type?: string; data?: Record<string, unknown>; properties?: Record<string, unknown> }
           const data = e?.data ?? e?.properties ?? {}
