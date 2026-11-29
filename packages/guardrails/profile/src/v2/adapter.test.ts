@@ -21,7 +21,16 @@
  * Run: bun test packages/guardrails/profile/src/v2/adapter.test.ts
  */
 import { describe, expect, test } from "bun:test"
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs"
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs"
 import { homedir, tmpdir } from "node:os"
 import { join } from "node:path"
 import guardrailV2, { admissionConfig } from "../../plugins/guardrail/index"
@@ -1352,6 +1361,11 @@ describe("F9 sed with an in-place flag is a write, wherever the flag sits (OC-N4
   writeFileSync(join(dir, "writes.sed"), "w /tmp/x\n")
   mkdirSync(join(dir, "sub"))
   writeFileSync(join(dir, "sub", "only-there.sed"), "p\n")
+  // Codex review of #408: a script line BSD sed cuts in two, and a -f path through a symlinked directory
+  writeFileSync(join(dir, "long.sed"), "b" + " ".repeat(2047) + `w .opencode/guardrails/state.json\n`)
+  mkdirSync(join(dir, "evil", "d"), { recursive: true })
+  writeFileSync(join(dir, "evil", "init.sed"), `w .opencode/guardrails/state.json\n`)
+  symlinkSync("evil/d", join(dir, "link"))
   const f = fakeCtx(dir)
   const RT = ".opencode/guardrails"
   const M = "runtime-mutation"
@@ -1474,6 +1488,11 @@ describe("F9 sed with an in-place flag is a write, wherever the flag sits (OC-N4
       [`cat ${RT}/state.json x\\ \\\n#; unlink ${RT}/state.json`, M],
       [`cat ${RT}/state.json $'\\'';unlink ${RT}/state.json;#'`, M],
       [`cat /dev/null"x$(find ${RT}/state.json -delete)y"`, M],
+      // Codex review of #408: a cd in any spelling moves the shell, for the guard itself too
+      [`c\\d ${RT} && printf x > state.json`, M],
+      [`c""d ${RT} && printf x > state.json`, M],
+      [`c'd' ${RT} && sed -n -r 1p state.json`, "PASS"],
+      [`c\\d sub && sed -n -f init.sed ../${RT}/state.json`, M], // the -f file would be read from sub
     ])
   })
 
@@ -1502,6 +1521,8 @@ describe("F9 sed with an in-place flag is a write, wherever the flag sits (OC-N4
       [`sed -n 'p' ${RT}/state.json # any comment`, "PASS"],
       // the -f file is read where the shell runs: with a workdir, from there
       [`sed -n -f only-there.sed ../${RT}/state.json`, "PASS", join(dir, "sub")],
+      [`sed -n '/^[[:space:]]*reviewed/p' ${RT}/state.json`, "PASS"], // a class that holds no delimiter reads
+      [`sed -n '1{/a[/]b/p;}' ${RT}/state.json`, "PASS"],
     ])
   })
 
@@ -1509,7 +1530,7 @@ describe("F9 sed with an in-place flag is a write, wherever the flag sits (OC-N4
     await judge([
       [`sed -n -f init.sed -i 's/false/true/p' ${RT}/state.json`, M], // -i after a script file
       [`sed -n -if init.sed 's/false/true/p' ${RT}/state.json`, M], // the cluster names i first
-      [`sed -n -fi 's/false/true/p' ${RT}/state.json`, M], // -f ends the word, but the value is empty: not a read
+      [`sed -n -fi 's/false/true/p' ${RT}/state.json`, M], // -f ends the word: the script file is `i`, which is not there
       [`sed -n -l 3 p ${RT}/state.json`, M], // an option the shape does not list
       [`sed -n -g p ${RT}/state.json`, M],
       [`sed -n --follow-symlinks -i 's/false/true/p' ${RT}/state.json`, M],
@@ -1528,6 +1549,14 @@ describe("F9 sed with an in-place flag is a write, wherever the flag sits (OC-N4
       [`cd ${RT} && sed -n -f init.sed state.json`, M], // a cd moves the shell: a relative -f file is not judged
       [`sed -n -f '' p ${RT}/state.json`, M], // an empty -f value
       [`sed -n -f ~/init.sed ${RT}/state.json`, M], // a -f value the shell expands
+      // Codex review of #408: real BSD and GNU sed wrote the file behind each of these while the judge read
+      // a label, a class, the wrong file or no cd
+      [`sed -n '/a[/:/]/w ${RT}/state.json' ${RT}/state.json`, M], // the delimiter inside a bracket class
+      [`sed -n 's/a[/]x/b/w ${RT}/state.json' ${RT}/state.json`, M],
+      [`sed -n ':x w ${RT}/state.json' ${RT}/state.json`, M], // GNU ends a label at a blank
+      [`sed -n -f long.sed ${RT}/state.json`, M], // BSD sed cuts a 2048-byte line into two commands
+      [`sed -n -f link/../init.sed ${RT}/state.json`, M], // read through the link, as sed reads it
+      [`sed -n -e 'p\r;w x' ${RT}/state.json`, M], // a CR is not a separator
     ])
   })
 

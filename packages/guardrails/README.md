@@ -80,11 +80,13 @@ up to `.git` for the project), so both are plugin-owned for file tools and for t
 The shell guards judge a command from its text and cannot see every spelling that writes the state: #352 lists what
 they refuse that they need not. Its sed items were lifted on 2026-11-29 with the owner's approval: a sed is a read in
 the shape `sed [-n|--quiet|--silent] [-E|-r] [-s] [-u] [-z] [-e <script>…] [-f <file>…] [--] <script> <path>…` whose
-scripts only read (`sedReadOnly` in `guardrail-shell.ts`), and the write check (`bash()`) reads a plain command as the
+scripts only read (`sedReadOnly` in `guardrail-sed.ts`), and the write check (`bash()`) reads a plain command as the
 shell hands it over, so a `sed` among the arguments of `rg` / `grep`, a `-i` inside a script and a comment are not
 writes. A `-f` file is judged by its content, read from the shell's `workdir`; after a `cd` in the command a relative
 one is not a read, and a file swapped between that read and sed's is not seen (the integrity record below is the
-backstop). Still refused although they only read, and not in #352's list: `sed … >/dev/null` and a `>` inside a quoted
+backstop). A script is read as sed reads it (`guardrail-sed.ts`): a `[…]` class may hold the delimiter, a label
+ends at a blank for GNU sed, and a line over 1000 bytes is not a read (BSD sed cuts it in two). Still refused
+although they only read, and not in #352's list: `sed … >/dev/null` and a `>` inside a quoted
 script (the redirect pattern), `sed … 2>/dev/null` (a redirection in the segment), `sed … | grep -c w x` (the `w file`
 text check), `--expression=` / `--file=` (GNU `--option=value` is not in the shape), and a pipe into `sort` or `echo`,
 or a wrapper such as `timeout`, which are not readers. One known bypass is still open on this tree.

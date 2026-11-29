@@ -371,8 +371,8 @@ describe("the record lives outside the project and is plugin-owned", () => {
     // can match on every platform.
     const spelled = f.record.replaceAll("\\", "/")
     expect(shellReachesRuntime(f.ctx, `printf '{}' > ${spelled}`, f.directory)).toBe(true)
-    expect(shellReadOnly(`printf '{}' > ${spelled}`)).toBe(false)
-    expect(shellReadOnly(`cat ${spelled}`)).toBe(true)
+    expect(shellReadOnly(`printf '{}' > ${spelled}`, null)).toBe(false)
+    expect(shellReadOnly(`cat ${spelled}`, null)).toBe(true)
   })
 })
 

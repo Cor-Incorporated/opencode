@@ -426,7 +426,8 @@ try {
         tool(i).includes("Guardrail policy blocked this action: protected runtime or config mutation")
       // a read prints the state (its JSON, or its first line under head); a refused command prints the guard's
       // text instead, and grep, whose pattern `sed` is not in the state, exits 1 without the guard's text
-      const read = (i: number) => !refused(i) && !tool(i).includes("command not found")
+      const read = (i: number) =>
+        !refused(i) && !tool(i).includes("command not found") && !/Exit code: (?!1(?:\n|$))/.test(tool(i))
       writeFileSync(
         path.join(root, "tools.json"),
         JSON.stringify(
