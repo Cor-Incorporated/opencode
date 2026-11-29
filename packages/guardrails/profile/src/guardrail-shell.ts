@@ -1,7 +1,8 @@
+import fs from "node:fs"
 import { homedir } from "os"
 import path from "path"
 import type { GuardrailContext } from "./guardrail-context"
-import { bash } from "./guardrail-patterns"
+import { bash, rawSegments, sedWord, shellWords } from "./guardrail-patterns"
 
 /**
  * Additive shell checks for the plugin-owned runtime (opencode#349). guardrail-access.ts keeps the workdir and text
@@ -32,8 +33,11 @@ export function shellReachesRuntime(rt: Runtime, cmd: string, workdir: string) {
   return bases.some((base) => rt.runtime(base) || tokens.some((token) => rt.runtime(path.resolve(base, token)) || glob(rt, path.resolve(base, token))))
 }
 
-/** Read-only only when no segment writes: every segment is a cd or a listed reader, and nothing is redirected. */
-export function shellReadOnly(cmd: string) {
+/**
+ * Read-only only when no segment writes: every segment is a cd or a listed reader, and nothing is redirected.
+ * `base` is the directory the shell runs in, for a relative sed `-f` script file; null when that is not known.
+ */
+export function shellReadOnly(cmd: string, base: string | null = ".") {
   if (bash(cmd)) return false
   if (/\bsed\b.*['"\s;{}/][wW]\s+\S/.test(cmd)) return false // sed's `w file` command writes
   // a command substitution runs whatever it holds, quoted or not; a read never needs one here (Codex review: the
@@ -42,57 +46,94 @@ export function shellReadOnly(cmd: string) {
   const text = prose(cmd)
   if (/>(?!\s*(?:&\d|\/dev\/null\b))/.test(text.replace(/\d>&\d/g, ""))) return false
   // sed is judged on the raw segment (its quoted script intact): prose() would drop `'/review state/p'` and leave the
-  // path in the script's place (Codex review of #353 round 3, P2). Segments are cut outside quotes only.
+  // path in the script's place (Codex review of #353 round 3, P2). Segments are cut outside quotes only. A relative
+  // `-f` file is read where the shell runs, and a `cd` in the command moves that: the file is then not judged.
+  const scriptBase = moves(prose(cmd)) ? null : base
   return rawSegments(cmd).every((raw) => {
     const segment = prose(raw)
     const name = command(segment)
     if (name === "find") return !/\s-(?:delete|exec|execdir|ok|okdir|fprint\w*)\b/.test(segment)
-    if (name === "sed") return sedReadOnly(raw)
+    if (name === "sed") return sedReadOnly(raw, scriptBase)
     return /^(?:|cd|pushd|popd|ls|cat|grep|egrep|fgrep|rg|pwd|stat|wc|head|tail|test|\[|readlink|file|du|true|:|fi|done|esac)$/.test(name)
   })
 }
 
 /**
- * The ONE shape of sed accepted as a read of the runtime (opencode#353 round 3, owner decision (A) 2026-10-24): the
- * segment is exactly `sed -n [-E|-r] <script> <path>…` where the script is single-quoted or a bare word, every path
- * is a bare word, and nothing in the segment can hide an option: no `\`, `$`, `"`, backtick, `#`, `--`, `;`, `&`,
- * `|`, `<`, `>` or parentheses. Rounds 1 and 2 enumerated the shapes that spell `-i` (escapes, ANSI-C quotes, GNU
- * prefixes) and the acceptance (aidd-governance#218, #219) found five more each time, so the allowance is now
- * positive and narrow; every other sed is a write. Scripts that run or write (`e`, `w`, `W`, `r`, `R`, the `e` / `w`
- * flags of `s`) are not reads either. Workaround for an honest read that this refuses: single-quote the script.
+ * The shape of sed accepted as a read of the runtime (opencode#353 round 3, owner decision (A) 2026-10-24; widened
+ * 2026-11-29 with the owner's approval on #352, now that #354 detects a write this misses): `sed [-n|--quiet|--silent]
+ * [-E|-r] [-s] [-u] [-z] [-e <script>…] [-f <file>…] [--] <script|file> <path>…`. Rounds 1 and 2 enumerated the shapes
+ * that spell `-i` and the acceptance found five more each time, so the allowance stays positive: every option is one of
+ * the listed ones (a cluster naming any other letter, or an unknown long option, is not a read), and the script — a word
+ * or a `-f` file's content — must be a sed program that only reads (`sedScriptReads`, unchanged), with no `#`, no backtick
+ * and no `$` the shell could expand (a single-quoted word keeps `$` literal: it is sed's last line). Paths stay bare
+ * words. A `-f` file is a bare path (the shell changes nothing on the way) that is read from `base`, the directory the
+ * shell runs in; a relative one with no known base is not a read. The file is judged as it is now and run as it is
+ * then: a concurrent writer can still swap it in between (a shell that has one running), which #354's file record
+ * is the backstop for. What this does not accept is refused as before.
  */
-export function sedReadOnly(segment: string) {
-  if (/[\\$"`#;&|<>()]|--/.test(segment)) return false
+export function sedReadOnly(segment: string, base: string | null = ".") {
   const words = shellWords(segment)
   if (words === null) return false
-  if (!/^(?:\/[\w./-]*\/)?g?sed$/.test(words[0] ?? "")) return false
+  if (!sedWord(words[0]?.text ?? "")) return false
+  const scripts: { text: string; single: boolean; file: boolean }[] = []
+  let quiet = false
   let i = 1
-  const opts = new Set<string>()
-  while (i < words.length && /^-[nEr]$/.test(words[i])) opts.add(words[i++])
-  if (!opts.has("-n")) return false
-  const script = words[i++]
-  if (script === undefined) return false
-  const body = /^'[^']*'$/.test(script) ? script.slice(1, -1) : /^[\w,;/^.*+?=!{}\[\]]+$/.test(script) ? script : null
-  // after quote removal sed sees the word itself: a leading `-` is another option (`'-f' program.sed` ran a file)
-  if (body === null || body.startsWith("-") || !sedScriptReads(body)) return false
-  return words.slice(i).every((w) => /^[\w./~+][\w./~+-]*$/.test(w))
+  // the options run until the first operand (`--` included); -e / -f take the rest of the word, or the next one
+  for (let word = words[i]; word !== undefined && word.text.length > 1 && word.text.startsWith("-"); word = words[i]) {
+    i++
+    if (word.text === "--") break
+    if (word.text.startsWith("--")) {
+      if (/^--(?:quiet|silent)$/.test(word.text)) quiet = true
+      else if (!/^--(?:separate|unbuffered|null-data)$/.test(word.text)) return false
+      continue
+    }
+    // getopt clusters: a letter that takes an argument ends the word with it, so -finit.sed is a script file.
+    const letters = word.text.replace(/^-/, "")
+    if (!/^[ef]/.test(letters)) {
+      if (/i/i.test(letters)) return false
+      if (!/^[nErsuz]+$/.test(letters)) return false
+      if (letters.includes("n")) quiet = true
+      continue
+    }
+    const value = letters.length > 1 ? { text: letters.slice(1), single: false } : words[i++]
+    if (value === undefined) return false
+    const file = letters[0] === "f"
+    if (file && !barePath(value.text)) return false
+    scripts.push({ ...value, file })
+  }
+  const operand = words[i]
+  if (scripts.length === 0) {
+    if (operand === undefined) return false
+    scripts.push({ ...operand, file: false })
+    i++
+  }
+  if (!quiet) return false
+  for (const script of scripts) {
+    // A script from a file is read from disk: it is what sed runs, so it is judged like a given script.
+    const text = script.file ? scriptFile(script.text, base) : script.text
+    if (text === null) return false
+    if (text.startsWith("-") || /[`#]/.test(text) || (/\$/.test(text) && !script.single && !script.file)) return false
+    if (!sedScriptReads(text)) return false
+  }
+  return words.slice(i).every((word) => /^[\w./~+][\w./~+-]*$/.test(word.text))
 }
 
-/**
- * The segment as whole words: a single-quoted word must end at whitespace (the shell glues `'…'w.file` into one word,
- * so a script with a `w` flag hid behind the quote — Codex review), a bare word holds no quote. null when the segment
- * does not divide that way.
- */
-function shellWords(segment: string) {
-  const words: string[] = []
-  let rest = segment.trim()
-  while (rest !== "") {
-    const m = /^('[^']*'|[^\s']+)(?:\s+|$)/.exec(rest)
-    if (!m) return null
-    words.push(m[1])
-    rest = rest.slice(m[0].length)
+/** A `-f` script file: the bytes of a regular file up to a limit, resolved at the directory the shell runs in. */
+function scriptFile(file: string, base: string | null) {
+  const full = path.isAbsolute(file) ? file : base === null ? null : path.resolve(base, file)
+  if (full === null) return null
+  let stats
+  try {
+    stats = fs.lstatSync(full)
+  } catch {
+    return null
   }
-  return words
+  if (stats.isSymbolicLink() || !stats.isFile() || stats.size > 1 << 20) return null
+  try {
+    return fs.readFileSync(full, "utf8")
+  } catch {
+    return null
+  }
 }
 
 /**
@@ -126,6 +167,11 @@ function sedScriptReads(script: string) {
 }
 
 type Runtime = Pick<GuardrailContext, "input" | "runtime" | "hidden" | "runtimes">
+
+/** A path the shell hands over unchanged: no space, `~`, `$` or glob in it. */
+function barePath(text: string) {
+  return /^(?:\/[\w./+-]*|[\w.+][\w./+-]*)$/.test(text)
+}
 
 /** A dir-target writer naming the runtime, something inside it, or the dir that holds it. */
 function writes(rt: Runtime, text: string, base: string) {
@@ -178,52 +224,6 @@ function expand(cmd: string) {
 /** Quoted text with spaces (commit messages, PR bodies) is prose; quotes pair left to right. */
 function prose(cmd: string) {
   return cmd.replace(/"[^"]*"|'[^']*'/g, (quoted) => (/\s/.test(quoted) ? " " : quoted))
-}
-
-/**
- * The command's segments, cut at unquoted `;`, `|`, `&`, `(`, `)`, `{`, `}`, newline and the then / else / elif / do
- * words. A keyword inside quotes does not cut (`sed -n '/do work/p'` is one segment). Command substitutions are
- * not tracked here: shellReadOnly refuses any command that holds one.
- */
-function rawSegments(cmd: string) {
-  const out: string[] = []
-  let cur = ""
-  let quote = ""
-  let escaped = false // the last character appended came from a backslash escape (`x\ #` is not a comment)
-  const cut = () => {
-    out.push(cur)
-    cur = ""
-  }
-  for (let i = 0; i < cmd.length; i++) {
-    const ch = cmd[i]
-    const wasEscaped = escaped
-    escaped = false
-    if (quote === "'") {
-      if (ch === "'") quote = ""
-      cur += ch
-    } else if (ch === "\\" && cmd[i + 1] === "\n") {
-      i++ // a line continuation vanishes before the shell reads the word (Codex review: `-de\<newline>lete` hid -delete)
-      escaped = wasEscaped // `x\ \<newline>#` — the escaped space still precedes the `#`
-    } else if (ch === "\\") {
-      cur += ch + (cmd[++i] ?? "")
-      escaped = true
-    } else if (quote === '"') {
-      if (ch === '"') quote = ""
-      cur += ch
-    } else if (ch === "#" && !wasEscaped && /(?:^|[\s;|&(){}])$/.test(cur)) {
-      // a comment runs to the end of the line and its quotes mean nothing (Codex review: `# '` swallowed the next line)
-      while (i + 1 < cmd.length && cmd[i + 1] !== "\n") i++
-    } else if (/[;|&(){}\n]/.test(ch)) cut()
-    else if (/\W/.test(cmd[i - 1] ?? " ") && /^(?:then|else|elif|do)\b/.test(cmd.slice(i))) {
-      cut()
-      i += /^(?:then|else|elif|do)/.exec(cmd.slice(i))![0].length - 1
-    } else {
-      if (ch === "'" || ch === '"') quote = ch
-      cur += ch
-    }
-  }
-  cut()
-  return out
 }
 
 function segments(text: string) {

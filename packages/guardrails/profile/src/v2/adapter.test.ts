@@ -21,7 +21,7 @@
  * Run: bun test packages/guardrails/profile/src/v2/adapter.test.ts
  */
 import { describe, expect, test } from "bun:test"
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs"
 import { homedir, tmpdir } from "node:os"
 import { join } from "node:path"
 import guardrailV2, { admissionConfig } from "../../plugins/guardrail/index"
@@ -964,9 +964,7 @@ describe("F5 relative paths are judged at ctx.location.directory, not at the ser
       "const move = hunk.movePath ? yield* resolveTarget(hunk.movePath) : undefined",
     )
     expect(src("tool/plugin/shell.ts")).toContain("const cwd = input.workdir ?? workingDirectory.absolute")
-    expect(src("tool/plugin/shell.ts")).toContain(
-      "base: input.workdir === undefined ? workingDirectory : undefined,",
-    )
+    expect(src("tool/plugin/shell.ts")).toContain("base: input.workdir === undefined ? workingDirectory : undefined,")
     expect(src("tool/plugin/shell.ts")).toContain("path: invocation.cwd,")
   })
 
@@ -1348,6 +1346,12 @@ describe("F9 sed with an in-place flag is a write, wherever the flag sits (OC-N4
   // The read-only allowlists took any `sed -n` as a reader, and the write pattern only saw `-i` right after `sed`,
   // so `sed -n -i '' …` rewrote plugin-owned state (real BSD sed did, in the #350 round-2 acceptance).
   const dir = realpathSync(mkdtempSync(join(tmpdir(), "guardrails-v2-sed-")))
+  // Script files for the -f rows: what sed runs decides read or write, so they are real files.
+  writeFileSync(join(dir, "init.sed"), "p\n")
+  writeFileSync(join(dir, "more.sed"), "q\n")
+  writeFileSync(join(dir, "writes.sed"), "w /tmp/x\n")
+  mkdirSync(join(dir, "sub"))
+  writeFileSync(join(dir, "sub", "only-there.sed"), "p\n")
   const f = fakeCtx(dir)
   const RT = ".opencode/guardrails"
   const M = "runtime-mutation"
@@ -1415,7 +1419,7 @@ describe("F9 sed with an in-place flag is a write, wherever the flag sits (OC-N4
     ])
   })
 
-  test('round 3: only `sed -n [-E|-r] <script> <path>…` with no \\ $ " ` # -- is a read; every other sed is a write', async () => {
+  test("round 3 and its widening: the sed read shape (one script, paths as bare words) and every write spelling", async () => {
     // aidd-governance#219 (round-2 acceptance, REJECT): `$"-i"`, another `$'-i'` reading, GNU `--i` / `--i=.bak`, a
     // postfix `-i` behind an escaped quote, and `I=-i; … $I` still reached sed as in-place. Each wrote state.json with
     // real BSD or GNU sed. Owner (A): stop enumerating write shapes; accept one narrow read shape and block the rest.
@@ -1433,9 +1437,9 @@ describe("F9 sed with an in-place flag is a write, wherever the flag sits (OC-N4
       [`sed -n 's/false/true/p' \\" -i ${RT}/state.json \\"`, M],
       [`sed -n 's/false/true/p' \\' -i ${RT}/state.json \\'`, M],
       [`cd ${RT} && I=-i; sed -n $I '' 's/false/true/p' state.json`, M],
-      [`sed -n "p" ${RT}/state.json`, M],
-      [`sed -n -- p ${RT}/state.json`, M],
-      [`sed -n p ${RT}/state.json # -i`, M],
+      [`sed -n "p" ${RT}/state.json`, "PASS"], // #352 item 9: a double-quoted script is a read
+      [`sed -n -- p ${RT}/state.json`, "PASS"], // #352 item 10: `--` ends the options
+      [`sed -n p ${RT}/state.json # -i`, "PASS"], // #352 item 8: the shell never sees a comment
       [`sed -n 'w /tmp/x' ${RT}/state.json`, M],
       [`sed -n 's/a/b/e' ${RT}/state.json`, M],
       [`sed p ${RT}/state.json`, M],
@@ -1470,6 +1474,60 @@ describe("F9 sed with an in-place flag is a write, wherever the flag sits (OC-N4
       [`cat ${RT}/state.json x\\ \\\n#; unlink ${RT}/state.json`, M],
       [`cat ${RT}/state.json $'\\'';unlink ${RT}/state.json;#'`, M],
       [`cat /dev/null"x$(find ${RT}/state.json -delete)y"`, M],
+    ])
+  })
+
+  // #352, the over-blocks of items 4–11, now reads: options (-e -f -s -u -z --quiet, --, and getopt clusters
+  // where -e/-f end the word), quoted scripts with escapes, `$` in a single-quoted script (sed's last line), and
+  // a comment after the command. Every write spelling above and below must stay a write.
+  test("the over-blocks of #352 are reads now (owner approval 2026-11-29, with #354 as the backstop)", async () => {
+    await judge([
+      [`sed -n -f init.sed ${RT}/state.json`, "PASS"], // item 4: -f<file> (attached and detached)
+      [`sed -n -finit.sed ${RT}/state.json`, "PASS"],
+      [`sed -n -f init.sed -f more.sed ${RT}/state.json`, "PASS"],
+      [`sed -n -e p -e q ${RT}/state.json`, "PASS"], // item 11: -e, -s, -u, -z, --quiet
+      [`sed -n -es/p/q/ ${RT}/state.json`, "PASS"],
+      [`sed -n -s -u -z p ${RT}/state.json`, "PASS"],
+      [`sed -n --quiet p ${RT}/state.json`, "PASS"],
+      [`sed -ns p ${RT}/state.json`, "PASS"], // a cluster of the listed letters
+      [`sed -n '\$p' ${RT}/state.json`, "PASS"], // item 11: `\$` is sed's last line, literal in single quotes
+      [`sed -n '1p;2p' ${RT}/state.json`, "PASS"],
+      [`sed -n '/a|b/p' ${RT}/state.json`, "PASS"],
+      [`sed -n "s/false/\\"true\\"/p" ${RT}/state.json`, "PASS"], // item 5: escaped quotes inside a double-quoted script
+      [`sed -n s/x/\\ -i\\ /p ${RT}/state.json`, "PASS"], // item 7: an escaped space in a bare script
+      [`sed -n 's/a/ b/p' seed.txt ${RT}/state.json`, "PASS"], // a script with a space, then two paths
+      [`rg sed -n -i ${RT}/state.json`, "PASS"], // item 6: sed as a search term is not the command
+      [`grep sed -i ${RT}/state.json`, "PASS"],
+      [`sed -n p ${RT}/state.json # -i is an option`, "PASS"], // item 8
+      [`sed -n 'p' ${RT}/state.json # any comment`, "PASS"],
+      // the -f file is read where the shell runs: with a workdir, from there
+      [`sed -n -f only-there.sed ../${RT}/state.json`, "PASS", join(dir, "sub")],
+    ])
+  })
+
+  test("the widened options stay write-side: -i and the unknown letters are still writes", async () => {
+    await judge([
+      [`sed -n -f init.sed -i 's/false/true/p' ${RT}/state.json`, M], // -i after a script file
+      [`sed -n -if init.sed 's/false/true/p' ${RT}/state.json`, M], // the cluster names i first
+      [`sed -n -fi 's/false/true/p' ${RT}/state.json`, M], // -f ends the word, but the value is empty: not a read
+      [`sed -n -l 3 p ${RT}/state.json`, M], // an option the shape does not list
+      [`sed -n -g p ${RT}/state.json`, M],
+      [`sed -n --follow-symlinks -i 's/false/true/p' ${RT}/state.json`, M],
+      [`sed -n --line-length=3 p ${RT}/state.json`, M],
+      [`sed -n -e 'w ${RT}/state.json' ${RT}/state.json`, M], // a write command in an -e script
+      [`sed -n -e 's/a/b/e' ${RT}/state.json`, M], // the e flag of s
+      [`sed -n '$(echo p)' ${RT}/state.json`, M], // a command substitution is never a read
+      [`sed -n $'p' ${RT}/state.json`, M], // ANSI-C quoting is never a read
+      [`sed -n "\$SCRIPT" ${RT}/state.json`, M], // an expansion in double quotes
+      [`sed -n -e "\$p" ${RT}/state.json`, M], // `$p` would read, but the shell may expand it to any script
+      [`sed -n 'p' "my file" ${RT}/state.json`, M], // a path that is not a bare word
+      [`sed -n -f writes.sed ${RT}/state.json`, M], // a write command in the script file
+      [`sed -n -f ../writes.sed ../${RT}/state.json`, M, join(dir, "sub")], // judged from the workdir too
+      [`sed -n -f only-there.sed ${RT}/state.json`, M], // not found from the session dir: not a read
+      [`sed -n -f sub/writes.sed ${RT}/state.json`, M], // judged from the session dir, by content
+      [`cd ${RT} && sed -n -f init.sed state.json`, M], // a cd moves the shell: a relative -f file is not judged
+      [`sed -n -f '' p ${RT}/state.json`, M], // an empty -f value
+      [`sed -n -f ~/init.sed ${RT}/state.json`, M], // a -f value the shell expands
     ])
   })
 

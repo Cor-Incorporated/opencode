@@ -78,7 +78,17 @@ up to `.git` for the project), so both are plugin-owned for file tools and for t
 (Cor-Incorporated/opencode#347). On a filesystem that folds case (APFS, NTFS) a case variant such as
 `.OPENCODE/Guardrails/state.json` is the same file and is plugin-owned as well (#349).
 The shell guards judge a command from its text and cannot see every spelling that writes the state: #352 lists what
-they refuse that they need not, and one known bypass is still open on this tree. `cd .open""code/guardrails && printf … >
+they refuse that they need not. Its sed items were lifted on 2026-11-29 with the owner's approval: a sed is a read in
+the shape `sed [-n|--quiet|--silent] [-E|-r] [-s] [-u] [-z] [-e <script>…] [-f <file>…] [--] <script> <path>…` whose
+scripts only read (`sedReadOnly` in `guardrail-shell.ts`), and the write check (`bash()`) reads a plain command as the
+shell hands it over, so a `sed` among the arguments of `rg` / `grep`, a `-i` inside a script and a comment are not
+writes. A `-f` file is judged by its content, read from the shell's `workdir`; after a `cd` in the command a relative
+one is not a read, and a file swapped between that read and sed's is not seen (the integrity record below is the
+backstop). Still refused although they only read, and not in #352's list: `sed … >/dev/null` and a `>` inside a quoted
+script (the redirect pattern), `sed … 2>/dev/null` (a redirection in the segment), `sed … | grep -c w x` (the `w file`
+text check), `--expression=` / `--file=` (GNU `--option=value` is not in the shape), and a pipe into `sort` or `echo`,
+or a wrapper such as `timeout`, which are not readers. One known bypass is still open on this tree.
+`cd .open""code/guardrails && printf … >
 state.json` splits the runtime path with quotes (OC-N5, aidd-governance #216; measured 2026-11-29 on
 `shellReachesRuntime`, which does not take the command as reaching the runtime, while the plain `cd` form is refused), and
 a `{` inside a word is reported to reset the comment state (Codex route A r8, unmeasured). They are listed here, not fixed

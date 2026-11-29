@@ -32,7 +32,6 @@ export const mut = [
   /\btouch\b/i,
   /\btruncate\b/i,
   /\btee\b/i,
-  /\bsed\s+-i\b/i,
   /\bperl\s+-pi\b/i,
   /\s>\s*[\/~$._a-zA-Z]|^>/,
 ]
@@ -469,21 +468,75 @@ export function bash(cmd: string) {
 }
 
 /**
- * `sed` with an in-place flag anywhere among its options: `-n -i ''`, `-E -n -i`, `-ni`, `-i.bak`, BSD `-I`,
- * `--in-place` (opencode#351). The `sed\s+-i` pattern above only sees `-i` right after `sed`. A quoted word stays one
- * word (`'s/x/ -i /p'` is a script, `'-i'` is a flag); under `sh -c`, `eval` and the like the quoted text is code, so
- * there the quotes count as spaces.
+ * `sed` with an in-place flag. Plain mode (no `eval` / `sh -c`, no `$'…'`) reads the command as the shell hands it
+ * to sed: quotes and backslash escapes hold words together, a comment never reaches it, and only whole words are
+ * flags, so a `-i` inside a script is text and a `sed` among the arguments of rg / grep is a search term (#352
+ * items 6, 7 and 8). Every other command may run the `sed` among its arguments (`xargs sed -i`, `find -exec sed -i`,
+ * `timeout 5 sed -i`), so a sed word followed by a flag word is a write wherever it stands. Code mode and ANSI-C
+ * quoting (its escapes defeat a tokenizer: `$'\x2di'`) keep the old conservative shape: the quotes are stripped
+ * first, so a sed inside `sh -c "…"` is seen, and the flag may sit anywhere in the segment (opencode#351, #353
+ * acceptance P2-1: `-n -i ''`, `-E -n -i`, `-ni`, `-i.bak`, BSD `-I`, `--in-place` and every GNU prefix of it).
  */
 function sedInPlace(cmd: string) {
-  const code = /(?:^|[\s;&|(])(?:eval|(?:sh|bash|zsh)\s+-c)\b/i.test(cmd)
-  const plain = unescapeShell(cmd)
-  const text = code
-    ? plain.replace(/["'`]/g, " ")
-    : plain.replace(/"([^"]*)"|'([^']*)'/g, (_, double, single) => String(double ?? single).replace(/[\s;&|()]/g, "_"))
-  // GNU getopt_long takes any unambiguous prefix, and `--in` already names only --in-place (opencode#353 acceptance P2-1)
-  return text
-    .split(/[;&|\n()]/)
-    .some((segment) => /(?:^|[\s/])g?sed\s(?:.*\s)?(?:-[a-z]*i|--in[-a-z]*(?:=\S*)?(?=\s|$))/i.test(segment))
+  if (codeMode(cmd)) {
+    return unescapeShell(noComments(cmd))
+      .replace(/["'`]/g, " ")
+      .split(/[;&|\n()]/)
+      .some((segment) => /(?:^|[\s/])g?sed\s(?:.*\s)?(?:-[a-z]*i|--i[a-z-]*(?:=\S*)?(?=\s|$))/i.test(segment))
+  }
+  return rawSegments(cmd).some((segment) => {
+    if (/^(?:rg|grep|egrep|fgrep)$/.test(commandName(segment))) return false // a search term, not a command
+    const words = shellWords(segment)
+    if (words === null) return true // a quote left open or a trailing backslash: not a shape we can judge
+    // any path that ends in sed runs sed (`./sed` too); the read shape's command word is stricter (sedWord)
+    return words.some(
+      (word, i) => /(?:^|.*\/)g?sed$/.test(word.text) && words.slice(i + 1).some((w) => sedInPlaceFlag(w.text)),
+    )
+  })
+}
+
+/**
+ * `eval`, `sh -c` and the like (their quoted text is code), or `$'…'` / `$"…"`: bash decodes those before the
+ * command runs, and the escapes defeat a tokenizer, so the conservative shape judges them.
+ */
+function codeMode(cmd: string) {
+  return /(?:^|[\s;&|(])(?:eval|(?:sh|bash|zsh)\s+-c)\b/i.test(cmd) || /\$['"]/.test(cmd)
+}
+
+/**
+ * An in-place flag word as getopt reads it: `-i`, `-I`, `-i.bak`, `-ni`, or `--i…` (`--i` is GNU getopt_long's
+ * unambiguous prefix of --in-place). A letter that takes an argument (`-e`, `-f`, `-l`) ends the cluster, so
+ * `-finit.sed` is a script file (#352 item 4). A word the shell still changes (`-$X`, `-?`: an expansion or a glob
+ * may name -i) is not judged: a write.
+ */
+function sedInPlaceFlag(text: string) {
+  if (!text.startsWith("-")) return false
+  if (text.startsWith("--")) return /^--i/.test(text)
+  if (/[$`*?[\]{}]/.test(text)) return true
+  if (!/^-[a-zA-Z]/.test(text)) return false
+  for (const c of text.slice(1)) {
+    if (c === "i" || c === "I") return true
+    if (c === "e" || c === "f" || c === "l") return false
+    if (!/[a-zA-Z]/.test(c)) return false
+  }
+  return false
+}
+
+/** The sed the read shape accepts as the command: `sed`, `gsed`, `/usr/bin/sed` (a plain path), after quote removal. */
+export function sedWord(text: string) {
+  return /^(?:\/[\w./-]*\/)?g?sed$/.test(text)
+}
+
+/** The command a segment runs: leading assignments and wrappers are skipped, like guardrail-shell's command(). */
+function commandName(segment: string) {
+  const skip = /^(?:[A-Za-z_]\w*=\S*|builtin|command|sudo|env|exec|nohup|time|export|if|while|until|!)$/
+  const word =
+    segment
+      .trim()
+      .split(/\s+/)
+      .map((w) => w.replace(/['"\\]/g, ""))
+      .find((w) => w !== "" && !skip.test(w)) ?? ""
+  return word.split("/").pop()!.toLowerCase()
 }
 
 /**
@@ -632,4 +685,149 @@ export function cmp(left: string, right: string) {
   if (a[0] !== b[0]) return a[0] - b[0]
   if (a[1] !== b[1]) return a[1] - b[1]
   return a[2] - b[2]
+}
+
+/**
+ * The command's segments, cut at unquoted `;`, `|`, `&`, `(`, `)`, `{`, `}`, newline and the then / else / elif / do
+ * words. A keyword inside quotes does not cut (`sed -n '/do work/p'` is one segment). Command substitutions are
+ * not tracked here: shellReadOnly refuses any command that holds one.
+ */
+export function rawSegments(cmd: string) {
+  const out: string[] = []
+  let cur = ""
+  let quote = ""
+  let escaped = false // the last character appended came from a backslash escape (`x\ #` is not a comment)
+  const cut = () => {
+    out.push(cur)
+    cur = ""
+  }
+  for (let i = 0; i < cmd.length; i++) {
+    const ch = cmd[i]
+    const wasEscaped = escaped
+    escaped = false
+    if (quote === "'") {
+      if (ch === "'") quote = ""
+      cur += ch
+    } else if (ch === "\\" && cmd[i + 1] === "\n") {
+      i++ // a line continuation vanishes before the shell reads the word (Codex review: `-de\<newline>lete` hid -delete)
+      escaped = wasEscaped // `x\ \<newline>#` — the escaped space still precedes the `#`
+    } else if (ch === "\\") {
+      cur += ch + (cmd[++i] ?? "")
+      escaped = true
+    } else if (quote === '"') {
+      if (ch === '"') quote = ""
+      cur += ch
+    } else if (ch === "#" && !wasEscaped && /(?:^|[\s;|&(){}])$/.test(cur)) {
+      // a comment runs to the end of the line and its quotes mean nothing (Codex review: `# '` swallowed the next line)
+      while (i + 1 < cmd.length && cmd[i + 1] !== "\n") i++
+    } else if (/[;|&(){}\n]/.test(ch)) cut()
+    else if (/\W/.test(cmd[i - 1] ?? " ") && /^(?:then|else|elif|do)\b/.test(cmd.slice(i))) {
+      cut()
+      i += /^(?:then|else|elif|do)/.exec(cmd.slice(i))![0].length - 1
+    } else {
+      if (ch === "'" || ch === '"') quote = ch
+      cur += ch
+    }
+  }
+  cut()
+  return out
+}
+
+/**
+ * A `#` outside quotes, at the start of a word, runs to the end of the line and the shell never sees it (#352 item
+ * 8): the checks judge the command without it. Quotes pair left to right; an escaped `#` (\#) is part of the word.
+ */
+function noComments(cmd: string) {
+  let quote = ""
+  let out = ""
+  let escaped = false
+  for (let i = 0; i < cmd.length; i++) {
+    const ch = cmd[i]
+    const wasEscaped = escaped
+    escaped = false
+    if (ch === "\\") {
+      out += ch + (cmd[++i] ?? "")
+      escaped = true
+      continue
+    }
+    if (quote !== "") {
+      if (ch === quote) quote = ""
+      out += ch
+      continue
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch
+      out += ch
+      continue
+    }
+    if (ch === "#" && !wasEscaped && /(?:^|[\s;|&(){}])$/.test(out)) {
+      while (i + 1 < cmd.length && cmd[i + 1] !== "\n") i++
+      continue
+    }
+    out += ch
+  }
+  return out
+}
+
+/**
+ * The segment as whole words with quote removal (single and double quotes, backslash escapes, line
+ * continuations). `single` says the word came entirely from inside single quotes, where the shell expands
+ * nothing; a word glued to a closing quote (`'p'x`) is not single. An empty quoted word (`''`, the suffix of
+ * `-i`) is a word. The shell's expansions are not done: a `$`, `~` or glob stays in the text. null when a quote
+ * is left open or a word ends in a bare backslash.
+ */
+export function shellWords(segment: string) {
+  const words: { text: string; single: boolean }[] = []
+  let text = ""
+  let single = false
+  let glued = false
+  let quote = ""
+  let quoted = false
+  const push = () => {
+    if (text !== "" || quoted) words.push({ text, single: single && !glued })
+    text = ""
+    single = false
+    glued = false
+    quoted = false
+  }
+  for (let i = 0; i < segment.length; i++) {
+    const ch = segment.charAt(i)
+    if (quote === "'") {
+      if (ch === "'") quote = ""
+      else text += ch
+      continue
+    }
+    if (ch === "\\") {
+      const next = segment[++i]
+      if (next === undefined || next === "\n") return null
+      // inside double quotes the shell keeps the backslash before anything but " $ ` and \\
+      if (quote === '"' && !/[$`\\"]/.test(next)) text += ch + next
+      else {
+        text += next
+        glued = true
+      }
+      continue
+    }
+    if (quote === '"') {
+      if (ch === '"') quote = ""
+      else text += ch
+      continue
+    }
+    if (/\s/.test(ch)) {
+      push()
+      continue
+    }
+    if (ch === "'" || ch === '"') {
+      if (text === "") single = ch === "'"
+      else glued = true
+      quote = ch
+      quoted = true
+      continue
+    }
+    if (text !== "" || glued) glued = true
+    text += ch
+  }
+  if (quote !== "") return null
+  push()
+  return words
 }
