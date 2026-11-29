@@ -214,6 +214,10 @@ const dir = path.resolve(here, "..", "profile")
 const argv = process.argv.slice(2)
 // Read before `load`: the flags the launcher was started with are the caller's decision, a `.env` is not (keepOff).
 const given = process.env.OPENCODE_FLAGS ?? ""
+// Pinned before `load`, for the same reason: the guardrail plugin keeps its integrity records under
+// XDG_STATE_HOME (profile/src/guardrail-integrity.ts), and a `.env` must not move them into the project.
+// The XDG default is what every reader of the variable falls back to anyway.
+process.env.XDG_STATE_HOME ||= path.join(os.homedir(), ".local", "state")
 load(process.cwd())
 process.env.OPENCODE_CONFIG_DIR ||= dir
 keepGlobalConfig()

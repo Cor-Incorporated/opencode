@@ -7,6 +7,7 @@ import {
   flag,
   free,
   has,
+  json,
   line,
   norm,
   num,
@@ -19,7 +20,7 @@ import {
   sec,
   vers,
 } from "./guardrail-patterns"
-import { createIntegrity, type Verified } from "./guardrail-integrity"
+import { createIntegrity, integrityDir } from "./guardrail-integrity"
 
 export type Client = {
   session: {
@@ -71,6 +72,7 @@ export type GuardrailContext = {
   domainDirs: Record<string, RegExp>
   mark(data: Record<string, unknown>): Promise<void>
   read(): Promise<Record<string, unknown>>
+  reserveTask(callID: string): string | undefined
   seen(type: string, data: Record<string, unknown>): Promise<void>
   note(props: Record<string, unknown> | undefined): {
     sessionID: string | undefined
@@ -114,12 +116,16 @@ export async function createContext(input: GuardrailInput, opts?: Record<string,
   const root = path.join(input.directory, ".opencode", "guardrails")
   // Plugin-owned runtime dirs. This plugin's state lives under directory (root); team runs live under worktree. A
   // session opened below the repo root has the two apart (2.x core project.ts walks up to .git), so both are owned.
-  const runtimes = [...new Set([root, path.join(input.worktree, ".opencode", "guardrails")].map(norm))]
+  // The integrity records (guardrail-integrity.ts) are plugin-owned as well: a file tool or a shell that names them
+  // is judged like one that names the runtime, so the record cannot be rewritten through the ordinary tools.
+  const runtimes = [...new Set([root, path.join(input.worktree, ".opencode", "guardrails"), integrityDir()].map(norm))]
   const log = path.join(root, "events.jsonl")
   const state = path.join(root, "state.json")
   const allow: Record<string, Set<string>> = {}
 
   const maxParallelTasks = 5
+  // After this a reserved task counts as stale, and so does the pause that follows a tampered state.
+  const TASK_STALE_MS = 5 * 60 * 1000
   const maxSessionCost = 10.0
   const agentModelTier: Record<string, "high" | "standard" | "low"> = {
     implement: "high",
@@ -163,24 +169,45 @@ export async function createContext(input: GuardrailInput, opts?: Record<string,
   // What the plugin last wrote to state, kept outside the project (guardrail-integrity.ts, opencode#354).
   const integrity = createIntegrity(state, input.directory)
 
+  /** One line of the ledger. Appended before anything else is done about what it describes. */
+  function row(type: string, data: Record<string, unknown>) {
+    line(log, { type, time: new Date().toISOString(), ...data })
+  }
+
+  /**
+   * The block row: one append-only line per refusal. `rule` and `decision` are the names the AIDD ledger uses, so
+   * one reader can count both.
+   */
+  function block(tool: string, data: Record<string, unknown>) {
+    row("guardrail.block", { component: "OC-gate", event: "block", decision: "deny", rule: tool, tool, ...data })
+  }
+
   /** Writes the state, then what was written, where the project cannot reach it by accident. */
   function write(data: Record<string, unknown>) {
-    integrity.write(JSON.stringify(data, null, 2) + "\n")
+    try {
+      integrity.write(JSON.stringify(data, null, 2) + "\n")
+    } catch (error) {
+      // Failing closed: a guard that cannot keep its state does not run on defaults. The message names the cause.
+      const cause = error as NodeJS.ErrnoException
+      throw new Error(`guardrail state could not be written (${cause.code ?? cause.message}): ${state}; its record: ${integrity.record}`)
+    }
   }
 
   /**
    * The one way the state is read, synchronous from the check to the healed write so that two hooks which mark at
    * the same time cannot interleave (opencode#354, 2). A file that is not what the plugin last wrote is not trusted,
-   * and nothing of it is kept: the state goes back to the conservative values and `last_block` names it. A project
-   * without a state yet reads `{}`. The shell guards (guardrail-shell.ts) refuse earlier spellings; this is what
-   * holds when they miss one. `tampered` is what the ledger row is written for afterwards.
+   * and nothing of it is kept: the ledger row comes first, then the state goes back to the conservative values and
+   * `last_block` names it. A project without a state yet reads `{}`. The shell guards (guardrail-shell.ts) refuse
+   * earlier spellings; this is what holds when they miss one.
    */
-  function load(): { data: Record<string, unknown>; tampered?: Extract<Verified, { kind: "tampered" }> } {
+  function load(): { data: Record<string, unknown>; tampered: boolean } {
     const verdict = integrity.verify()
-    if (verdict.kind === "trusted") return { data: verdict.data }
-    if (verdict.kind === "absent") return { data: {} }
-    const now = new Date().toISOString()
-    // The edit counts are unknown; one edit is how the readers see a check as stale.
+    if (verdict.kind === "trusted") return { data: verdict.data, tampered: false }
+    if (verdict.kind === "absent") return { data: {}, tampered: false }
+    const now = new Date()
+    block("state.tampered", { reason: verdict.reason, expected: verdict.expected, actual: verdict.actual })
+    // The edit counts are unknown; one edit is how the readers see a check as stale. How many tasks were running is
+    // unknown as well, so none is admitted until the horizon where a task counts as stale anyway (reserveTask).
     const healed = {
       mode,
       reviewed: false,
@@ -189,41 +216,44 @@ export async function createContext(input: GuardrailInput, opts?: Record<string,
       review_codex_state: "",
       edit_count_since_check: 1,
       edits_since_review: 1,
+      task_pause_until: new Date(now.getTime() + TASK_STALE_MS).toISOString(),
       last_block: "state.tampered",
       last_reason: verdict.reason,
-      state_tampered_at: now,
+      state_tampered_at: now.toISOString(),
       state_tampered_expected: verdict.expected,
       state_tampered_actual: verdict.actual,
-      updated_at: now,
+      updated_at: now.toISOString(),
     }
     write(healed)
-    return { data: healed, tampered: verdict }
+    return { data: healed, tampered: true }
   }
-
-  /** The block row of a tampered state, with both hashes. */
-  const tamperRow = (verdict: Extract<Verified, { kind: "tampered" }>) =>
-    block("state.tampered", { reason: verdict.reason, expected: verdict.expected, actual: verdict.actual })
 
   /** The one way the plugin reads its state. The ledger row of a tampered file is in place before it returns. */
   async function read(): Promise<Record<string, unknown>> {
-    const { data, tampered } = load()
-    if (tampered) await tamperRow(tampered)
-    return data
+    return load().data
   }
 
   async function mark(data: Record<string, unknown>) {
     const { data: prev, tampered } = load()
-    write({ ...prev, ...data, mode, updated_at: new Date().toISOString() })
-    if (tampered) await tamperRow(tampered)
+    const next = { ...prev, ...data, mode, updated_at: new Date().toISOString() }
+    // A mark that names no block of its own keeps naming the tamper: the session start clears last_block, and the
+    // commands that follow must still see it in the state summary.
+    if (tampered && !str(next.last_block)) {
+      next.last_block = prev.last_block
+      next.last_reason = prev.last_reason
+      next.edit_count_since_check = Math.max(1, num(next.edit_count_since_check))
+      next.edits_since_review = Math.max(1, num(next.edits_since_review))
+    }
+    write(next)
     // 台帳: block は state.json の last_block（last-writer-wins）だけに書かれていた。
     // 2026-09-04 の実環境貫通で「chat.params の block は events.jsonl に全期間で 0 件」と
     // 測られたが、それは gate が死んでいたからではなく **block が行を残さない**からでもあった。
     // 発火回数を数えられる append-only の行を、mark() の呼び出し元 18 箇所すべてに対して
     // ここ 1 箇所で残す（H6: 発火時に台帳へ 1 行追記）。
-    const tool = typeof data.last_block === "string" ? data.last_block : ""
-    if (!tool) return
-    await block(tool, {
-      reason: typeof data.last_reason === "string" ? data.last_reason : "",
+    const tool = str(next.last_block)
+    if (!tool || !str(data.last_block)) return
+    block(tool, {
+      reason: str(next.last_reason),
       file: typeof data.last_file === "string" ? data.last_file : undefined,
       model: typeof data.last_model === "string" ? data.last_model : undefined,
       provider: typeof data.last_provider === "string" ? data.last_provider : undefined,
@@ -232,15 +262,39 @@ export async function createContext(input: GuardrailInput, opts?: Record<string,
   }
 
   /**
-   * The block row: one append-only line per refusal. `rule` and `decision` are the names the AIDD ledger uses,
-   * so one reader can count both. A tampered state leaves the same row with rule `state.tampered` (read).
+   * Admits one parallel task, or returns why not. The count, the check and the reservation are one synchronous
+   * step, so two calls in the same tick cannot both pass on the same count. After a tamper no task is admitted
+   * until the pause is over: how many were running is exactly what the rewritten file cannot say.
    */
-  async function block(tool: string, data: Record<string, unknown>) {
-    await seen("guardrail.block", { component: "OC-gate", event: "block", decision: "deny", rule: tool, tool, ...data })
+  function reserveTask(callID: string) {
+    const { data } = load()
+    const active = json(data.active_tasks)
+    for (const [id, started] of Object.entries(active)) {
+      if (typeof started === "number" && Date.now() - started > TASK_STALE_MS) {
+        row("delegation.stale_reset", { task_id: id, age_ms: Date.now() - started })
+        delete active[id]
+      }
+    }
+    const count = Object.keys(active).length
+    const pausedUntil = Date.parse(str(data.task_pause_until))
+    const err =
+      count >= maxParallelTasks
+        ? `parallel task limit reached (${count}/${maxParallelTasks}); wait for a running task to complete before delegating more`
+        : pausedUntil > Date.now()
+          ? `task delegation is paused until ${str(data.task_pause_until)}: the state was rewritten outside the plugin (state.tampered)`
+          : ""
+    if (err) {
+      write({ ...data, last_block: "task", last_reason: err, active_tasks: active })
+      block("task", { reason: err })
+      return err
+    }
+    active[callID] = Date.now()
+    write({ ...data, active_tasks: active, active_task_count: count + 1 })
+    return undefined
   }
 
   async function seen(type: string, data: Record<string, unknown>) {
-    await line(log, { type, time: new Date().toISOString(), ...data })
+    row(type, data)
   }
 
   function note(props: Record<string, unknown> | undefined) {
@@ -326,6 +380,10 @@ export async function createContext(input: GuardrailInput, opts?: Record<string,
       `- fact-check: ${factLine(data)}`,
       `- review state: ${reviewLine(data)}`,
       `- last block: ${block}${reason ? ` (${reason})` : ""}`,
+      // The pause is written by the healed state (load) and expires on its own.
+      ...(Date.parse(str(data.task_pause_until)) > Date.now()
+        ? [`- task delegation: paused until ${str(data.task_pause_until)} (the state was rewritten outside the plugin)`]
+        : []),
       "Treat missing or stale fact-check/review state as an explicit gate.",
     ].join("\n")
   }
@@ -420,6 +478,7 @@ export async function createContext(input: GuardrailInput, opts?: Record<string,
     domainDirs,
     mark,
     read,
+    reserveTask,
     seen,
     note,
     hidden,

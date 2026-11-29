@@ -4,6 +4,7 @@ import path from "path"
 // unchanged; only these two imports moved off `@opencode-ai/plugin` / `packages/opencode` (gone upstream).
 import { tool, type ToolContext } from "./v2/tool"
 import { Background } from "./v2/background"
+import { createIntegrity } from "./guardrail-integrity"
 
 const z = tool.schema
 
@@ -1225,9 +1226,14 @@ async function wait(client: Client, id: string, dir: string) {
   if (hold) {
     return `Blocked on permission: ${hold.permission}${hold.hint} :: ${hold.patterns.join(" | ")}`
   }
-  const localState = (await Bun.file(path.join(dir, ".opencode", "guardrails", "state.json"))
-    .json()
-    .catch(() => undefined)) as { last_event?: unknown; last_permission?: unknown; last_patterns?: unknown } | undefined
+  // Through the record, like every other reader (guardrail-integrity.ts, opencode#354): a worker's state that
+  // was rewritten outside the plugin explains nothing.
+  const verified = createIntegrity(path.join(dir, ".opencode", "guardrails", "state.json"), dir).verify()
+  const localState = (verified.kind === "trusted" ? verified.data : undefined) as {
+    last_event?: unknown
+    last_permission?: unknown
+    last_patterns?: unknown
+  } | undefined
   if (localState?.last_event === "permission.asked" && typeof localState.last_permission === "string") {
     const patterns = Array.isArray(localState.last_patterns)
       ? localState.last_patterns.filter((item): item is string => typeof item === "string")

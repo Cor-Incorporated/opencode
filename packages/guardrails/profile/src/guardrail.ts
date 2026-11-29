@@ -631,10 +631,11 @@ async function guardrailServer(input: GuardrailInput, opts?: Record<string, unkn
       if (!part?.prompt) return
       part.prompt = `${part.prompt}\n\n${ctx.compact(data)}`
     },
+    // Only the mode. The runtime paths are not handed to the shell: nothing reads them, and an allow-listed
+    // interpreter (`bun -e`) could then write the state through `process.env` with no path in the command
+    // text, which is all the text guards judge (2026-11-29 review of opencode#354).
     "shell.env": async (_item: { cwd: string }, out: { env: Record<string, string> }) => {
       out.env.OPENCODE_GUARDRAIL_MODE = ctx.mode
-      out.env.OPENCODE_GUARDRAIL_ROOT = ctx.root
-      out.env.OPENCODE_GUARDRAIL_STATE = ctx.state
     },
     "model.admit": admit,
     "model.refuse": refuse,

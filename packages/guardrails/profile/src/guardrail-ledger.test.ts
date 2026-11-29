@@ -5,7 +5,7 @@
  * content from before the last append (the staleness guardrail-integrity.ts measures inside the 2.x server), dropped
  * the previous row. `line()` now appends with O_APPEND.
  *
- * Run: bun test packages/guardrails/profile/src/guardrail-ledger.test.ts
+ * Run from packages/guardrails: bun test profile/src/guardrail-ledger.test.ts
  */
 import { describe, expect, test } from "bun:test"
 import { mkdtempSync, readFileSync, rmSync } from "node:fs"
@@ -21,7 +21,7 @@ const client = new Proxy({}, { get: (_t, prop) => `unexpected client.${String(pr
 const events = (directory: string) => path.join(directory, ".opencode", "guardrails", "events.jsonl")
 
 describe("the ledger is append-only", () => {
-  test("rows appended at the same time are all kept, in order of arrival", async () => {
+  test("rows appended at the same time are all kept", async () => {
     const dir = mkdtempSync(path.join(tmpdir(), "guardrail-ledger-"))
     dirs.push(dir)
     const ctx = await createContext({ client, directory: dir, worktree: dir })

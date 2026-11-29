@@ -19,12 +19,19 @@ import { fileURLToPath } from "node:url"
 const bin = fileURLToPath(new URL("../../bin/opencode-guardrails", import.meta.url))
 
 /** `given` is the caller's OPENCODE_FLAGS; `dotenv` is written as the launch directory's `.env`. */
-function flags(given?: string, dotenv?: string) {
-  const dir = mkdtempSync(path.join(tmpdir(), "guardrails-machines-"))
+/**
+ * What the stub CLI sees: the value of `variable` and its HOME. `given` is the caller's value; `dotenv` is written as
+ * the launch directory's `.env`.
+ */
+function seen(variable: string, given?: string, dotenv?: string) {
+  const dir = mkdtempSync(path.join(tmpdir(), "guardrails-launcher-"))
   try {
     if (dotenv !== undefined) writeFileSync(path.join(dir, ".env"), dotenv)
     const stub = path.join(dir, "stub.js")
-    writeFileSync(stub, "process.stdout.write(process.env.OPENCODE_FLAGS ?? '<unset>')")
+    writeFileSync(
+      stub,
+      `process.stdout.write(JSON.stringify({ home: process.env.HOME, value: process.env[${JSON.stringify(variable)}] ?? null }))`,
+    )
     const run = Bun.spawnSync(["node", bin, "models"], {
       cwd: dir,
       env: {
@@ -32,14 +39,19 @@ function flags(given?: string, dotenv?: string) {
         HOME: dir,
         USERPROFILE: dir,
         OPENCODE_BIN_PATH: stub,
-        ...(given === undefined ? {} : { OPENCODE_FLAGS: given }),
+        ...(given === undefined ? {} : { [variable]: given }),
       },
     })
     expect(run.exitCode, new TextDecoder().decode(run.stderr)).toBe(0)
-    return new TextDecoder().decode(run.stdout)
+    // oxlint-disable-next-line typescript-eslint/no-unsafe-type-assertion
+    return JSON.parse(new TextDecoder().decode(run.stdout)) as { home: string; value: string | null }
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
+}
+
+function flags(given?: string, dotenv?: string) {
+  return seen("OPENCODE_FLAGS", given, dotenv).value ?? "<unset>"
 }
 
 // The launcher appends its entries: core keeps the last value of a flag, so they also follow what a `.env` added.
@@ -85,5 +97,19 @@ describe("bin/opencode-guardrails keeps the machines and opencode_api flags off"
     expect(core).toContain(
       '.map((item): [string, boolean] => (item.startsWith("-") ? [item.slice(1), false] : [item, true]))',
     )
+  })
+})
+
+// The guardrail plugin keeps its integrity records under XDG_STATE_HOME (guardrail-integrity.ts, opencode#354). The
+// launcher loads a `.env` of the launch directory, which the session can write; pinned before that, like the flags.
+describe("bin/opencode-guardrails pins XDG_STATE_HOME before it loads .env", () => {
+  test("a `.env` of the launch directory cannot move the state directory", () => {
+    const xdg = seen("XDG_STATE_HOME", undefined, "XDG_STATE_HOME=./inside-the-project\n")
+    expect(xdg.value).toBe(path.join(xdg.home, ".local", "state"))
+  })
+
+  test("the caller's own value is kept", () => {
+    expect(seen("XDG_STATE_HOME", "/xdg/state", "XDG_STATE_HOME=./inside-the-project\n").value).toBe("/xdg/state")
+    expect(seen("XDG_STATE_HOME", "/xdg/state").value).toBe("/xdg/state")
   })
 })

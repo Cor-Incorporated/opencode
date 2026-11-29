@@ -170,6 +170,25 @@ export function createAccessHandlers(ctx: GuardrailContext) {
     }
 
     if (item.tool === "task") {
+      const callID = str(item.callID) || str((item.args as Record<string, unknown>)?.callID) || `task_${Date.now()}`
+      const err = ctx.reserveTask(callID)
+      if (err) throw new Error(text(err))
+    }
+
+    if (item.tool === "write" && file) {
+      const relFile = rel(ctx.input.worktree, file)
+      const content = typeof out.args?.content === "string" ? out.args.content : ""
+      if (/seed_knowledge|knowledge\.(yaml|yml|json)$/i.test(relFile)) {
+        if (content && /(電話|phone|営業時間|hours|休[館日]|holiday|料金|price|住所|address)/i.test(content)) {
+          if (!/(verified|検証済|参照元|source:|ref:)/i.test(content)) {
+            await ctx.mark({ last_block: "write", last_file: relFile, last_reason: "seed data without verification source" })
+            throw new Error(text("knowledge/seed data write blocked: content contains factual claims without verification source. Add 'verified' or 'source:' comment."))
+          }
+        }
+      }
+    }
+
+    if (item.tool === "task") {
       const taskData = data ?? await ctx.read()
       const activeTasks = json(taskData.active_tasks)
       const staleThreshold = 5 * 60 * 1000

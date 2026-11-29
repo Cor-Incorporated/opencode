@@ -6,31 +6,45 @@
  * question is finite: every write is recorded outside the project, and every read compares the file with the record.
  * A file that is not what the plugin wrote is not trusted, whatever it claims.
  *
- * What this does not guarantee (written down, not hidden): a shell that can write the state can also write the record
- * under the XDG state dir, and a copy of an old pair of both files restores an old state. Both need the model to know
- * the record's name and to write outside the project; the text guards and the permission rules still refuse what they
- * recognise, and the record is keyed by the project's real path (a worktree or a copy has none).
+ * What this does not guarantee (written down, not hidden, and in packages/guardrails/README.md): a shell that can
+ * write the state can also try the record under the XDG state dir, which is plugin-owned for the file tools and the
+ * shell guard like the runtime itself; an old pair of both files restores an old state; a write of the same bytes is
+ * not a change; two processes that mark at once keep the last write only, as before this change.
  *
- * Run: bun test packages/guardrails/profile/src/guardrail-integrity.test.ts
+ * Run from packages/guardrails: bun test profile/src/guardrail-integrity.test.ts
  */
 import { describe, expect, test } from "bun:test"
 import { createHash } from "node:crypto"
-import { copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
+import {
+  chmodSync,
+  copyFileSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs"
 import { tmpdir } from "node:os"
 import path from "node:path"
 import { fileURLToPath } from "node:url"
 import guardrail from "./guardrail"
-import { createContext, type GuardrailInput } from "./guardrail-context"
-import { integrityDir, integrityRecord } from "./guardrail-integrity"
+import { createContext, type GuardrailContext, type GuardrailInput } from "./guardrail-context"
+import { createIntegrity, integrityDir, integrityRecord } from "./guardrail-integrity"
+import { shellReadOnly, shellReachesRuntime } from "./guardrail-shell"
 
-const sha256 = (text: string) => createHash("sha256").update(text).digest("hex")
+const sha256 = (bytes: string | Buffer) => createHash("sha256").update(bytes).digest("hex")
 const dirs: string[] = []
 const project = () => {
   const dir = mkdtempSync(path.join(tmpdir(), "guardrail-integrity-"))
   dirs.push(dir)
   return dir
 }
-// gate() と同じ前提: この試験は client を触らない。触ったら例外で落ちる (gate-fires.test.ts)。
+const isRoot = typeof process.getuid === "function" && process.getuid() === 0
+// seen() と mark() は client を触らない。触ったら例外で落ちる (gate-fires.test.ts と同じ表明)。
 // oxlint-disable-next-line typescript-eslint/no-unsafe-type-assertion
 const client = new Proxy({}, { get: (_t, prop) => `unexpected client.${String(prop)}` }) as GuardrailInput["client"]
 
@@ -56,7 +70,7 @@ describe("the plugin trusts its state only while the file is what it last wrote"
   test('a file rewritten outside the plugin as {"reviewed":true} between two reads is not trusted', async () => {
     const f = await setup()
     await f.ctx.mark({ reviewed: true, factchecked: true, review_glm_state: "done" })
-    const written = readFileSync(f.state, "utf8")
+    const written = readFileSync(f.state)
     expect((await f.ctx.read()).reviewed).toBe(true)
     expect(f.blocks("state.tampered")).toHaveLength(0)
 
@@ -101,18 +115,18 @@ describe("the plugin trusts its state only while the file is what it last wrote"
     expect(f.blocks("state.tampered")[0]?.actual).toBe(sha256(claimed))
   })
 
-  test("removing the state file outside the plugin is a change too", async () => {
+  // A record outlives the project it was made for. A worktree recreated under the same name has the record and no
+  // state, and must not be accused of anything; a missing file is already the conservative state.
+  test("a removed state file reads as no state and is not reported", async () => {
     const f = await setup()
     await f.ctx.mark({ reviewed: true })
     rmSync(f.state)
-    const data = await f.ctx.read()
-    expect(data.last_block).toBe("state.tampered")
-    expect(existsSync(f.state)).toBe(true)
-    expect(f.onDisk().reviewed).toBe(false)
-    expect(f.blocks("state.tampered")[0]).toMatchObject({
-      reason: "state file was removed outside the plugin",
-      actual: "absent",
-    })
+    expect(await f.ctx.read()).toEqual({})
+    expect(f.blocks("state.tampered")).toHaveLength(0)
+    await f.ctx.mark({ read_count: 2 })
+    expect(f.onDisk().read_count).toBe(2)
+    expect(f.onDisk().last_block).toBeUndefined()
+    expect(f.blocks("state.tampered")).toHaveLength(0)
   })
 
   test("a deleted record does not vouch for an intact file", async () => {
@@ -140,6 +154,31 @@ describe("the plugin trusts its state only while the file is what it last wrote"
     expect(f.onDisk()).toMatchObject({ reviewed: false, active_task_count: 1, last_block: "state.tampered" })
   })
 
+  // The session start clears last_block and the edit counts. A tamper found by that very mark must outlive it, or
+  // /review and /ship read "last block: none" with the row in the ledger.
+  test("a mark that names no block of its own keeps naming the tamper", async () => {
+    const f = await setup()
+    await f.ctx.mark({ reviewed: true })
+    writeFileSync(f.state, '{"reviewed":true}')
+    await f.ctx.mark({
+      last_block: "",
+      last_reason: "",
+      reviewed: false,
+      factchecked: false,
+      edits_since_review: 0,
+      edit_count_since_check: 0,
+    })
+    expect(f.onDisk()).toMatchObject({
+      last_block: "state.tampered",
+      last_reason: "state differs from its record",
+      edits_since_review: 1,
+      edit_count_since_check: 1,
+    })
+    expect(f.blocks("state.tampered")).toHaveLength(1)
+    await f.ctx.mark({ last_block: "bash", last_reason: "probe" })
+    expect(f.onDisk().last_block).toBe("bash")
+  })
+
   test("what the plugin writes is trusted for as long as nothing else touches it", async () => {
     const f = await setup()
     expect(await f.ctx.read()).toEqual({})
@@ -147,9 +186,84 @@ describe("the plugin trusts its state only while the file is what it last wrote"
     await f.ctx.mark({ reviewed: true, read_count: 3 })
     await f.ctx.mark({ factchecked: true })
     expect(await f.ctx.read()).toMatchObject({ reviewed: true, factchecked: true, read_count: 3 })
+    expect(await f.ctx.read()).not.toHaveProperty("task_pause_until")
     expect(await f.ctx.budget()).toBe(3)
     expect(f.blocks("state.tampered")).toHaveLength(0)
-    expect(readFileSync(f.record, "utf8")).toContain(sha256(readFileSync(f.state, "utf8")))
+    expect(readFileSync(f.record, "utf8")).toContain(sha256(readFileSync(f.state)))
+  })
+
+  // A link at the state name would make a plain write overwrite whatever it points at.
+  test("a link planted at the state name is replaced, not followed", async () => {
+    const f = await setup()
+    await f.ctx.mark({ reviewed: true })
+    const victim = path.join(f.directory, "victim.txt")
+    writeFileSync(victim, "keep me")
+    rmSync(f.state)
+    try {
+      symlinkSync(victim, f.state)
+    } catch (error) {
+      // Windows without the symlink privilege: the case cannot be built here.
+      console.warn(`symlink not available, case not run: ${(error as Error).message}`)
+      return
+    }
+    const data = await f.ctx.read()
+    expect(data.last_block).toBe("state.tampered")
+    expect(f.blocks("state.tampered")[0]).toMatchObject({ reason: "state is a symbolic link" })
+    expect(readFileSync(victim, "utf8")).toBe("keep me")
+    expect(lstatSync(f.state).isFile()).toBe(true)
+    expect(f.onDisk()).toMatchObject({ reviewed: false, last_block: "state.tampered" })
+  })
+
+  test("a directory at the state name is replaced", async () => {
+    const f = await setup()
+    rmSync(f.state, { force: true })
+    mkdirSync(f.state)
+    expect((await f.ctx.read()).last_block).toBe("state.tampered")
+    expect(lstatSync(f.state).isFile()).toBe(true)
+    expect(f.onDisk()).toMatchObject({ reviewed: false, last_block: "state.tampered" })
+  })
+
+  test("a file larger than the plugin ever writes is not read", async () => {
+    const f = await setup()
+    writeFileSync(f.state, "x".repeat(2 << 20))
+    expect((await f.ctx.read()).reviewed).toBe(false)
+    expect(f.blocks("state.tampered")[0]?.reason).toContain("larger than")
+    expect(existsSync(f.state) && lstatSync(f.state).size).toBeLessThan(4096)
+  })
+
+  // The row is the audit trail; it is appended before the state is written back, so a heal that fails on disk still
+  // leaves it. chmod is a no-op on Windows and root ignores it, where the case cannot be built.
+  test("the ledger row is written before the healed state, so a failed heal keeps the evidence", async () => {
+    if (process.platform === "win32" || isRoot) return
+    const f = await setup()
+    await f.ctx.mark({ reviewed: true })
+    await f.ctx.mark({ last_block: "bash", last_reason: "probe" }) // the ledger file has to exist: a read-only dir refuses a new one
+    writeFileSync(f.state, '{"reviewed":true}')
+    chmodSync(f.runtime, 0o500)
+    try {
+      await expect(f.ctx.read()).rejects.toThrow(/guardrail state could not be written \(EACCES\)/)
+    } finally {
+      chmodSync(f.runtime, 0o700)
+    }
+    expect(f.blocks("state.tampered")).toHaveLength(1)
+    expect(f.blocks("bash")).toHaveLength(1)
+    // The next read finds the file still rewritten: it reports again, and now the heal succeeds.
+    expect((await f.ctx.read()).reviewed).toBe(false)
+    expect(f.blocks("state.tampered")).toHaveLength(2)
+    expect(f.onDisk()).toMatchObject({ reviewed: false, last_block: "state.tampered" })
+  })
+
+  test("the healed state says so in the summary, and delegation is paused for the stale horizon", async () => {
+    const f = await setup()
+    await f.ctx.mark({ reviewed: true })
+    writeFileSync(f.state, '{"reviewed":true}')
+    const data = await f.ctx.read()
+    const pause = Date.parse(String(data.task_pause_until)) - Date.now()
+    expect(pause).toBeGreaterThan(4 * 60 * 1000)
+    expect(pause).toBeLessThanOrEqual(5 * 60 * 1000)
+    const summary = f.ctx.compact(data)
+    expect(summary).toContain("task delegation: paused until")
+    expect(summary).toContain("the state was rewritten outside the plugin")
   })
 })
 
@@ -166,33 +280,49 @@ describe("one record per project directory (opencode#354, 3)", () => {
     expect(a.record).not.toBe(b.record)
   })
 
-  test("two spellings of one directory (a symlink) are one project", async () => {
+  test("two spellings of one directory (a link) are one project", async () => {
     const real = project()
     const link = path.join(real, "link")
-    try {
-      symlinkSync(real, link)
-    } catch (error) {
-      // Windows without the symlink privilege: the case cannot be built here.
-      console.warn(`symlink not available, case not run: ${(error as Error).message}`)
-      return
-    }
+    symlinkSync(real, link, process.platform === "win32" ? "junction" : "dir")
     const throughReal = await setup(real)
     await throughReal.ctx.mark({ reviewed: true })
     const throughLink = await setup(link)
-    expect(throughLink.state.startsWith(real)).toBe(true)
+    expect(realpathSync(throughLink.state)).toBe(realpathSync(throughReal.state))
     expect((await throughLink.ctx.read()).reviewed).toBe(true)
     expect(throughLink.blocks("state.tampered")).toHaveLength(0)
   })
 
-  test("the name does not depend on a directory existing", () => {
-    expect(integrityRecord(path.join(tmpdir(), "guardrail-integrity-nowhere"))).toBe(
-      integrityRecord(path.join(tmpdir(), "guardrail-integrity-nowhere")),
-    )
-    expect(integrityRecord(project())).not.toBe(integrityRecord(project()))
+  // APFS and NTFS fold case. Where they do not, the two names are two directories and the case cannot be built.
+  test("two spellings that differ in case only are one project", async () => {
+    const base = project()
+    mkdirSync(path.join(base, "Repo"))
+    if (!existsSync(path.join(base, "repo"))) return
+    const upper = await setup(path.join(base, "Repo"))
+    const lower = await setup(path.join(base, "repo"))
+    expect(lower.record).toBe(upper.record)
+    await upper.ctx.mark({ reviewed: true })
+    expect((await lower.ctx.read()).reviewed).toBe(true)
+  })
+
+  test("the record is named by the hash of the directory's real path, computed independently here", async () => {
+    const f = await setup()
+    expect(path.basename(f.record)).toBe(`${sha256(realpathSync.native(f.directory)).slice(0, 32)}.integrity.json`)
+    expect(path.dirname(f.record)).toBe(path.join(integrityDir()))
+    const nowhere = path.join(tmpdir(), "guardrail-integrity-nowhere")
+    expect(path.basename(integrityRecord(nowhere))).toBe(`${sha256(path.resolve(nowhere)).slice(0, 32)}.integrity.json`)
+  })
+
+  // POSIX: a backslash is an ordinary character of a file name, so `a\b` and `a/b` are two directories.
+  test("a backslash in a directory name does not collide with a separator", async () => {
+    if (process.platform === "win32") return
+    const base = project()
+    mkdirSync(path.join(base, "a\\b"))
+    mkdirSync(path.join(base, "a", "b"), { recursive: true })
+    expect(integrityRecord(path.join(base, "a\\b"))).not.toBe(integrityRecord(path.join(base, "a", "b")))
   })
 })
 
-describe("the record lives outside the project", () => {
+describe("the record lives outside the project and is plugin-owned", () => {
   test("under XDG_STATE_HOME, or ~/.local/state when it is unset, like the auth store under XDG_DATA_HOME", () => {
     const home = path.join(tmpdir(), "guardrail-integrity-home")
     expect(integrityDir({ XDG_STATE_HOME: path.join(home, "xdg") }, home)).toBe(
@@ -211,6 +341,24 @@ describe("the record lives outside the project", () => {
     expect(f.record.startsWith(process.env.XDG_STATE_HOME!)).toBe(true)
     expect(f.record.startsWith(f.directory)).toBe(false)
     expect(existsSync(f.record)).toBe(true)
+  })
+
+  // Both packaged profiles allow `edit` and `external_directory`, so a record any tool may write is no record.
+  test("file tools and the shell guard treat the record like the runtime", async () => {
+    const f = await setup()
+    await f.ctx.mark({ reviewed: true })
+    const sibling = path.join(path.dirname(f.record), "another.integrity.json")
+    expect(f.ctx.hidden(f.record)).toBe(true)
+    expect(f.ctx.hidden(sibling)).toBe(true)
+    expect(f.ctx.runtime(path.dirname(f.record))).toBe(true)
+    expect(f.ctx.deny(f.record, "edit")).toBe("guardrail runtime state is plugin-owned")
+    expect(f.ctx.deny(sibling, "read")).toBe("guardrail runtime state is plugin-owned")
+    expect(f.ctx.hidden(path.join(f.directory, "README.md"))).toBe(false)
+    expect(f.ctx.runtime(f.directory)).toBe(false)
+    // The shell check the access handler runs: a write naming the record reaches a runtime and is not read-only.
+    expect(shellReachesRuntime(f.ctx, `printf '{}' > ${f.record}`, f.directory)).toBe(true)
+    expect(shellReadOnly(`printf '{}' > ${f.record}`)).toBe(false)
+    expect(shellReadOnly(`cat ${f.record}`)).toBe(true)
   })
 })
 
@@ -244,6 +392,7 @@ describe("through the plugin's hooks", () => {
     await f.hooks["command.execute.before"]({ command: "ship", arguments: "", sessionID: "ses_1" }, out)
     expect(out.parts[0]?.prompt).toContain("last block: state.tampered (state differs from its record)")
     expect(out.parts[0]?.prompt).toContain("review state: GLM: pending, Codex: pending")
+    expect(out.parts[0]?.prompt).toContain("task delegation: paused until")
     expect(out.parts[0]?.prompt).not.toContain("GLM: done")
     expect(f.onDisk().reviewed).toBe(false)
   })
@@ -255,32 +404,102 @@ describe("through the plugin's hooks", () => {
     await f.hooks["command.execute.before"]({ command: "ship", arguments: "", sessionID: "ses_1" }, out)
     expect(out.parts[0]?.prompt).toContain("review state: GLM: done")
     expect(out.parts[0]?.prompt).toContain("last block: none")
+    expect(out.parts[0]?.prompt).not.toContain("task delegation")
     expect(f.blocks("state.tampered")).toHaveLength(0)
+  })
+
+  // The runtime paths in the shell env let an allow-listed interpreter write the state through process.env with no
+  // path in the command text, which is all the text guards judge.
+  test("the shell env carries the mode and no path", async () => {
+    const f = await hooks()
+    const out = { env: {} as Record<string, string> }
+    await f.hooks["shell.env"]({ cwd: f.directory }, out)
+    expect(out.env).toEqual({ OPENCODE_GUARDRAIL_MODE: "enforced" })
   })
 })
 
-describe("two hooks at once", () => {
+describe("parallel tasks", () => {
+  test("the sixth task is refused and the five stay reserved", async () => {
+    const f = await setup()
+    for (let i = 0; i < 5; i++) expect(f.ctx.reserveTask(`t${i}`)).toBeUndefined()
+    expect(f.ctx.reserveTask("t5")).toBe(
+      "parallel task limit reached (5/5); wait for a running task to complete before delegating more",
+    )
+    expect(f.onDisk()).toMatchObject({ last_block: "task", active_task_count: 5 })
+    expect(f.blocks("task")).toHaveLength(1)
+  })
+
+  test("two admissions in the same tick cannot both pass on the same count", async () => {
+    const f = await setup()
+    for (let i = 0; i < 4; i++) f.ctx.reserveTask(`t${i}`)
+    const verdicts = [f.ctx.reserveTask("a"), f.ctx.reserveTask("b")]
+    expect(verdicts.filter((verdict) => verdict === undefined)).toHaveLength(1)
+    expect(f.onDisk().active_task_count).toBe(5)
+  })
+
+  test("after a tamper no task is admitted until the pause is over", async () => {
+    const f = await setup()
+    await f.ctx.mark({ reviewed: true })
+    writeFileSync(f.state, '{"reviewed":true,"active_tasks":{}}')
+    const refused = f.ctx.reserveTask("x")
+    expect(refused).toMatch(
+      /^task delegation is paused until .*: the state was rewritten outside the plugin \(state\.tampered\)$/,
+    )
+    expect(f.onDisk().active_tasks).toEqual({})
+    await f.ctx.mark({ task_pause_until: new Date(Date.now() - 1000).toISOString() })
+    expect(f.ctx.reserveTask("x")).toBeUndefined()
+    expect(f.onDisk().active_task_count).toBe(1)
+  })
+})
+
+describe("two writers at once", () => {
   // Measured in the real 2.x server (2026-11-29): two chat.params hooks mark in the same millisecond, and
   // `Bun.file(path).text()` there returned the content from before a resolved write of the same path. The read is
-  // what reported the plugin's own file as tampered, 6 times in 8 session pairs; through node:fs, 0 in 9.
+  // what reported the plugin's own file as tampered, 6 times in 8 session pairs; through node:fs, 0 of 9.
   test("two marks at the same time keep both changes, and the file matches the record", async () => {
     const f = await setup()
     await Promise.all([f.ctx.mark({ active_task_count: 1 }), f.ctx.mark({ read_count: 5 })])
     expect(await f.ctx.read()).toMatchObject({ active_task_count: 1, read_count: 5 })
     expect(f.blocks("state.tampered")).toHaveLength(0)
-    expect(readFileSync(f.record, "utf8")).toContain(sha256(readFileSync(f.state, "utf8")))
+    expect(readFileSync(f.record, "utf8")).toContain(sha256(readFileSync(f.state)))
   })
 
-  // PAIR: the state and its record are read and written through node:fs in guardrail-integrity.ts; pinned by string,
-  // since the Bun calls are what returned stale content in the server.
+  // A writer in another process replaces the state, then the record. A reader in between must not report it.
+  test("a writer in another process is never reported by this one", async () => {
+    const f = await setup()
+    const integrity = createIntegrity(f.state, f.directory)
+    const writer = path.join(f.directory, "writer.ts")
+    writeFileSync(
+      writer,
+      `import { createIntegrity } from ${JSON.stringify(fileURLToPath(new URL("./guardrail-integrity.ts", import.meta.url)))}\n` +
+        `const [state, project, dir] = process.argv.slice(2)\n` +
+        `const integrity = createIntegrity(state, project, dir)\n` +
+        `for (let i = 0; i < 3000; i++) integrity.write(JSON.stringify({ n: i }) + "\\n")\n`,
+    )
+    const child = Bun.spawn(["bun", writer, f.state, f.directory, integrityDir()], { stdout: "ignore", stderr: "pipe" })
+    let reads = 0
+    let reported = 0
+    while (child.exitCode === null && reads < 20000) {
+      if (integrity.verify().kind === "tampered") reported++
+      reads++
+      if (reads % 50 === 0) await Bun.sleep(0)
+    }
+    const code = await child.exited
+    expect(code, await new Response(child.stderr).text()).toBe(0)
+    expect(reads).toBeGreaterThan(100)
+    expect(reported).toBe(0)
+    expect(integrity.verify()).toMatchObject({ kind: "trusted", data: { n: 2999 } })
+  })
+
+  // PAIR: the state and its record are read and written through node:fs in guardrail-integrity.ts; pinned on the code
+  // (comments removed), since the Bun calls are what returned stale content in the server.
   test("PAIR: the state and its record do not go through Bun.file or Bun.write", () => {
-    // Comments name the calls; the code must not.
-    const integrity = readFileSync(fileURLToPath(new URL("./guardrail-integrity.ts", import.meta.url)), "utf8")
+    const code = readFileSync(fileURLToPath(new URL("./guardrail-integrity.ts", import.meta.url)), "utf8")
       .replace(/\/\*[\s\S]*?\*\//g, "")
       .replace(/^\s*\/\/.*$/gm, "")
-    expect(integrity).not.toContain("Bun.file(")
-    expect(integrity).not.toContain("Bun.write(")
-    expect(integrity).toContain('readFileSync(file, "utf8")')
+    expect(code).not.toMatch(/\bBun\s*(?:\.|\[\s*["'])\s*(?:file|write)\b/)
+    expect(code).toContain("readFileSync(file)")
+    expect(code).toContain("renameSync(from, to)")
   })
 })
 
