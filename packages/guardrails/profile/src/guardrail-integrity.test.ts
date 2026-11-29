@@ -623,7 +623,7 @@ describe("two writers at once", () => {
       .replace(/\/\*[\s\S]*?\*\//g, "")
       .replace(/^\s*\/\/.*$/gm, "")
     expect(code).not.toMatch(/\bBun\s*(?:\.|\[\s*["'])\s*(?:file|write)\b/)
-    expect(code).toContain("readFileSync(fd)")
+    expect(code).toContain("readSync(fd, buffer")
     expect(code).toContain("renameSync(from, to)")
     expect(code.split('{ flag: "wx" }').length).toBe(3) // both temporary files
     // The reader and the writer share one lock; the two replacements are adjacent inside it.

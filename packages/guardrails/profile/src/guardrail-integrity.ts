@@ -6,7 +6,7 @@ import {
   lstatSync,
   mkdirSync,
   openSync,
-  readFileSync,
+  readSync,
   realpathSync,
   renameSync,
   rmdirSync,
@@ -49,6 +49,21 @@ const LOCK_STALE_MS = 2_000
 
 /** The lock is held by another process and was not given up in time. */
 export class StateBusy extends Error {}
+
+// Windows answers these for a moment when another process has the file open (a reader between its open and its
+// close, a scanner that looks at every new file); POSIX answers them for good, and a few retries cost nothing.
+const TRANSIENT = ["EPERM", "EBUSY", "EACCES"]
+/** Calls `fn` again, with a pause before each, while it fails with a transient error and tries remain. */
+function retry<T>(tries: number, fn: () => T): T {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return fn()
+    } catch (error) {
+      if (!TRANSIENT.includes(code(error)) || attempt >= tries) throw error
+      pause(1)
+    }
+  }
+}
 
 /** A synchronous pause of a few milliseconds; only a read that has to look again, or wait for the lock, gets here. */
 function pause(ms: number) {
@@ -98,14 +113,14 @@ type Read = { bytes: Buffer } | { missing: true } | { problem: string }
 function read(file: string, limit: number): Read {
   let stats
   try {
-    stats = lstatSync(file)
+    stats = retry(5, () => lstatSync(file))
   } catch (error) {
     return code(error) === "ENOENT" ? { missing: true } : { problem: `could not be read (${code(error)})` }
   }
   if (stats.isSymbolicLink()) return { problem: "is a symbolic link" }
   let fd: number
   try {
-    fd = openSync(file, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0))
+    fd = retry(5, () => openSync(file, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0)))
   } catch (error) {
     return code(error) === "ENOENT" ? { missing: true } : { problem: `could not be read (${code(error)})` }
   }
@@ -113,7 +128,17 @@ function read(file: string, limit: number): Read {
     const opened = fstatSync(fd)
     if (!opened.isFile()) return { problem: "is not a regular file" }
     if (opened.size > limit) return { problem: `is larger than ${limit} bytes` }
-    return { bytes: readFileSync(fd) }
+    // Read from the position, not from the descriptor's offset: a retry starts over.
+    return retry(5, () => {
+      const buffer = Buffer.allocUnsafe(opened.size)
+      let done = 0
+      while (done < opened.size) {
+        const n = readSync(fd, buffer, done, opened.size - done, done)
+        if (n === 0) return { problem: "changed while it was being read" }
+        done += n
+      }
+      return { bytes: buffer }
+    })
   } catch (error) {
     return { problem: `could not be read (${code(error)})` }
   } finally {
@@ -147,8 +172,7 @@ const beside = (file: string) => `${file}.${process.pid}.${randomBytes(6).toStri
  */
 function replace(from: string, to: string) {
   try {
-    renameSync(from, to)
-    return
+    return retry(25, () => renameSync(from, to))
   } catch (error) {
     const target = lstatSync(to, { throwIfNoEntry: false })
     if (!target?.isDirectory()) throw error
