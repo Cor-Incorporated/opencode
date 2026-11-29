@@ -147,7 +147,10 @@ the `context`, `compaction`, `generate` and `title` hooks and reads model cost/s
 `session.execution.*` events and a failed execution is surfaced to team.ts as an errored assistant row.
 
 Tests: `bun test profile/src profile/plugins` (from `packages/guardrails`; `bunfig.toml` preloads `test/preload.ts`, which
-points `XDG_STATE_HOME` at a temp dir so the integrity records of the test projects stay out of the developer's). `src/v2/adapter.test.ts` drives the real v2
+points `XDG_STATE_HOME` at a temp dir so the integrity records of the test projects stay out of the developer's).
+Above them, `smoke/native-cli.ts` (`smoke/README.md`) runs the installed CLI through the real launcher, this profile
+and the deployed AIDD plugin against a loopback model, and reads the two ledgers: the allowed shell, the refused
+runtime write, H17's iteration and completion refusals, the tampered-state row and the invalid policy (#365). `src/v2/adapter.test.ts` drives the real v2
 entries with a recording 2.x ctx; `src/plugin-loads.test.ts` pins the loader facts against upstream source.
 Runtime settings use the native 2.x `providers` schema in both `opencode.json` copies. The plugin-owned allowlists
 live separately in `profile/model-policy.json` and `managed/model-policy.json`; the guardrail entry reads the
