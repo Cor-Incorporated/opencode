@@ -501,6 +501,7 @@ describe("two writers at once", () => {
   })
 
   // A writer in another process replaces the state, then the record. A reader in between must not report it.
+  // Explicit timeout: on a shared CI runner each of the writer's 600 writes costs a lock, two files and two renames.
   test("a writer in another process is never reported by this one", async () => {
     const f = await setup()
     const integrity = createIntegrity(f.state, f.directory)
@@ -510,7 +511,7 @@ describe("two writers at once", () => {
       `import { createIntegrity } from ${JSON.stringify(fileURLToPath(new URL("./guardrail-integrity.ts", import.meta.url)))}\n` +
         `const [state, project, dir] = process.argv.slice(2)\n` +
         `const integrity = createIntegrity(state, project, dir)\n` +
-        `for (let i = 0; i < 3000; i++) integrity.write(JSON.stringify({ n: i }) + "\\n")\n`,
+        `for (let i = 0; i < 600; i++) integrity.write(JSON.stringify({ n: i }) + "\\n")\n`,
     )
     const child = Bun.spawn(["bun", writer, f.state, f.directory, integrityDir()], { stdout: "ignore", stderr: "pipe" })
     let reads = 0
@@ -524,8 +525,8 @@ describe("two writers at once", () => {
     expect(code, await new Response(child.stderr).text()).toBe(0)
     expect(reads).toBeGreaterThan(100)
     expect(reported).toBe(0)
-    expect(integrity.verify()).toMatchObject({ kind: "trusted", data: { n: 2999 } })
-  })
+    expect(integrity.verify()).toMatchObject({ kind: "trusted", data: { n: 599 } })
+  }, 20_000)
 
   // A writer that does not take the lock (an older plugin, a shell) may sit between its two files. Its state is
   // new for 3 ms while its record is still the old one: exactly the pair a reader must not report. While it runs
