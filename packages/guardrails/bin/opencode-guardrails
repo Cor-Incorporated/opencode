@@ -154,7 +154,6 @@ function extraPlugins() {
  * cannot shadow, and an explicit `machines` in the caller's own flags is left alone as their decision.
  */
 function keepPathsLocal() {
-  const flags = process.env.OPENCODE_FLAGS ?? ""
   keepOff("machines")
 }
 
@@ -168,11 +167,15 @@ function keepApiLocal() {
   keepOff("opencode_api")
 }
 
-/** Turns one flag off in OPENCODE_FLAGS unless the caller's own flags name it: that is their decision. */
+/**
+ * Turns one flag off in OPENCODE_FLAGS unless the caller's own flags name it: that is their decision. The
+ * caller's flags are the environment the launcher was started with (`given`): a `.env` of the launch directory
+ * only fills variables that were unset, and the session can write that file. Core keeps the last value of a
+ * flag (flag/resolve.ts), so the entry goes after whatever such a file added.
+ */
 function keepOff(flag) {
-  const flags = process.env.OPENCODE_FLAGS ?? ""
-  if (new RegExp(`(^|,)\\s*-?${flag}\\s*(,|$)`).test(flags)) return
-  process.env.OPENCODE_FLAGS = [`-${flag}`, flags].filter(Boolean).join(",")
+  if (new RegExp(`(^|,)\\s*-?${flag}\\s*(,|$)`).test(given)) return
+  process.env.OPENCODE_FLAGS = [process.env.OPENCODE_FLAGS ?? "", `-${flag}`].filter(Boolean).join(",")
 }
 
 /**
@@ -209,6 +212,8 @@ function warnHiddenConnections(hidden, binary, env) {
 
 const dir = path.resolve(here, "..", "profile")
 const argv = process.argv.slice(2)
+// Read before `load`: the flags the launcher was started with are the caller's decision, a `.env` is not (keepOff).
+const given = process.env.OPENCODE_FLAGS ?? ""
 load(process.cwd())
 process.env.OPENCODE_CONFIG_DIR ||= dir
 keepGlobalConfig()
