@@ -5,6 +5,10 @@
  * project config cannot shadow (unlike `experimental.machines` in the packaged profile: a project document that
  * defines `experimental` replaces the whole block). The real launcher is run against a stub CLI that prints the
  * flags it was given.
+ *
+ * `opencode_api` is kept off the same way (upstream #66924 turned it on by default in local and dev builds): under
+ * it a Code Mode script calls the server's HTTP API signed in, as the `opencode api` shell command, and so reaches
+ * the generation endpoints outside the model gate.
  */
 import { describe, expect, test } from "bun:test"
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
@@ -36,20 +40,26 @@ function flags(given?: string) {
   }
 }
 
-describe("bin/opencode-guardrails keeps the machines flag off", () => {
-  test("no flags of the caller: the launcher adds -machines", () => {
-    expect(flags()).toBe("-machines")
+const OFF = "-machines,-opencode_api"
+
+describe("bin/opencode-guardrails keeps the machines and opencode_api flags off", () => {
+  test("no flags of the caller: the launcher adds both", () => {
+    expect(flags()).toBe(OFF)
   })
 
   test("the caller's flags are kept and an explicit key wins over their `all`", () => {
-    expect(flags("all")).toBe("-machines,all")
-    expect(flags("artifacts,-todo")).toBe("-machines,artifacts,-todo")
+    expect(flags("all")).toBe(`${OFF},all`)
+    expect(flags("artifacts,-todo")).toBe(`${OFF},artifacts,-todo`)
   })
 
-  test("a caller that names the flag has made that decision and is left alone", () => {
-    expect(flags("machines")).toBe("machines")
-    expect(flags("-machines")).toBe("-machines")
-    expect(flags("artifacts, machines ,todo")).toBe("artifacts, machines ,todo")
+  test("a caller that names a flag has made that decision and is left alone for it", () => {
+    expect(flags("machines")).toBe("-opencode_api,machines")
+    expect(flags("-machines")).toBe("-opencode_api,-machines")
+    expect(flags("artifacts, machines ,todo")).toBe("-opencode_api,artifacts, machines ,todo")
+    expect(flags("opencode_api")).toBe("-machines,opencode_api")
+    expect(flags("-opencode_api")).toBe("-machines,-opencode_api")
+    expect(flags("all, opencode_api")).toBe("-machines,all, opencode_api")
+    expect(flags("opencode_api,machines")).toBe("opencode_api,machines")
   })
 
   // PAIR: core reads OPENCODE_FLAGS at packages/core/src/flag/resolve.ts and a later entry wins over an earlier one

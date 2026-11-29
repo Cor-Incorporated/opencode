@@ -47,10 +47,11 @@ describe("packaged 2.x provider configuration", () => {
   // OPENCODE_FLAGS, which a project config cannot shadow (machines-flag.test.ts). A denied tool is not offered to the
   // model at all (measured on the 2.4.1 CLI: it reports that no cd tool exists).
   for (const [name, config] of Object.entries({ managed, profile })) {
-    test(`${name}: the cd tool is denied and the machines flag is off, so a path is judged where core resolves it`, () => {
+    test(`${name}: the cd tool is denied and the machines and opencode_api flags are off`, () => {
       const typed = config as { permission: Record<string, unknown>; experimental: Record<string, unknown> }
       expect(typed.permission.cd).toBe("deny")
       expect(typed.experimental.machines).toBe(false)
+      expect(typed.experimental.opencode_api).toBe(false)
     })
   }
 

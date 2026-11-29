@@ -155,8 +155,24 @@ function extraPlugins() {
  */
 function keepPathsLocal() {
   const flags = process.env.OPENCODE_FLAGS ?? ""
-  if (/(^|,)\s*-?machines\s*(,|$)/.test(flags)) return
-  process.env.OPENCODE_FLAGS = ["-machines", flags].filter(Boolean).join(",")
+  keepOff("machines")
+}
+
+/**
+ * The `opencode_api` flag is on by default in local and dev builds since upstream #66924 (2026-11-28). Under it a
+ * Code Mode script calls the server's HTTP API in process and signed in, checked as the `opencode api` shell
+ * command, and so reaches the generation endpoints outside the model gate. The flag stays off for guarded
+ * sessions, on the same terms as `machines`. Releases do not offer it.
+ */
+function keepApiLocal() {
+  keepOff("opencode_api")
+}
+
+/** Turns one flag off in OPENCODE_FLAGS unless the caller's own flags name it: that is their decision. */
+function keepOff(flag) {
+  const flags = process.env.OPENCODE_FLAGS ?? ""
+  if (new RegExp(`(^|,)\\s*-?${flag}\\s*(,|$)`).test(flags)) return
+  process.env.OPENCODE_FLAGS = [`-${flag}`, flags].filter(Boolean).join(",")
 }
 
 /**
@@ -200,6 +216,7 @@ keepGhConfig()
 applyCorLocalDefaults()
 applyZaiAuthDefaults()
 extraPlugins()
+keepApiLocal()
 keepPathsLocal()
 const hidden = warnHidden(argv, process.env)
 

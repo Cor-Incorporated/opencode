@@ -48,7 +48,8 @@
   ],
   "share": "disabled",
   "experimental": {
-    "machines": false
+    "machines": false,
+    "opencode_api": false
   },
   "providers": {
     "zai-coding-plan": {
