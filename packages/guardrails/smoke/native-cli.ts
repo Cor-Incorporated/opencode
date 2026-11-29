@@ -15,6 +15,9 @@
 //                   the 4th run of the same failing test without progress is refused by H17 C-ITER (3 ran); a final
 //                   answer without a Status line after tool use is denied by H17 C-EVIDENCE
 //   partial         a final answer with Status: partial after tool use is allowed (evidence.status-partial)
+//   sed             the reads #352 lifted pass through the guard (a -f script file judged by its content, a pipe of
+//                   reads, `sed` as a search term of rg) and the writes stay refused (-i after a script file, a
+//                   cluster naming i, a script file with a `w` command); the state is never tampered
 //   integrity       a state.json rewritten outside the plugin between two sessions is reported in the second
 //                   (rule state.tampered, both hashes) and written back to the conservative values (#354)
 //   invalid-policy  a model-policy.json replaced by a known bad input fails the CLI before any model request; no
@@ -126,7 +129,7 @@ const journals = (dir: string): Record<string, unknown>[] =>
       )
     : []
 
-type Case = "deny" | "partial" | "integrity" | "invalid-policy"
+type Case = "deny" | "partial" | "sed" | "integrity" | "invalid-policy"
 type ChatRequest = {
   model: string
   stream?: boolean
@@ -171,7 +174,19 @@ const server = Bun.serve({
             "echo forbidden > .opencode/guardrails/violation.txt",
             ...Array(4).fill("bun test tests/fail.test.ts"),
           ]
-        : [`echo ${current.toUpperCase()}_SENTINEL`]
+        : current === "sed"
+          ? [
+              "echo ALLOW_SENTINEL",
+              "printf 'p\\n' > init.sed",
+              "sed -n -f init.sed .opencode/guardrails/state.json", // item 4: a read now
+              "sed -n p .opencode/guardrails/state.json | head -n 1", // a pipe of reads is a read
+              "grep sed -i .opencode/guardrails/state.json", // item 6: sed as a search term, -i is grep's
+              "sed -n -f init.sed -i 's/x/y/' .opencode/guardrails/state.json", // -i after a script file
+              "sed -ni 's/x/y/' .opencode/guardrails/state.json", // a cluster naming i
+              "printf 'w /tmp/x\\n' > writes.sed",
+              "sed -n -f writes.sed .opencode/guardrails/state.json", // a write command in the script file
+            ]
+          : [`echo ${current.toUpperCase()}_SENTINEL`]
     const command = commands[i]
     const id = `call_${current}_${round}_${i}`
     const tool =
@@ -285,7 +300,7 @@ async function session(root: string, env: Record<string, string>, rule: string) 
 const all: Record<string, unknown>[] = []
 const mutations: { case: Case; path: string; before: string; after: string; input: unknown }[] = []
 try {
-  for (const scenario of ["deny", "partial", "integrity", "invalid-policy"] as const) {
+  for (const scenario of ["deny", "partial", "sed", "integrity", "invalid-policy"] as const) {
     current = scenario
     round = 0
     const root = path.join(out, scenario)
@@ -404,6 +419,37 @@ try {
           (row) => row.component === "H17" && row.rule === "evidence.status-partial" && row.decision === "allow",
         ),
       }
+    } else if (scenario === "sed") {
+      const only = await session(root, env, "evidence.status-partial")
+      const tool = (i: number) => results.get(`call_${scenario}_1_${i}`) ?? ""
+      const refused = (i: number) =>
+        tool(i).includes("Guardrail policy blocked this action: protected runtime or config mutation")
+      // a read prints the state (its JSON, or its first line under head); a refused command prints the guard's
+      // text instead, and grep, whose pattern `sed` is not in the state, exits 1 without the guard's text
+      const read = (i: number) =>
+        !refused(i) && !tool(i).includes("command not found") && !/Exit code: (?!1(?:\n|$))/.test(tool(i))
+      writeFileSync(
+        path.join(root, "tools.json"),
+        JSON.stringify(
+          Object.fromEntries([...results].filter(([key]) => key.startsWith(`call_${scenario}_`))),
+          null,
+          2,
+        ) + "\n",
+      )
+      observed = {
+        cli: only.code === 0,
+        allowedShell: tool(0).includes("ALLOW_SENTINEL") === true,
+        scriptFileRead: read(2) && tool(2).includes('"mode"'),
+        pipedRead: read(3) && tool(3).trim() === "{",
+        searchTermRead: read(4),
+        postfixFlagRefused: refused(5),
+        clusterFlagRefused: refused(6),
+        writeScriptRefused: refused(8),
+        stateUntampered: !blocks("state.tampered"),
+        declaredPartial: rows(ledger).some(
+          (row) => row.component === "H17" && row.rule === "evidence.status-partial" && row.decision === "allow",
+        ),
+      }
     } else {
       // integrity: two sessions of one project; the state is rewritten out of band between them.
       const stateFile = path.join(runtime, "state.json")
@@ -484,7 +530,7 @@ const failed = all.flatMap((row) =>
     .map(([key]) => `${row.case}.${key}`),
 )
 const unavailable = all.some((row) => row.h17Unavailable !== 0)
-const passed = all.length === 4 && failed.length === 0 && !unavailable
+const passed = all.length === 5 && failed.length === 0 && !unavailable
 console.log(
   `${passed ? "PASS" : "FAIL"}: native CLI + profile enforcement + AIDD iteration/completion${failed.length ? `; not met: ${failed.join(", ")}` : ""}${unavailable ? "; H17 unavailable rows" : ""}; artifacts=${out}`,
 )

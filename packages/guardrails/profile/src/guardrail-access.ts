@@ -43,13 +43,13 @@ export function createAccessHandlers(ctx: GuardrailContext) {
     }
   }
 
-  function guardrailRuntimeReadOnlyCommand(cmd: string) {
+  function guardrailRuntimeReadOnlyCommand(cmd: string, base: string) {
     const trimmed = cmd.trim()
     if (bash(trimmed)) return false
     if (/\bfind\b[\s\S]*(?:\s-delete\b|\s-exec\b|\s-ok\b)/i.test(trimmed)) return false
     // sed is a read only in its one positive shape, judged per segment so `sed -n '1,20p' f | head -n 5` stays a read
-    // (guardrail-shell.ts sedReadOnly via shellReadOnly, opencode#353 round 3)
-    if (/^(?:\/\S*\/)?g?sed\b/.test(trimmed)) return shellReadOnly(trimmed)
+    // (guardrail-sed.ts sedReadOnly via shellReadOnly, opencode#353 round 3)
+    if (/^(?:\/\S*\/)?g?sed\b/.test(trimmed)) return shellReadOnly(trimmed, base)
     return /^(?:ls|cat|grep|egrep|fgrep|rg|find|pwd|stat|wc|head|tail|test|\[|readlink|file|du)\b/i.test(
       trimmed,
     )
@@ -116,7 +116,9 @@ export function createAccessHandlers(ctx: GuardrailContext) {
       // opencode#349: in-command cd, the bare runtime dir and case variants. ORed on top, so it only adds blocks.
       const shellHit = shellReachesRuntime(ctx, cmd, workdir)
       const touchesGuardrailRuntime = pathHit || shellHit
-      if ((pathHit && !guardrailRuntimeReadOnlyCommand(cmd)) || (shellHit && !shellReadOnly(cmd))) {
+      // A sed `-f` script file is read where the shell runs (the adapter hands `workdir` over absolute).
+      const base = path.resolve(ctx.input.directory, workdir)
+      if ((pathHit && !guardrailRuntimeReadOnlyCommand(cmd, base)) || (shellHit && !shellReadOnly(cmd, base))) {
         await ctx.mark({ last_block: "bash", last_command: cmd, last_reason: "protected runtime or config mutation" })
         throw new Error(text("protected runtime or config mutation"))
       }
