@@ -77,6 +77,30 @@ The plugin keeps its state in `<session directory>/.opencode/guardrails` and tea
 up to `.git` for the project), so both are plugin-owned for file tools and for the shell check
 (Cor-Incorporated/opencode#347). On a filesystem that folds case (APFS, NTFS) a case variant such as
 `.OPENCODE/Guardrails/state.json` is the same file and is plugin-owned as well (#349).
+The shell guards judge a command from its text and cannot see every spelling that writes the state: #352 lists what
+they refuse that they need not, and one known bypass is still open on this tree. `cd .open""code/guardrails && printf … >
+state.json` splits the runtime path with quotes (OC-N5, aidd-governance #216; measured 2026-11-29 on
+`shellReachesRuntime`, which does not take the command as reaching the runtime, while the plain `cd` form is refused), and
+a `{` inside a word is reported to reset the comment state (Codex route A r8, unmeasured). They are listed here, not fixed
+one by one (ADR-012, #354): the text guard is an early, best-effort refusal, and integrity detection is the guarantee.
+
+**Integrity of the state** (#354, `src/guardrail-integrity.ts`): every write to `state.json` is recorded as the SHA-256 of
+the file (with its size and mtime) in `$XDG_STATE_HOME/opencode/guardrails/<id>.integrity.json`, outside the project and
+named by the project directory's real path, so a worktree or a copy of the repo has no record. The plugin reads its state
+only through `ctx.read()`. A file that is not what the plugin last wrote (rewritten, removed, or written without a record)
+is not trusted and nothing of it is kept: the state goes back to the conservative values (`reviewed: false`,
+`factchecked: false`, both reviews pending), the ledger gets one `guardrail.block` row with `rule: "state.tampered"`,
+`decision: "deny"` and both hashes, and `last_block` names it, which the state summary of `/review`, `/ship` and the other
+commands shows. After the upgrade, the first read in a project finds no record and reports one such row. The limits are
+the same file's: a shell that can write the state can write the record too, and an old pair of both files restores an old
+state. The guards and the permission rules still refuse what they recognise.
+
+The state, the record and the ledger are read and written through `node:fs`, synchronously, and nothing yields between a
+read and the write that follows it. `Bun.file(path).text()` returned the content from before a resolved `Bun.write` of the
+same path inside the 2.x server (measured 2026-11-29 with `readFileSync` side by side: same inode, same millisecond, other
+bytes), so the first shape of this change reported the plugin's own file as tampered in 6 of 8 session pairs; through
+`node:fs`, 0 of 5. The ledger (`events.jsonl`) is appended with `O_APPEND`: its earlier read-then-write lost the previous
+row when two appends overlapped.
 Worker permission rules and the 1.x per-prompt `tools: { x: false }` lists go through the same mapping as 2.x
 `permissions` (deny rules), and a worker
 created with `parentID` is moved to its isolated directory afterwards because the 2.x host lets a child inherit the
@@ -92,7 +116,8 @@ the `context`, `compaction`, `generate` and `title` hooks and reads model cost/s
 `session.status` / `session.idle` have no publisher in 2.x core; worker status is derived from the
 `session.execution.*` events and a failed execution is surfaced to team.ts as an errored assistant row.
 
-Tests: `bun test profile/src profile/plugins` (from `packages/guardrails`). `src/v2/adapter.test.ts` drives the real v2
+Tests: `bun test profile/src profile/plugins` (from `packages/guardrails`; `bunfig.toml` preloads `test/preload.ts`, which
+points `XDG_STATE_HOME` at a temp dir so the integrity records of the test projects stay out of the developer's). `src/v2/adapter.test.ts` drives the real v2
 entries with a recording 2.x ctx; `src/plugin-loads.test.ts` pins the loader facts against upstream source.
 Runtime settings use the native 2.x `providers` schema in both `opencode.json` copies. The plugin-owned allowlists
 live separately in `profile/model-policy.json` and `managed/model-policy.json`; the guardrail entry reads the

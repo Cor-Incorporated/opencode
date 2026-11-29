@@ -10,7 +10,6 @@ import {
   num,
   pick,
   rel,
-  stash,
   str,
   text,
 } from "./guardrail-patterns"
@@ -171,7 +170,7 @@ export function createAccessHandlers(ctx: GuardrailContext) {
     }
 
     if (item.tool === "task") {
-      const taskData = data ?? await stash(ctx.state)
+      const taskData = data ?? await ctx.read()
       const activeTasks = json(taskData.active_tasks)
       const staleThreshold = 5 * 60 * 1000
       for (const [id, ts] of Object.entries(activeTasks)) {
@@ -303,7 +302,7 @@ export function createAccessHandlers(ctx: GuardrailContext) {
     }
 
     if (item.tool === "write" && file) {
-      const fresh = await stash(ctx.state)
+      const fresh = await ctx.read()
       const warningFile = str(fresh.domain_naming_warning)
       if (warningFile && warningFile === rel(ctx.input.worktree, file)) {
         out.output = (out.output || "") + "\n📛 Domain naming mismatch: " + warningFile + " does not match expected pattern /" + str(fresh.domain_naming_expected) + "/ for " + str(fresh.domain_naming_dir)
@@ -344,7 +343,7 @@ export function createAccessHandlers(ctx: GuardrailContext) {
     }
 
     if (item.tool === "bash" && /\bdocker\s+build\b/i.test(str(item.args?.command))) {
-      const fresh = await stash(ctx.state)
+      const fresh = await ctx.read()
       if (fresh.docker_secret_warning === true) {
         out.output = (out.output || "") + "\n🔐 Security: --build-arg '" + str(fresh.docker_secret_arg) + "' may contain secrets. Use Docker build secrets (--secret) or multi-stage builds instead."
         await ctx.mark({ docker_secret_warning: false })

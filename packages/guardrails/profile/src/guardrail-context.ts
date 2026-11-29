@@ -13,14 +13,13 @@ import {
   pick,
   preview,
   rel,
-  save,
   src,
-  stash,
   str,
   cfg,
   sec,
   vers,
 } from "./guardrail-patterns"
+import { createIntegrity, type Verified } from "./guardrail-integrity"
 
 export type Client = {
   session: {
@@ -71,6 +70,7 @@ export type GuardrailContext = {
   tierModels: Record<string, string[]>
   domainDirs: Record<string, RegExp>
   mark(data: Record<string, unknown>): Promise<void>
+  read(): Promise<Record<string, unknown>>
   seen(type: string, data: Record<string, unknown>): Promise<void>
   note(props: Record<string, unknown> | undefined): {
     sessionID: string | undefined
@@ -160,34 +160,83 @@ export async function createContext(input: GuardrailInput, opts?: Record<string,
   // (opencode#349). Probe the filesystem that holds the runtime instead of guessing from the platform.
   const foldsCase = existsSync(path.join(input.directory, ".OPENCODE", "GUARDRAILS"))
   const fold = (file: string) => (foldsCase ? file.toLowerCase() : file)
+  // What the plugin last wrote to state, kept outside the project (guardrail-integrity.ts, opencode#354).
+  const integrity = createIntegrity(state, input.directory)
+
+  /** Writes the state, then what was written, where the project cannot reach it by accident. */
+  function write(data: Record<string, unknown>) {
+    integrity.write(JSON.stringify(data, null, 2) + "\n")
+  }
+
+  /**
+   * The one way the state is read, synchronous from the check to the healed write so that two hooks which mark at
+   * the same time cannot interleave (opencode#354, 2). A file that is not what the plugin last wrote is not trusted,
+   * and nothing of it is kept: the state goes back to the conservative values and `last_block` names it. A project
+   * without a state yet reads `{}`. The shell guards (guardrail-shell.ts) refuse earlier spellings; this is what
+   * holds when they miss one. `tampered` is what the ledger row is written for afterwards.
+   */
+  function load(): { data: Record<string, unknown>; tampered?: Extract<Verified, { kind: "tampered" }> } {
+    const verdict = integrity.verify()
+    if (verdict.kind === "trusted") return { data: verdict.data }
+    if (verdict.kind === "absent") return { data: {} }
+    const now = new Date().toISOString()
+    // The edit counts are unknown; one edit is how the readers see a check as stale.
+    const healed = {
+      mode,
+      reviewed: false,
+      factchecked: false,
+      review_glm_state: "",
+      review_codex_state: "",
+      edit_count_since_check: 1,
+      edits_since_review: 1,
+      last_block: "state.tampered",
+      last_reason: verdict.reason,
+      state_tampered_at: now,
+      state_tampered_expected: verdict.expected,
+      state_tampered_actual: verdict.actual,
+      updated_at: now,
+    }
+    write(healed)
+    return { data: healed, tampered: verdict }
+  }
+
+  /** The block row of a tampered state, with both hashes. */
+  const tamperRow = (verdict: Extract<Verified, { kind: "tampered" }>) =>
+    block("state.tampered", { reason: verdict.reason, expected: verdict.expected, actual: verdict.actual })
+
+  /** The one way the plugin reads its state. The ledger row of a tampered file is in place before it returns. */
+  async function read(): Promise<Record<string, unknown>> {
+    const { data, tampered } = load()
+    if (tampered) await tamperRow(tampered)
+    return data
+  }
 
   async function mark(data: Record<string, unknown>) {
-    const prev = await stash(state)
-    const next = { ...prev, ...data, mode, updated_at: new Date().toISOString() }
-    // OC-D3 write-through: keep state_sha256 aligned with self-writes so
-    // tool.execute.after does not treat our own mark() as external tampering.
-    const { state_sha256: _s, updated_at: _u, ...rest } = next
-    const hasher = new Bun.CryptoHasher("sha256")
-    hasher.update(JSON.stringify(rest))
-    await save(state, { ...next, state_sha256: hasher.digest("hex") })
+    const { data: prev, tampered } = load()
+    write({ ...prev, ...data, mode, updated_at: new Date().toISOString() })
+    if (tampered) await tamperRow(tampered)
     // 台帳: block は state.json の last_block（last-writer-wins）だけに書かれていた。
     // 2026-09-04 の実環境貫通で「chat.params の block は events.jsonl に全期間で 0 件」と
     // 測られたが、それは gate が死んでいたからではなく **block が行を残さない**からでもあった。
     // 発火回数を数えられる append-only の行を、mark() の呼び出し元 18 箇所すべてに対して
     // ここ 1 箇所で残す（H6: 発火時に台帳へ 1 行追記）。
     const tool = typeof data.last_block === "string" ? data.last_block : ""
-    if (tool) {
-      await seen("guardrail.block", {
-        component: "OC-gate",
-        event: "block",
-        tool,
-        reason: typeof data.last_reason === "string" ? data.last_reason : "",
-        file: typeof data.last_file === "string" ? data.last_file : undefined,
-        model: typeof data.last_model === "string" ? data.last_model : undefined,
-        provider: typeof data.last_provider === "string" ? data.last_provider : undefined,
-        agent: typeof data.last_agent === "string" ? data.last_agent : undefined,
-      })
-    }
+    if (!tool) return
+    await block(tool, {
+      reason: typeof data.last_reason === "string" ? data.last_reason : "",
+      file: typeof data.last_file === "string" ? data.last_file : undefined,
+      model: typeof data.last_model === "string" ? data.last_model : undefined,
+      provider: typeof data.last_provider === "string" ? data.last_provider : undefined,
+      agent: typeof data.last_agent === "string" ? data.last_agent : undefined,
+    })
+  }
+
+  /**
+   * The block row: one append-only line per refusal. `rule` and `decision` are the names the AIDD ledger uses,
+   * so one reader can count both. A tampered state leaves the same row with rule `state.tampered` (read).
+   */
+  async function block(tool: string, data: Record<string, unknown>) {
+    await seen("guardrail.block", { component: "OC-gate", event: "block", decision: "deny", rule: tool, tool, ...data })
   }
 
   async function seen(type: string, data: Record<string, unknown>) {
@@ -316,7 +365,7 @@ export async function createContext(input: GuardrailInput, opts?: Record<string,
   }
 
   async function budget() {
-    const data = await stash(state)
+    const data = await read()
     return num(data.read_count)
   }
 
@@ -370,6 +419,7 @@ export async function createContext(input: GuardrailInput, opts?: Record<string,
     tierModels,
     domainDirs,
     mark,
+    read,
     seen,
     note,
     hidden,

@@ -8,7 +8,7 @@ import { createRemovalHandlers } from "./removal-guard"
 import { createSsotHandlers, pendingSsotAdvisory } from "./ssot-guard"
 import { createTestHonestyHandlers } from "./test-honesty"
 import { createWorktreeBootstrapHandlers } from "./worktree-bootstrap"
-import { ciChecksGreen, flag, git, json, list, num, save, stash, str } from "./guardrail-patterns"
+import { ciChecksGreen, flag, git, json, list, num, str } from "./guardrail-patterns"
 
 const OPENCODE_IGNORE = ".opencode/"
 
@@ -305,7 +305,7 @@ async function guardrailServer(input: GuardrailInput, opts?: Record<string, unkn
       },
     ) => {
       if (out.message.role !== "user") return
-      const data = await stash(ctx.state)
+      const data = await ctx.read()
       const pendingFreshness = str(data.git_freshness_advisory)
       if (pendingFreshness) {
         out.parts.push({
@@ -416,7 +416,7 @@ async function guardrailServer(input: GuardrailInput, opts?: Record<string, unkn
       out: { args: Record<string, unknown>; output?: string },
     ) => {
       if (item.tool === "bash") {
-        const bashData = await stash(ctx.state)
+        const bashData = await ctx.read()
         await access.toolBeforeAccess(item, out, bashData)
         const cmd = typeof out.args?.command === "string" ? out.args.command : ""
         if (cmd) {
@@ -431,21 +431,10 @@ async function guardrailServer(input: GuardrailInput, opts?: Record<string, unkn
       item: { tool: string; args?: Record<string, unknown>; callID?: unknown },
       out: { title: string; output: string; metadata: Record<string, unknown> },
     ) => {
+      // ctx.read() is where a changed state.json is caught (guardrail-context.ts, opencode#354): the state is
+      // then written back to the conservative values and the block row `state.tampered` is in the ledger.
       const now = new Date().toISOString()
-      const data = await stash(ctx.state)
-
-      try {
-        const prevSha = str(data.state_sha256)
-        if (prevSha) {
-          const { state_sha256: _s, updated_at: _u, ...rest } = data
-          const hasher = new Bun.CryptoHasher("sha256")
-          hasher.update(JSON.stringify(rest))
-          const actualSha = hasher.digest("hex")
-          if (prevSha !== actualSha) {
-            await ctx.seen("state_integrity.toctou_detected", { expected: prevSha, actual: actualSha })
-          }
-        }
-      } catch {}
+      const data = await ctx.read()
 
       if (item.tool === "plan_exit") {
         try {
@@ -610,22 +599,6 @@ async function guardrailServer(input: GuardrailInput, opts?: Record<string, unkn
           }
         }
       }
-
-      try {
-        const finalData = await stash(ctx.state)
-        if (finalData && typeof finalData === "object" && !Array.isArray(finalData)) {
-          const { state_sha256: _s, updated_at: _u, ...rest } = finalData
-          const hasher = new Bun.CryptoHasher("sha256")
-          hasher.update(JSON.stringify(rest))
-          await save(ctx.state, { ...finalData, state_sha256: hasher.digest("hex"), updated_at: now })
-        } else {
-          await ctx.seen("state_integrity.corrupted", { reason: Array.isArray(finalData) ? "array" : "non-object" })
-          await save(ctx.state, { mode: ctx.mode, repaired_at: now, repair_reason: "corrupted state repaired" })
-        }
-      } catch {
-        await ctx.seen("state_integrity.parse_error", { file: ctx.state })
-        await save(ctx.state, { mode: ctx.mode, repaired_at: now, repair_reason: "JSON parse failure" })
-      }
     },
     "command.execute.before": async (
       item: { command: string; sessionID: string; arguments: string },
@@ -653,7 +626,7 @@ async function guardrailServer(input: GuardrailInput, opts?: Record<string, unkn
         }
       }
       if (!["review", "ship", "handoff", "implement", "auto"].includes(item.command)) return
-      const data = await stash(ctx.state)
+      const data = await ctx.read()
       const part = out.parts.find((item) => item.type === "subtask" && typeof item.prompt === "string")
       if (!part?.prompt) return
       part.prompt = `${part.prompt}\n\n${ctx.compact(data)}`
@@ -725,7 +698,7 @@ async function guardrailServer(input: GuardrailInput, opts?: Record<string, unkn
         }
       }
 
-      const data = await stash(ctx.state)
+      const data = await ctx.read()
       const llmCalls = num(data.llm_call_count) + 1
       const providerCalls = json(data.llm_calls_by_provider)
       providerCalls[provider] = (providerCalls[provider] ?? 0) + 1
@@ -744,7 +717,7 @@ async function guardrailServer(input: GuardrailInput, opts?: Record<string, unkn
       _item: { sessionID: string },
       out: { context: string[]; prompt?: string },
     ) => {
-      const data = await stash(ctx.state)
+      const data = await ctx.read()
       out.context.push(
         [
           `Guardrail mode: ${ctx.mode}.`,
@@ -768,7 +741,7 @@ async function guardrailServer(input: GuardrailInput, opts?: Record<string, unkn
       )
     },
     "experimental.chat.system.transform": async (_item: {}, out: { system: string[] }) => {
-      const data = await stash(ctx.state)
+      const data = await ctx.read()
       const phase = str(data.workflow_phase)
       if (phase && phase !== "idle" && phase !== "done") {
         out.system.push(

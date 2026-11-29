@@ -1,0 +1,4 @@
+# Tests run from this directory (package.json `test`). The guardrail tests read core sources and the real
+# normalizer, so the root's `do-not-run-tests-from-root` does not apply here.
+[test]
+preload = ["./test/preload.ts"]

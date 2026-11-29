@@ -1,5 +1,5 @@
 import type { GuardrailContext } from "./guardrail-context"
-import { git, stash } from "./guardrail-patterns"
+import { git } from "./guardrail-patterns"
 
 export const DEFAULT_HYGIENE_THRESHOLDS = {
   worktrees: 8,
@@ -79,7 +79,7 @@ export function createHygieneHandlers(ctx: GuardrailContext, thresholds: Hygiene
       component: "OC-D7",
       event: "advise",
     })
-    const prev = await stash(ctx.state)
+    const prev = await ctx.read()
     const sameAsPrev = typeof prev.hygiene_warning === "string" && prev.hygiene_warning === warning
     const streak = sameAsPrev ? Number(prev.hygiene_ignore_streak ?? 0) + 1 : 1
     await ctx.mark({ hygiene_warning: warning, hygiene_ignore_streak: streak })

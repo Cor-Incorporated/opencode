@@ -445,16 +445,6 @@ export function ext(file: string) {
   return path.extname(file).toLowerCase()
 }
 
-export function stash(file: string) {
-  return Bun.file(file)
-    .json()
-    .catch(() => ({}) as Record<string, unknown>)
-}
-
-export async function save(file: string, data: Record<string, unknown>) {
-  await Bun.write(file, JSON.stringify(data, null, 2) + "\n")
-}
-
 /**
  * Appends one ledger line. O_APPEND adds the row to whatever is on disk. The earlier read-then-write
  * (`Bun.file(file).text()`, then `Bun.write(file, prev + row)`) lost the previous row whenever two appends

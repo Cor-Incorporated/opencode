@@ -1,6 +1,6 @@
 import path from "path"
 import type { GuardrailContext } from "./guardrail-context"
-import { MUTATING_TOOLS, list, stash, str } from "./guardrail-patterns"
+import { MUTATING_TOOLS, list, str } from "./guardrail-patterns"
 
 export type MirrorSide = {
   name: string
@@ -180,7 +180,7 @@ export function createSsotHandlers(ctx: GuardrailContext) {
     const touched = collectTouchedPaths(item, out)
     if (!touched.length) return
 
-    const data = await stash(ctx.state)
+    const data = await ctx.read()
     const accumulated = [...new Set([...list(data.ssot_touched_files), ...touched])]
     const sets = await loadMirrorSets(ctx.input.worktree)
     const advisories = evaluateSsotDrift(accumulated, sets)
