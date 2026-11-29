@@ -127,6 +127,7 @@ describe("fork CI runner eligibility", () => {
     ["check.yml"],
     ["check-test.yml", "test.yml"],
     ["check-nix.yml", "nix-eval.yml"],
+    ["check-cli-rs.yml"],
     ["storybook.yml"],
   ]) {
     if (names[0] === "storybook.yml" && !existsSync(path.join(directory, names[0]))) continue
