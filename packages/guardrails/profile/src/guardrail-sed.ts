@@ -151,9 +151,13 @@ function scriptFile(file: string, base: string | null) {
   }
 }
 
-/** A path the shell hands over unchanged: no space, `~`, `$` or glob in it, and no `..` segment. */
+/**
+ * A path the shell hands over unchanged: no space, `$` or glob in it, no `..` segment, and no leading `~` (the shell
+ * expands that; elsewhere, as in a Windows short name, it is an ordinary character). An absolute Windows path counts
+ * with forward slashes only (a backslash is an escape for the tokenizer).
+ */
 function barePath(text: string) {
-  return /^(?:\/[\w./+-]*|[\w.+][\w./+-]*)$/.test(text) && !text.split("/").includes("..")
+  return /^(?:[A-Za-z]:\/[\w./~+-]*|\/[\w./~+-]*|[\w.+][\w./~+-]*)$/.test(text) && !text.split("/").includes("..")
 }
 
 /**

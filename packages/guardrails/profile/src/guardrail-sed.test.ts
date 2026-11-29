@@ -152,6 +152,7 @@ describe("shellWords: the words the shell hands over", () => {
 
 describe("#352: the read shape judges a -f file where the shell reads it", () => {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), "guardrails-sed-")))
+  const abs = dir.replaceAll("\\", "/") // a Windows drive path with the separators the tokenizer reads
   const RT = ".opencode/guardrails"
   mkdirSync(join(dir, "sub"))
   writeFileSync(join(dir, "init.sed"), "p\n")
@@ -173,16 +174,16 @@ describe("#352: the read shape judges a -f file where the shell reads it", () =>
     expect(shellReadOnly(`sed -n -f only-there.sed ${RT}/state.json`, dir)).toBe(false) // not found from here
     expect(shellReadOnly(`sed -n -f writes.sed ${RT}/state.json`, dir)).toBe(false)
     expect(shellReadOnly(`sed -n -f sub/writes.sed ../${RT}/state.json`, join(dir, "sub"))).toBe(false)
-    expect(shellReadOnly(`sed -n -f ${dir}/init.sed ${RT}/state.json`, join(dir, "sub"))).toBe(true) // absolute
-    expect(shellReadOnly(`sed -n -f ${dir}/writes.sed ${RT}/state.json`, dir)).toBe(false)
+    expect(shellReadOnly(`sed -n -f ${abs}/init.sed ${RT}/state.json`, join(dir, "sub"))).toBe(true) // absolute
+    expect(shellReadOnly(`sed -n -f ${abs}/writes.sed ${RT}/state.json`, dir)).toBe(false)
   })
   test("a relative -f file is not a read when the command changes directory, or no directory is known", () => {
     expect(shellReadOnly(`cd sub && sed -n -f init.sed ../${RT}/state.json`, dir)).toBe(false)
     expect(shellReadOnly(`pushd sub; sed -n -f init.sed ../${RT}/state.json`, dir)).toBe(false)
     expect(shellReadOnly(`CDPATH= cd sub && sed -n -f init.sed ../${RT}/state.json`, dir)).toBe(false)
-    expect(shellReadOnly(`cd sub && sed -n -f ${dir}/init.sed ../${RT}/state.json`, dir)).toBe(true)
+    expect(shellReadOnly(`cd sub && sed -n -f ${abs}/init.sed ../${RT}/state.json`, dir)).toBe(true)
     expect(shellReadOnly(`sed -n -f init.sed ${RT}/state.json`, null)).toBe(false)
-    expect(shellReadOnly(`sed -n -f ${dir}/init.sed ${RT}/state.json`, null)).toBe(true)
+    expect(shellReadOnly(`sed -n -f ${abs}/init.sed ${RT}/state.json`, null)).toBe(true)
   })
   test("a cd in any spelling moves the shell (Codex review of #408: the regex saw `cd` only as a plain word)", () => {
     mkdirSync(join(dir, "d e"), { recursive: true })
@@ -225,7 +226,7 @@ describe("#352: the read shape judges a -f file where the shell reads it", () =>
     symlinkSync("evil/d", join(dir, "link"))
     // real BSD and GNU sed ran the script under evil/ here while the judge resolved the name to init.sed
     expect(shellReadOnly(`sed -n -f link/../init.sed ${RT}/state.json`, dir)).toBe(false)
-    expect(shellReadOnly(`sed -n -f ${dir}/link/../init.sed ${RT}/state.json`, null)).toBe(false)
+    expect(shellReadOnly(`sed -n -f ${abs}/link/../init.sed ${RT}/state.json`, null)).toBe(false)
   })
   test("cleanup", () => {
     rmSync(dir, { recursive: true, force: true })
