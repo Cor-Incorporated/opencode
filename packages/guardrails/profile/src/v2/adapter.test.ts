@@ -1361,7 +1361,8 @@ describe("F9 sed with an in-place flag is a write, wherever the flag sits (OC-N4
   writeFileSync(join(dir, "writes.sed"), "w /tmp/x\n")
   mkdirSync(join(dir, "sub"))
   writeFileSync(join(dir, "sub", "only-there.sed"), "p\n")
-  // Codex review of #408: a script line BSD sed cuts in two, and a -f path through a symlinked directory
+  writeFileSync(join(dir, "sub", "writes.sed"), `w .opencode/guardrails/state.json\n`)
+  // review of #408: a script line BSD sed cuts in two, and a -f path through a symlinked directory
   writeFileSync(join(dir, "long.sed"), "b" + " ".repeat(2047) + `w .opencode/guardrails/state.json\n`)
   mkdirSync(join(dir, "evil", "d"), { recursive: true })
   writeFileSync(join(dir, "evil", "init.sed"), `w .opencode/guardrails/state.json\n`)
@@ -1488,7 +1489,7 @@ describe("F9 sed with an in-place flag is a write, wherever the flag sits (OC-N4
       [`cat ${RT}/state.json x\\ \\\n#; unlink ${RT}/state.json`, M],
       [`cat ${RT}/state.json $'\\'';unlink ${RT}/state.json;#'`, M],
       [`cat /dev/null"x$(find ${RT}/state.json -delete)y"`, M],
-      // Codex review of #408: a cd in any spelling moves the shell, for the guard itself too
+      // review of #408: a cd in any spelling moves the shell, for the guard itself too
       [`c\\d ${RT} && printf x > state.json`, M],
       [`c""d ${RT} && printf x > state.json`, M],
       [`c'd' ${RT} && sed -n -r 1p state.json`, "PASS"],
@@ -1523,6 +1524,11 @@ describe("F9 sed with an in-place flag is a write, wherever the flag sits (OC-N4
       [`sed -n -f only-there.sed ../${RT}/state.json`, "PASS", join(dir, "sub")],
       [`sed -n '/^[[:space:]]*reviewed/p' ${RT}/state.json`, "PASS"], // a class that holds no delimiter reads
       [`sed -n '1{/a[/]b/p;}' ${RT}/state.json`, "PASS"],
+      [`sed -n -ne p ${RT}/state.json`, "PASS"], // Codex review of #408: clusters read from the left
+      [`sed -En '1,+2p' ${RT}/state.json`, "PASS"],
+      [`sed -En /a{2}/p ${RT}/state.json`, "PASS"], // a brace inside a word
+      [`gsed -n 1p ${RT}/state.json`, "PASS"],
+      [`sed -n '/[[:digit:]/]/p' ${RT}/state.json`, "PASS"],
     ])
   })
 
@@ -1546,10 +1552,15 @@ describe("F9 sed with an in-place flag is a write, wherever the flag sits (OC-N4
       [`sed -n -f ../writes.sed ../${RT}/state.json`, M, join(dir, "sub")], // judged from the workdir too
       [`sed -n -f only-there.sed ${RT}/state.json`, M], // not found from the session dir: not a read
       [`sed -n -f sub/writes.sed ${RT}/state.json`, M], // judged from the session dir, by content
+      // Codex review of #408: bash() plain mode missed these (real BSD sed rewrote the file). A config path is
+      // protected by bash() alone, so these rows fail without the fix (the runtime rows above are M by the read shape)
+      [`sed -li '' 's/x/y/' ./biome.json`, M], // BSD sed's -l takes no argument: -l -i
+      [`/USR/BIN/SED -n -i '' 's/x/y/' ./biome.json`, M], // a case-folding filesystem runs SED as sed
+      [`sed -n 's/{/x/p' -i.bak 's/x/y/' ./biome.json`, M], // GNU sed permutes -i; a brace in a word is no split
       [`cd ${RT} && sed -n -f init.sed state.json`, M], // a cd moves the shell: a relative -f file is not judged
       [`sed -n -f '' p ${RT}/state.json`, M], // an empty -f value
       [`sed -n -f ~/init.sed ${RT}/state.json`, M], // a -f value the shell expands
-      // Codex review of #408: real BSD and GNU sed wrote the file behind each of these while the judge read
+      // review of #408: real BSD and GNU sed wrote the file behind each of these while the judge read
       // a label, a class, the wrong file or no cd
       [`sed -n '/a[/:/]/w ${RT}/state.json' ${RT}/state.json`, M], // the delimiter inside a bracket class
       [`sed -n 's/a[/]x/b/w ${RT}/state.json' ${RT}/state.json`, M],

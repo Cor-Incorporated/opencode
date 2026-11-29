@@ -5,13 +5,15 @@
  */
 
 /**
- * The command's segments, cut at unquoted `;`, `|`, `&`, `(`, `)`, `{`, `}`, newline and the then / else / elif / do
- * words. A keyword cuts only where a command can start (right after such a cut), never inside a command's arguments:
- * `sed -n else -i p` keeps its flag (Codex review of #408). A keyword inside quotes does not cut (`sed -n
- * '/do work/p'` is one segment). A `#` outside quotes, after a blank or a separator, runs to the end of the line and
- * its quotes mean nothing (Codex reviews of #353 round 3: `# '` swallowed the next line; of #408: a CR, a form feed
- * or a non-breaking space is not a blank for the shell, so `:\r#` is a word and what follows is not a comment).
- * Command substitutions are not tracked here: shellReadOnly refuses any command that holds one.
+ * The command's segments, cut at unquoted `;`, `|`, `&`, `(`, `)`, newline, a `{` or `}` that stands as a word of its
+ * own (a brace group: `x; { y; }`; a brace inside a word, as in `sed -En /a{2}/p` or `${x}`, is part of that word —
+ * review of #408), and the then / else / elif / do words. A keyword cuts only where a command can start (right
+ * after such a cut), never inside a command's arguments: `sed -n else -i p` keeps its flag (review of #408). A keyword
+ * inside quotes does not cut (`sed -n '/do work/p'` is one segment). A `#` outside quotes, after a blank or a
+ * separator, or at the start of a line, runs to the end of the line and its quotes mean nothing (Codex reviews of
+ * #353 round 3: `# '` swallowed the next line; of #408: a CR, a form feed or a non-breaking space is not a blank for
+ * the shell, so `:\r#` is a word and what follows is not a comment). Command substitutions are not tracked here:
+ * shellReadOnly refuses any command that holds one.
  */
 export function rawSegments(cmd: string) {
   const out: string[] = []
@@ -38,10 +40,12 @@ export function rawSegments(cmd: string) {
     } else if (quote === '"') {
       if (ch === '"') quote = ""
       cur += ch
-    } else if (ch === "#" && !wasEscaped && /(?:^|[ \t;|&(){}])$/.test(cur)) {
+    } else if (ch === "#" && !wasEscaped && /(?:^|[ \t;|&(){}\n])$/.test(cur)) {
       // a comment runs to the end of the line and its quotes mean nothing (Codex review: `# '` swallowed the next line)
       while (i + 1 < cmd.length && cmd[i + 1] !== "\n") i++
-    } else if (/[;|&(){}\n]/.test(ch)) cut()
+    } else if (/[;|&()\n]/.test(ch)) cut()
+    else if (ch === "{" && cur.trim() === "") cut()
+    else if (ch === "}" && cur.trim() === "" && !/[\w$]/.test(cmd[i + 1] ?? "")) cut()
     else if (cur.trim() === "" && /^(?:then|else|elif|do)\b/.test(cmd.slice(i))) {
       cut()
       i += /^(?:then|else|elif|do)/.exec(cmd.slice(i))![0].length - 1
@@ -55,83 +59,97 @@ export function rawSegments(cmd: string) {
 }
 
 /**
- * A `#` outside quotes, at the start of a word, runs to the end of the line and the shell never sees it (#352 item
- * 8): the checks judge the command without it. Quotes pair left to right; an escaped `#` (\#) is part of the word.
+ * A `#` outside quotes, at the start of a word or of a line, runs to the end of the line and the shell never sees
+ * it (#352 item 8): the checks judge the command without it. Quotes pair left to right; a backslash is an escape
+ * outside single quotes only; an escaped `#` (\#) is part of the word.
  */
 export function noComments(cmd: string) {
+  return scan(cmd)
+}
+
+/** The same scanner as rawSegments, with the separators kept: the command as the shell reads it, comments dropped. */
+function scan(cmd: string) {
+  let cur = ""
   let quote = ""
-  let out = ""
   let escaped: boolean = false
   for (let i = 0; i < cmd.length; i++) {
     const ch = cmd.charAt(i)
     const wasEscaped: boolean = escaped
     escaped = false
-    if (ch === "\\") {
-      out += ch + (cmd[++i] ?? "")
+    if (quote === "'") {
+      if (ch === "'") quote = ""
+      cur += ch
+    } else if (ch === "\\" && cmd[i + 1] === "\n") {
+      i++
+      cur += " "
+      escaped = wasEscaped
+    } else if (ch === "\\") {
+      cur += ch + (cmd[++i] ?? "")
       escaped = true
-      continue
-    }
-    if (quote !== "") {
-      if (ch === quote) quote = ""
-      out += ch
-      continue
-    }
-    if (ch === "'" || ch === '"') {
-      quote = ch
-      out += ch
-      continue
-    }
-    if (ch === "#" && !wasEscaped && /(?:^|[ \t;|&(){}])$/.test(out)) {
+    } else if (quote === '"') {
+      if (ch === '"') quote = ""
+      cur += ch
+    } else if (ch === "#" && !wasEscaped && /(?:^|[ \t;|&(){}\n])$/.test(cur)) {
       while (i + 1 < cmd.length && cmd[i + 1] !== "\n") i++
-      continue
+    } else {
+      if (ch === "'" || ch === '"') quote = ch
+      cur += ch
     }
-    out += ch
   }
-  return out
+  return cur
 }
+
+export type Word = { text: string; single: boolean; fromSingle: boolean[] }
 
 /**
  * The segment as whole words with quote removal (single and double quotes, backslash escapes, line continuations).
  * Blanks are spaces and tabs, as for the shell. `single` says the word came entirely from inside single quotes, where
- * the shell expands nothing; a word glued to a closing quote (`'p'x`) is not single. An empty quoted word (`''`, the
- * suffix of `-i`) is a word. The shell's expansions are not done: a `$`, `~` or glob stays in the text. null when a
- * quote is left open or a word ends in a bare backslash.
+ * the shell expands nothing; a word glued to a closing quote (`'p'x`) is not single. `fromSingle[i]` says the i-th
+ * character did (it tells a quoted part of a word apart, as in `-e'$p'`). An empty quoted word (`''`, the suffix of
+ * `-i`) is a word. The shell's expansions are not done: a `$`, `~` or glob stays in the text. null when a quote is
+ * left open or a word ends in a bare backslash.
  */
 export function shellWords(segment: string) {
-  const words: { text: string; single: boolean }[] = []
+  const words: Word[] = []
   let text = ""
-  let single = false
-  let glued = false
-  let quote = ""
+  let fromSingle: boolean[] = []
   let quoted = false
+  let quote = ""
   const push = () => {
-    if (text !== "" || quoted) words.push({ text, single: single && !glued })
+    if (text !== "" || quoted) words.push({ text, single: quoted && fromSingle.every(Boolean), fromSingle })
     text = ""
-    single = false
-    glued = false
+    fromSingle = []
     quoted = false
   }
   for (let i = 0; i < segment.length; i++) {
     const ch = segment.charAt(i)
     if (quote === "'") {
       if (ch === "'") quote = ""
-      else text += ch
+      else {
+        text += ch
+        fromSingle.push(true)
+      }
       continue
     }
     if (ch === "\\") {
       const next = segment[++i]
       if (next === undefined || next === "\n") return null
       // inside double quotes the shell keeps the backslash before anything but " $ ` and \\
-      if (quote === '"' && !/[$`\\"]/.test(next)) text += ch + next
-      else {
+      if (quote === '"' && !/[$`\\"]/.test(next)) {
+        text += ch + next
+        fromSingle.push(false, false)
+      } else {
         text += next
-        glued = true
+        fromSingle.push(false)
       }
       continue
     }
     if (quote === '"') {
       if (ch === '"') quote = ""
-      else text += ch
+      else {
+        text += ch
+        fromSingle.push(false)
+      }
       continue
     }
     if (/[ \t]/.test(ch)) {
@@ -139,28 +157,36 @@ export function shellWords(segment: string) {
       continue
     }
     if (ch === "'" || ch === '"') {
-      if (text === "") single = ch === "'"
-      else glued = true
       quote = ch
       quoted = true
       continue
     }
-    if (text !== "" || glued) glued = true
     text += ch
+    fromSingle.push(false)
   }
   if (quote !== "") return null
   push()
   return words
 }
 
-/** The command a segment runs: leading assignments and wrappers are skipped, like the shell does (`FOO=1 builtin \cd` runs cd). */
+/**
+ * The command a segment runs: leading assignments and wrappers are skipped, as the shell does (`FOO=1 builtin \cd`
+ * runs cd). The words are the shell's (`X='two words' pwd` runs pwd); when they do not divide (an open quote), the
+ * text is read as before.
+ */
 export function commandName(segment: string) {
-  const skip = /^(?:[A-Za-z_]\w*=\S*|builtin|command|sudo|env|exec|nohup|time|export|if|while|until|!)$/
+  // an assignment word (`X=1`, `X='two words'`) and the wrappers are not the command
+  const skip = /^(?:[A-Za-z_]\w*=.*|builtin|command|sudo|env|exec|nohup|time|export|if|while|until|!)$/
+  const words = shellWords(segment)
   const word =
-    segment
-      .trim()
-      .split(/\s+/)
-      .map((w) => w.replace(/['"\\]/g, ""))
+    (
+      words ??
+      segment
+        .trim()
+        .split(/[ \t]+/)
+        .map((text) => ({ text }))
+    )
+      .map((w) => w.text.replace(/['"\\]/g, ""))
       .find((w) => w !== "" && !skip.test(w)) ?? ""
   return word.split("/").pop()!.toLowerCase()
 }

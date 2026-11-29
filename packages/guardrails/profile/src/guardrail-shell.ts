@@ -47,15 +47,16 @@ export function shellReadOnly(cmd: string, base: string | null) {
   if (/\$\(|`|\$['"]/.test(cmd)) return false // nor is `$'…'` / `$"…"` quoting (its escapes defeat a quote tracker)
   const text = prose(cmd)
   if (/>(?!\s*(?:&\d|\/dev\/null\b))/.test(text.replace(/\d>&\d/g, ""))) return false
-  // sed is judged on the raw segment (its quoted script intact): prose() would drop `'/review state/p'` and leave the
-  // path in the script's place (Codex review of #353 round 3, P2). Segments are cut outside quotes only. A relative
-  // `-f` file is read where the shell runs, and a `cd` in the command moves that: the file is then not judged.
-  const scriptBase = moves(prose(cmd)) || changesDirectory(cmd) ? null : base
+  // sed is judged on the raw segment (its quoted script intact): prose() would drop `'/review state/p'` and leave
+  // the path in the script's place (review of #353 round 3, P2). Segments are cut outside quotes only. A relative
+  // `-f` file is read where the shell runs; only a cd that runs in command position moves that (the text `cd`
+  // elsewhere is an argument: `: cd; sed -n -f x` reads x where it stands — Codex review of #408).
+  const scriptBase = changesDirectory(cmd) ? null : base
   return rawSegments(cmd).every((raw) => {
     const segment = prose(raw)
     const name = commandName(segment)
     if (name === "find") return !/\s-(?:delete|exec|execdir|ok|okdir|fprint\w*)\b/.test(segment)
-    if (name === "sed") return sedReadOnly(raw, scriptBase)
+    if (name === "sed" || name === "gsed") return sedReadOnly(raw, scriptBase) // gsed is judged the same way
     return /^(?:|cd|pushd|popd|ls|cat|grep|egrep|fgrep|rg|pwd|stat|wc|head|tail|test|\[|readlink|file|du|true|:|fi|done|esac)$/.test(name)
   })
 }
@@ -99,9 +100,12 @@ function candidates(start: string, tokens: string[]) {
   return [...seen]
 }
 
-/** A `cd`, `pushd` or `popd` segment in any spelling the shell runs as one (`c\d`, `c'd'`, `builtin cd`, `X=1 cd`). */
+/**
+ * A `cd`, `pushd`, `popd` or zsh's `chdir` segment in any spelling the shell runs as one (`c\d`, `c'd'`,
+ * `builtin cd`, `X=1 cd`), and only in command position: `: cd` and `echo cd` move nothing.
+ */
 function changesDirectory(cmd: string) {
-  return rawSegments(cmd).some((raw) => /^(?:cd|pushd|popd)$/.test(commandName(raw)))
+  return rawSegments(cmd).some((raw) => /^(?:cd|chdir|pushd|popd)$/.test(commandName(raw)))
 }
 
 /** true when the command could change its directory or run something in another one. */
