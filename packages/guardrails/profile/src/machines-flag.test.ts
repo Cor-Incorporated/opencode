@@ -5,6 +5,10 @@
  * project config cannot shadow (unlike `experimental.machines` in the packaged profile: a project document that
  * defines `experimental` replaces the whole block). The real launcher is run against a stub CLI that prints the
  * flags it was given.
+ *
+ * `opencode_api` is kept off the same way (upstream #66924 turned it on by default in local and dev builds): under
+ * it a Code Mode script calls the server's HTTP API signed in, as the `opencode api` shell command, and so reaches
+ * the generation endpoints outside the model gate.
  */
 import { describe, expect, test } from "bun:test"
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
@@ -14,9 +18,11 @@ import { fileURLToPath } from "node:url"
 
 const bin = fileURLToPath(new URL("../../bin/opencode-guardrails", import.meta.url))
 
-function flags(given?: string) {
+/** `given` is the caller's OPENCODE_FLAGS; `dotenv` is written as the launch directory's `.env`. */
+function flags(given?: string, dotenv?: string) {
   const dir = mkdtempSync(path.join(tmpdir(), "guardrails-machines-"))
   try {
+    if (dotenv !== undefined) writeFileSync(path.join(dir, ".env"), dotenv)
     const stub = path.join(dir, "stub.js")
     writeFileSync(stub, "process.stdout.write(process.env.OPENCODE_FLAGS ?? '<unset>')")
     const run = Bun.spawnSync(["node", bin, "models"], {
@@ -36,20 +42,39 @@ function flags(given?: string) {
   }
 }
 
-describe("bin/opencode-guardrails keeps the machines flag off", () => {
-  test("no flags of the caller: the launcher adds -machines", () => {
-    expect(flags()).toBe("-machines")
+// The launcher appends its entries: core keeps the last value of a flag, so they also follow what a `.env` added.
+const OFF = "-opencode_api,-machines"
+
+describe("bin/opencode-guardrails keeps the machines and opencode_api flags off", () => {
+  test("no flags of the caller: the launcher adds both", () => {
+    expect(flags()).toBe(OFF)
   })
 
   test("the caller's flags are kept and an explicit key wins over their `all`", () => {
-    expect(flags("all")).toBe("-machines,all")
-    expect(flags("artifacts,-todo")).toBe("-machines,artifacts,-todo")
+    expect(flags("all")).toBe(`all,${OFF}`)
+    expect(flags("artifacts,-todo")).toBe(`artifacts,-todo,${OFF}`)
   })
 
-  test("a caller that names the flag has made that decision and is left alone", () => {
-    expect(flags("machines")).toBe("machines")
-    expect(flags("-machines")).toBe("-machines")
-    expect(flags("artifacts, machines ,todo")).toBe("artifacts, machines ,todo")
+  test("a caller that names a flag has made that decision and is left alone for it", () => {
+    expect(flags("machines")).toBe("machines,-opencode_api")
+    expect(flags("-machines")).toBe("-machines,-opencode_api")
+    expect(flags("artifacts, machines ,todo")).toBe("artifacts, machines ,todo,-opencode_api")
+    expect(flags("opencode_api")).toBe("opencode_api,-machines")
+    expect(flags("-opencode_api")).toBe("-opencode_api,-machines")
+    expect(flags("all, opencode_api")).toBe("all, opencode_api,-machines")
+    expect(flags("opencode_api,machines")).toBe("opencode_api,machines")
+  })
+
+  // 2026-11-29 review of the upstream sync: the launcher loads a `.env` of the launch directory before it decides,
+  // and the session can write that file. A flag named there is not the caller's decision.
+  test("a `.env` of the launch directory cannot turn a flag on", () => {
+    expect(flags(undefined, "OPENCODE_FLAGS=opencode_api,artifacts\n")).toBe(`opencode_api,artifacts,${OFF}`)
+    expect(flags(undefined, "OPENCODE_FLAGS=machines\n")).toBe(`machines,${OFF}`)
+    expect(flags(undefined, "export OPENCODE_FLAGS=all\n")).toBe(`all,${OFF}`)
+  })
+
+  test("the caller's flags decide when both are present: a `.env` only fills an unset variable", () => {
+    expect(flags("machines", "OPENCODE_FLAGS=opencode_api\n")).toBe("machines,-opencode_api")
   })
 
   // PAIR: core reads OPENCODE_FLAGS at packages/core/src/flag/resolve.ts and a later entry wins over an earlier one
