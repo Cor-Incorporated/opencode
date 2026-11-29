@@ -1,3 +1,4 @@
+import { appendFileSync } from "fs"
 import path from "path"
 
 export const sec = [
@@ -454,11 +455,14 @@ export async function save(file: string, data: Record<string, unknown>) {
   await Bun.write(file, JSON.stringify(data, null, 2) + "\n")
 }
 
-export async function line(file: string, data: Record<string, unknown>) {
-  const prev = await Bun.file(file)
-    .text()
-    .catch(() => "")
-  await Bun.write(file, prev + JSON.stringify(data) + "\n")
+/**
+ * Appends one ledger line. O_APPEND adds the row to whatever is on disk. The earlier read-then-write
+ * (`Bun.file(file).text()`, then `Bun.write(file, prev + row)`) lost the previous row whenever two appends
+ * overlapped, or when the read returned the content from before the last append (that read was measured
+ * in the 2.x server, 2026-11-29; with 50 appends at once in a test, 1 row survived).
+ */
+export function line(file: string, data: Record<string, unknown>) {
+  appendFileSync(file, JSON.stringify(data) + "\n")
 }
 
 export function text(err: string) {
