@@ -592,6 +592,20 @@ describe("two writers at once", () => {
     expect((await f.ctx.read()).reviewed).toBe(true)
   })
 
+  // The lock is made in the runtime dir. When that cannot be written, the error is the real one and not "held by
+  // another process" (chmod is a no-op on Windows and root ignores it, where the case cannot be built).
+  test("a runtime dir that cannot be written fails with the real error, not as a held lock", async () => {
+    if (process.platform === "win32" || isRoot) return
+    const f = await setup()
+    chmodSync(f.runtime, 0o500)
+    try {
+      await expect(f.ctx.read()).rejects.toThrow(/EACCES/)
+    } finally {
+      chmodSync(f.runtime, 0o700)
+    }
+    expect((await f.ctx.read()).reviewed).toBeUndefined()
+  })
+
   test("a directory with content at the state name is not removed: the write fails closed", async () => {
     const f = await setup()
     rmSync(f.state, { force: true })

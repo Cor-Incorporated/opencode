@@ -162,7 +162,11 @@ export function createIntegrity(state: string, project: string, dir = integrityD
   const mutex = `${state}.lock`
   let held = 0
 
-  /** Takes the lock for this process (re-entrant), waiting for another process; a lock left by a dead one is cleared. */
+  /**
+   * Takes the lock for this process (re-entrant), waiting for another process; a lock left by a dead one is cleared.
+   * Windows answers EPERM or EACCES, not EEXIST, while the previous holder's directory is still being removed, so
+   * the lock is looked at before any of those counts as a holder.
+   */
   function acquire() {
     if (held++ > 0) return
     mkdirSync(path.dirname(state), { recursive: true })
@@ -172,13 +176,22 @@ export function createIntegrity(state: string, project: string, dir = integrityD
         mkdirSync(mutex)
         return
       } catch (error) {
-        if (code(error) !== "EEXIST") {
+        if (!["EEXIST", "EPERM", "EACCES", "EBUSY"].includes(code(error))) {
           held = 0
           throw error
         }
-        const age = Date.now() - (lstatSync(mutex, { throwIfNoEntry: false })?.mtimeMs ?? Date.now())
+        const age = holderAge()
+        if (age === undefined) {
+          // Nothing holds it, so making the directory is what failed: a directory that cannot be made here.
+          if (Date.now() > until) {
+            held = 0
+            throw error
+          }
+          pause(1)
+          continue
+        }
         if (age > LOCK_STALE_MS) {
-          rmSync(mutex, { recursive: true, force: true })
+          clear()
           continue
         }
         if (Date.now() > until) {
@@ -190,10 +203,27 @@ export function createIntegrity(state: string, project: string, dir = integrityD
     }
   }
 
+  /** How long ago the lock directory was made; undefined when there is none. */
+  function holderAge() {
+    try {
+      return Date.now() - lstatSync(mutex).mtimeMs
+    } catch (error) {
+      return code(error) === "ENOENT" ? undefined : 0
+    }
+  }
+
+  function clear() {
+    try {
+      rmSync(mutex, { recursive: true, force: true })
+    } catch {
+      // Still being removed by its maker; the next attempt looks again.
+    }
+  }
+
   function release() {
     if (--held > 0) return
     held = 0
-    rmSync(mutex, { recursive: true, force: true })
+    clear()
   }
 
   /** Runs `fn` under the lock. Nothing in it may yield. */
