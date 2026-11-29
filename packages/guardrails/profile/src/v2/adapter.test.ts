@@ -176,7 +176,10 @@ describe("F1 guardrail v2 entry: hooks register on the 2.x ctx and keep their ef
     await f.fire("shell.create.before", e)
     expect(e.env.PATH).toBe("/bin")
     expect(e.env.OPENCODE_GUARDRAIL_MODE).toBe("enforced")
-    expect(e.env.OPENCODE_GUARDRAIL_ROOT).toBe(join(dir, ".opencode", "guardrails"))
+    // The runtime paths are not exported (opencode#354): an allow-listed interpreter could write the state through
+    // process.env with no path in the command text.
+    expect(e.env.OPENCODE_GUARDRAIL_ROOT).toBeUndefined()
+    expect(e.env.OPENCODE_GUARDRAIL_STATE).toBeUndefined()
   })
 
   for (const hook of ["context", "generate", "title", "compaction"]) {

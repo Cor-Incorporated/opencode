@@ -10,7 +10,6 @@ import {
   num,
   pick,
   rel,
-  stash,
   str,
   text,
 } from "./guardrail-patterns"
@@ -171,24 +170,9 @@ export function createAccessHandlers(ctx: GuardrailContext) {
     }
 
     if (item.tool === "task") {
-      const taskData = data ?? await stash(ctx.state)
-      const activeTasks = json(taskData.active_tasks)
-      const staleThreshold = 5 * 60 * 1000
-      for (const [id, ts] of Object.entries(activeTasks)) {
-        if (typeof ts === "number" && Date.now() - ts > staleThreshold) {
-          await ctx.seen("delegation.stale_reset", { task_id: id, age_ms: Date.now() - ts })
-          delete activeTasks[id]
-        }
-      }
-      const activeCount = Object.keys(activeTasks).length
-      if (activeCount >= ctx.maxParallelTasks) {
-        const err = `parallel task limit reached (${activeCount}/${ctx.maxParallelTasks}); wait for a running task to complete before delegating more`
-        await ctx.mark({ last_block: "task", last_reason: err, active_tasks: activeTasks })
-        throw new Error(text(err))
-      }
       const callID = str(item.callID) || str((item.args as Record<string, unknown>)?.callID) || `task_${Date.now()}`
-      activeTasks[callID] = Date.now()
-      await ctx.mark({ active_tasks: activeTasks, active_task_count: Object.keys(activeTasks).length })
+      const err = ctx.reserveTask(callID)
+      if (err) throw new Error(text(err))
     }
 
     if (item.tool === "write" && file) {
@@ -303,7 +287,7 @@ export function createAccessHandlers(ctx: GuardrailContext) {
     }
 
     if (item.tool === "write" && file) {
-      const fresh = await stash(ctx.state)
+      const fresh = await ctx.read()
       const warningFile = str(fresh.domain_naming_warning)
       if (warningFile && warningFile === rel(ctx.input.worktree, file)) {
         out.output = (out.output || "") + "\n📛 Domain naming mismatch: " + warningFile + " does not match expected pattern /" + str(fresh.domain_naming_expected) + "/ for " + str(fresh.domain_naming_dir)
@@ -344,7 +328,7 @@ export function createAccessHandlers(ctx: GuardrailContext) {
     }
 
     if (item.tool === "bash" && /\bdocker\s+build\b/i.test(str(item.args?.command))) {
-      const fresh = await stash(ctx.state)
+      const fresh = await ctx.read()
       if (fresh.docker_secret_warning === true) {
         out.output = (out.output || "") + "\n🔐 Security: --build-arg '" + str(fresh.docker_secret_arg) + "' may contain secrets. Use Docker build secrets (--secret) or multi-stage builds instead."
         await ctx.mark({ docker_secret_warning: false })

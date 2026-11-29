@@ -77,6 +77,60 @@ The plugin keeps its state in `<session directory>/.opencode/guardrails` and tea
 up to `.git` for the project), so both are plugin-owned for file tools and for the shell check
 (Cor-Incorporated/opencode#347). On a filesystem that folds case (APFS, NTFS) a case variant such as
 `.OPENCODE/Guardrails/state.json` is the same file and is plugin-owned as well (#349).
+The shell guards judge a command from its text and cannot see every spelling that writes the state: #352 lists what
+they refuse that they need not, and one known bypass is still open on this tree. `cd .open""code/guardrails && printf … >
+state.json` splits the runtime path with quotes (OC-N5, aidd-governance #216; measured 2026-11-29 on
+`shellReachesRuntime`, which does not take the command as reaching the runtime, while the plain `cd` form is refused), and
+a `{` inside a word is reported to reset the comment state (Codex route A r8, unmeasured). They are listed here, not fixed
+one by one (ADR-012, #354): the text guard is an early, best-effort refusal, and integrity detection is the guarantee.
+
+**Integrity of the state** (#354, `src/guardrail-integrity.ts`): every write to `state.json` is recorded as the SHA-256 of
+the file's bytes (with its size and the time) in `$XDG_STATE_HOME/opencode/guardrails/<id>.integrity.json` (or
+`~/.local/state/opencode/guardrails/` when the variable is unset), outside the project by default; a caller's own
+`XDG_STATE_HOME` is honored as given. `<id>` is the first 32 hex digits of the SHA-256 of the project directory's real
+path, so a worktree or a copy of the repo at another path has no record, and two spellings of one directory (a symlink,
+a case variant on a filesystem that folds case) share one. The record directory is plugin-owned like the runtime: file
+tools are denied on it and the shell guard judges a command that names it as one that reaches the runtime. The
+launcher reads the caller's `XDG_STATE_HOME` before it loads a `.env` of the launch directory, so that file cannot move
+the records into the project. The shell env carries the guardrail mode and no path (`OPENCODE_GUARDRAIL_STATE` and
+`OPENCODE_GUARDRAIL_ROOT` are gone: nothing read them, and an allow-listed interpreter could write the state through
+`process.env` with no path in the command text).
+
+Readers and writers share a lock beside the state (`state.json.lock`), taken by `mkdir` and held for microseconds, so
+two processes do not interleave a read and the write that follows it; a lock older than two seconds belonged to a
+process that died holding it and is cleared. The plugin reads its state only through `ctx.read()`. A file that is not
+what the plugin last wrote (rewritten, a link or something else than a regular file, larger than the plugin writes, or
+written without a record) is not trusted and nothing of it is kept: the ledger gets one `guardrail.block` row with
+`rule: "state.tampered"`, `decision: "deny"` and both hashes, written before the state goes back to the conservative
+values (`reviewed: false`, `factchecked: false`, both reviews pending), and `last_block` names it, which the state
+summary of `/review`, `/ship` and the other commands shows; the summary keeps the time of the tamper after a session
+start has cleared `last_block`. How many tasks were running is exactly what the rewritten file cannot say, so the
+`task` tool admits none for the five minutes after which a task counts as stale anyway (the packaged `team` and
+`background` tools start worker sessions of their own and are not paused). The state is replaced by a new file renamed
+over the name, so a link planted there is replaced and not followed; a directory with content at the name is left
+alone and the write fails. After the upgrade, the first read in a project finds no record and reports one such row.
+
+What this does not do, written down rather than hidden: a missing state file is no state and is not reported (the
+record may be left from an earlier project at the same path, a worktree recreated under the same name, which must
+not be accused of anything), so deleting the file resets the state as it did before this change; a write of the same
+bytes is not a change; an old pair of both files restores an old state; each `XDG_STATE_HOME` has its own records, so a
+project opened from two different ones (the desktop app's isolated mode sets its own) reports one row at each switch.
+The guarantee is for every write the text guards, the file tools and the permission rules refuse, and for any other
+rewrite of the state alone: a shell that can write the state can write the record under the XDG state dir too, and a
+writer that writes both consistently is indistinguishable from the plugin. A root of trust outside what a session's
+tools can write is not something the plugin provides on its own; that is the owner's design decision (#354, ADR-012).
+A writer that does not take the lock (an older plugin, a shell) and sits between its two files is not reported while
+it runs: a mismatch counts once the pair has held still across pauses of 2, 5, 10 and 20 ms, files that keep changing
+mean a writer is active, and the hook then fails closed with a message and writes nothing. The guards and the
+permission rules still refuse what they recognise.
+
+The state, the record and the ledger are read and written through `node:fs`, synchronously, and nothing yields between a
+read and the write that follows it. `Bun.file(path).text()` returned the content from before a resolved `Bun.write` of the
+same path inside the 2.x server (measured 2026-11-29 with `readFileSync` side by side: same inode, same millisecond, other
+bytes), so the first shape of this change reported the plugin's own file as tampered in 6 of 8 session pairs; through
+`node:fs`, none in 40 sessions since. A guard that cannot write its state or its record fails closed with a message
+that names both paths. The ledger (`events.jsonl`) is appended with `O_APPEND`: its earlier read-then-write lost the
+previous row when two appends overlapped (1 row of 50 survived).
 Worker permission rules and the 1.x per-prompt `tools: { x: false }` lists go through the same mapping as 2.x
 `permissions` (deny rules), and a worker
 created with `parentID` is moved to its isolated directory afterwards because the 2.x host lets a child inherit the
@@ -92,7 +146,8 @@ the `context`, `compaction`, `generate` and `title` hooks and reads model cost/s
 `session.status` / `session.idle` have no publisher in 2.x core; worker status is derived from the
 `session.execution.*` events and a failed execution is surfaced to team.ts as an errored assistant row.
 
-Tests: `bun test profile/src profile/plugins` (from `packages/guardrails`). `src/v2/adapter.test.ts` drives the real v2
+Tests: `bun test profile/src profile/plugins` (from `packages/guardrails`; `bunfig.toml` preloads `test/preload.ts`, which
+points `XDG_STATE_HOME` at a temp dir so the integrity records of the test projects stay out of the developer's). `src/v2/adapter.test.ts` drives the real v2
 entries with a recording 2.x ctx; `src/plugin-loads.test.ts` pins the loader facts against upstream source.
 Runtime settings use the native 2.x `providers` schema in both `opencode.json` copies. The plugin-owned allowlists
 live separately in `profile/model-policy.json` and `managed/model-policy.json`; the guardrail entry reads the
