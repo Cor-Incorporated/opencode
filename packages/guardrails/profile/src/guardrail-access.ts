@@ -177,40 +177,6 @@ export function createAccessHandlers(ctx: GuardrailContext) {
 
     if (item.tool === "write" && file) {
       const relFile = rel(ctx.input.worktree, file)
-      const content = typeof out.args?.content === "string" ? out.args.content : ""
-      if (/seed_knowledge|knowledge\.(yaml|yml|json)$/i.test(relFile)) {
-        if (content && /(電話|phone|営業時間|hours|休[館日]|holiday|料金|price|住所|address)/i.test(content)) {
-          if (!/(verified|検証済|参照元|source:|ref:)/i.test(content)) {
-            await ctx.mark({ last_block: "write", last_file: relFile, last_reason: "seed data without verification source" })
-            throw new Error(text("knowledge/seed data write blocked: content contains factual claims without verification source. Add 'verified' or 'source:' comment."))
-          }
-        }
-      }
-    }
-
-    if (item.tool === "task") {
-      const taskData = data ?? await ctx.read()
-      const activeTasks = json(taskData.active_tasks)
-      const staleThreshold = 5 * 60 * 1000
-      for (const [id, ts] of Object.entries(activeTasks)) {
-        if (typeof ts === "number" && Date.now() - ts > staleThreshold) {
-          await ctx.seen("delegation.stale_reset", { task_id: id, age_ms: Date.now() - ts })
-          delete activeTasks[id]
-        }
-      }
-      const activeCount = Object.keys(activeTasks).length
-      if (activeCount >= ctx.maxParallelTasks) {
-        const err = `parallel task limit reached (${activeCount}/${ctx.maxParallelTasks}); wait for a running task to complete before delegating more`
-        await ctx.mark({ last_block: "task", last_reason: err, active_tasks: activeTasks })
-        throw new Error(text(err))
-      }
-      const callID = str(item.callID) || str((item.args as Record<string, unknown>)?.callID) || `task_${Date.now()}`
-      activeTasks[callID] = Date.now()
-      await ctx.mark({ active_tasks: activeTasks, active_task_count: Object.keys(activeTasks).length })
-    }
-
-    if (item.tool === "write" && file) {
-      const relFile = rel(ctx.input.worktree, file)
       const fileName = path.basename(relFile)
       for (const [dir, pattern] of Object.entries(ctx.domainDirs)) {
         if (relFile.startsWith(dir) && !pattern.test(fileName)) {

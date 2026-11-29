@@ -20,7 +20,7 @@ import {
   sec,
   vers,
 } from "./guardrail-patterns"
-import { createIntegrity, integrityDir } from "./guardrail-integrity"
+import { createIntegrity, integrityDir, StateBusy } from "./guardrail-integrity"
 
 export type Client = {
   session: {
@@ -194,16 +194,20 @@ export async function createContext(input: GuardrailInput, opts?: Record<string,
   }
 
   /**
-   * The one way the state is read, synchronous from the check to the healed write so that two hooks which mark at
-   * the same time cannot interleave (opencode#354, 2). A file that is not what the plugin last wrote is not trusted,
-   * and nothing of it is kept: the ledger row comes first, then the state goes back to the conservative values and
-   * `last_block` names it. A project without a state yet reads `{}`. The shell guards (guardrail-shell.ts) refuse
-   * earlier spellings; this is what holds when they miss one.
+   * The one way the state is read, under the lock shared with the other processes that write the same state, and
+   * synchronous from the check to the healed write so that two hooks which mark at the same time cannot interleave
+   * (opencode#354, 2). A file that is not what the plugin last wrote is not trusted, and nothing of it is kept: the
+   * ledger row comes first, then the state goes back to the conservative values and `last_block` names it. A project
+   * without a state yet reads `{}`. The shell guards (guardrail-shell.ts) refuse earlier spellings; this is what
+   * holds when they miss one. A state another process is still writing is not read at all: failing closed beats
+   * writing over it.
    */
   function load(): { data: Record<string, unknown>; tampered: boolean } {
     const verdict = integrity.verify()
     if (verdict.kind === "trusted") return { data: verdict.data, tampered: false }
     if (verdict.kind === "absent") return { data: {}, tampered: false }
+    if (verdict.kind === "busy")
+      throw new Error(`guardrail state is being written by another process; nothing was read or written: ${state}`)
     const now = new Date()
     block("state.tampered", { reason: verdict.reason, expected: verdict.expected, actual: verdict.actual })
     // The edit counts are unknown; one edit is how the readers see a check as stale. How many tasks were running is
@@ -220,6 +224,7 @@ export async function createContext(input: GuardrailInput, opts?: Record<string,
       last_block: "state.tampered",
       last_reason: verdict.reason,
       state_tampered_at: now.toISOString(),
+      state_tampered_reason: verdict.reason,
       state_tampered_expected: verdict.expected,
       state_tampered_actual: verdict.actual,
       updated_at: now.toISOString(),
@@ -228,30 +233,44 @@ export async function createContext(input: GuardrailInput, opts?: Record<string,
     return { data: healed, tampered: true }
   }
 
+  /** Runs a read-and-write of the state under the lock; a lock not given up in time fails closed, in words. */
+  function under<T>(fn: () => T): T {
+    try {
+      return integrity.locked(fn)
+    } catch (error) {
+      if (error instanceof StateBusy)
+        throw new Error(`guardrail state is being written by another process; nothing was read or written: ${state}`)
+      throw error
+    }
+  }
+
   /** The one way the plugin reads its state. The ledger row of a tampered file is in place before it returns. */
   async function read(): Promise<Record<string, unknown>> {
-    return load().data
+    return under(() => load().data)
   }
 
   async function mark(data: Record<string, unknown>) {
-    const { data: prev, tampered } = load()
-    const next = { ...prev, ...data, mode, updated_at: new Date().toISOString() }
-    // A mark that names no block of its own keeps naming the tamper: the session start clears last_block, and the
-    // commands that follow must still see it in the state summary.
-    if (tampered && !str(next.last_block)) {
-      next.last_block = prev.last_block
-      next.last_reason = prev.last_reason
-      next.edit_count_since_check = Math.max(1, num(next.edit_count_since_check))
-      next.edits_since_review = Math.max(1, num(next.edits_since_review))
-    }
-    write(next)
+    const { next, named } = under(() => {
+      const { data: prev, tampered } = load()
+      const next = { ...prev, ...data, mode, updated_at: new Date().toISOString() }
+      // A mark that names no block of its own keeps naming the tamper: the session start clears last_block, and the
+      // commands that follow must still see it in the state summary.
+      if (tampered && !str(next.last_block)) {
+        next.last_block = prev.last_block
+        next.last_reason = prev.last_reason
+        next.edit_count_since_check = Math.max(1, num(next.edit_count_since_check))
+        next.edits_since_review = Math.max(1, num(next.edits_since_review))
+      }
+      write(next)
+      return { next, named: str(data.last_block) }
+    })
     // 台帳: block は state.json の last_block（last-writer-wins）だけに書かれていた。
     // 2026-09-04 の実環境貫通で「chat.params の block は events.jsonl に全期間で 0 件」と
     // 測られたが、それは gate が死んでいたからではなく **block が行を残さない**からでもあった。
     // 発火回数を数えられる append-only の行を、mark() の呼び出し元 18 箇所すべてに対して
     // ここ 1 箇所で残す（H6: 発火時に台帳へ 1 行追記）。
     const tool = str(next.last_block)
-    if (!tool || !str(data.last_block)) return
+    if (!tool || !named) return
     block(tool, {
       reason: str(next.last_reason),
       file: typeof data.last_file === "string" ? data.last_file : undefined,
@@ -262,35 +281,37 @@ export async function createContext(input: GuardrailInput, opts?: Record<string,
   }
 
   /**
-   * Admits one parallel task, or returns why not. The count, the check and the reservation are one synchronous
-   * step, so two calls in the same tick cannot both pass on the same count. After a tamper no task is admitted
-   * until the pause is over: how many were running is exactly what the rewritten file cannot say.
+   * Admits one parallel task, or returns why not. The count, the check and the reservation are one step under the
+   * lock, so two calls in the same tick, or two processes, cannot both pass on the same count. After a tamper no
+   * task is admitted until the pause is over: how many were running is exactly what the rewritten file cannot say.
    */
   function reserveTask(callID: string) {
-    const { data } = load()
-    const active = json(data.active_tasks)
-    for (const [id, started] of Object.entries(active)) {
-      if (typeof started === "number" && Date.now() - started > TASK_STALE_MS) {
-        row("delegation.stale_reset", { task_id: id, age_ms: Date.now() - started })
-        delete active[id]
+    return under(() => {
+      const { data } = load()
+      const active = json(data.active_tasks)
+      for (const [id, started] of Object.entries(active)) {
+        if (typeof started === "number" && Date.now() - started > TASK_STALE_MS) {
+          row("delegation.stale_reset", { task_id: id, age_ms: Date.now() - started })
+          delete active[id]
+        }
       }
-    }
-    const count = Object.keys(active).length
-    const pausedUntil = Date.parse(str(data.task_pause_until))
-    const err =
-      count >= maxParallelTasks
-        ? `parallel task limit reached (${count}/${maxParallelTasks}); wait for a running task to complete before delegating more`
-        : pausedUntil > Date.now()
-          ? `task delegation is paused until ${str(data.task_pause_until)}: the state was rewritten outside the plugin (state.tampered)`
-          : ""
-    if (err) {
-      write({ ...data, last_block: "task", last_reason: err, active_tasks: active })
-      block("task", { reason: err })
-      return err
-    }
-    active[callID] = Date.now()
-    write({ ...data, active_tasks: active, active_task_count: count + 1 })
-    return undefined
+      const count = Object.keys(active).length
+      const pausedUntil = Date.parse(str(data.task_pause_until))
+      const err =
+        count >= maxParallelTasks
+          ? `parallel task limit reached (${count}/${maxParallelTasks}); wait for a running task to complete before delegating more`
+          : pausedUntil > Date.now()
+            ? `task delegation is paused until ${str(data.task_pause_until)}: the state was rewritten outside the plugin (state.tampered)`
+            : ""
+      if (err) {
+        write({ ...data, last_block: "task", last_reason: err, active_tasks: active })
+        block("task", { reason: err })
+        return err
+      }
+      active[callID] = Date.now()
+      write({ ...data, active_tasks: active, active_task_count: count + 1 })
+      return undefined
+    })
   }
 
   async function seen(type: string, data: Record<string, unknown>) {
@@ -383,6 +404,10 @@ export async function createContext(input: GuardrailInput, opts?: Record<string,
       // The pause is written by the healed state (load) and expires on its own.
       ...(Date.parse(str(data.task_pause_until)) > Date.now()
         ? [`- task delegation: paused until ${str(data.task_pause_until)} (the state was rewritten outside the plugin)`]
+        : []),
+      // The session start clears last_block; the time of the tamper stays, so a later command still sees it.
+      ...(block !== "state.tampered" && str(data.state_tampered_at)
+        ? [`- the state was rewritten outside the plugin at ${str(data.state_tampered_at)} (${str(data.state_tampered_reason)})`]
         : []),
       "Treat missing or stale fact-check/review state as an explicit gate.",
     ].join("\n")

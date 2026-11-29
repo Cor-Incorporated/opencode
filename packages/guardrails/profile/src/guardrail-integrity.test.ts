@@ -24,8 +24,10 @@ import {
   mkdtempSync,
   readFileSync,
   realpathSync,
+  rmdirSync,
   rmSync,
   symlinkSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs"
 import { tmpdir } from "node:os"
@@ -225,10 +227,17 @@ describe("the plugin trusts its state only while the file is what it last wrote"
 
   test("a file larger than the plugin ever writes is not read", async () => {
     const f = await setup()
-    writeFileSync(f.state, "x".repeat(2 << 20))
+    writeFileSync(f.state, "x".repeat((16 << 20) + 1))
     expect((await f.ctx.read()).reviewed).toBe(false)
     expect(f.blocks("state.tampered")[0]?.reason).toContain("larger than")
     expect(existsSync(f.state) && lstatSync(f.state).size).toBeLessThan(4096)
+  })
+
+  test("the writer never writes more than a reader accepts", async () => {
+    const f = await setup()
+    expect(() => createIntegrity(f.state, f.directory).write("x".repeat((16 << 20) + 1))).toThrow(/larger than/)
+    await expect(f.ctx.mark({ read_files: ["x".repeat((16 << 20) + 1)] })).rejects.toThrow(/larger than/)
+    expect(f.blocks("state.tampered")).toHaveLength(0)
   })
 
   // The row is the audit trail; it is appended before the state is written back, so a heal that fails on disk still
@@ -239,11 +248,13 @@ describe("the plugin trusts its state only while the file is what it last wrote"
     await f.ctx.mark({ reviewed: true })
     await f.ctx.mark({ last_block: "bash", last_reason: "probe" }) // the ledger file has to exist: a read-only dir refuses a new one
     writeFileSync(f.state, '{"reviewed":true}')
-    chmodSync(f.runtime, 0o500)
+    // The record dir cannot be written; the runtime dir can, so the lock, the row and the state are written.
+    const records = path.dirname(f.record)
+    chmodSync(records, 0o500)
     try {
       await expect(f.ctx.read()).rejects.toThrow(/guardrail state could not be written \(EACCES\)/)
     } finally {
-      chmodSync(f.runtime, 0o700)
+      chmodSync(records, 0o700)
     }
     expect(f.blocks("state.tampered")).toHaveLength(1)
     expect(f.blocks("bash")).toHaveLength(1)
@@ -356,9 +367,12 @@ describe("the record lives outside the project and is plugin-owned", () => {
     expect(f.ctx.hidden(path.join(f.directory, "README.md"))).toBe(false)
     expect(f.ctx.runtime(f.directory)).toBe(false)
     // The shell check the access handler runs: a write naming the record reaches a runtime and is not read-only.
-    expect(shellReachesRuntime(f.ctx, `printf '{}' > ${f.record}`, f.directory)).toBe(true)
-    expect(shellReadOnly(`printf '{}' > ${f.record}`)).toBe(false)
-    expect(shellReadOnly(`cat ${f.record}`)).toBe(true)
+    // Spelled with forward slashes: the guard strips backslashes from a token, so that spelling is the one it
+    // can match on every platform.
+    const spelled = f.record.replaceAll("\\", "/")
+    expect(shellReachesRuntime(f.ctx, `printf '{}' > ${spelled}`, f.directory)).toBe(true)
+    expect(shellReadOnly(`printf '{}' > ${spelled}`)).toBe(false)
+    expect(shellReadOnly(`cat ${spelled}`)).toBe(true)
   })
 })
 
@@ -452,6 +466,28 @@ describe("parallel tasks", () => {
   })
 })
 
+describe("parallel tasks through the hook", () => {
+  // The access handler runs reserveTask for a task call and nothing else: a fifth task with four running is admitted
+  // and runs, a sixth is refused (2026-11-29, second review of #354: a leftover count after the reservation refused
+  // the fifth one it had just reserved).
+  test("with four running, the fifth task passes and the sixth is refused, and nothing is reserved twice", async () => {
+    const f = await setup()
+    // oxlint-disable-next-line typescript-eslint/no-unsafe-type-assertion
+    const hooks = (await guardrail.server({ client, directory: f.directory, worktree: f.directory })) as Record<
+      string,
+      (item: unknown, out: unknown) => Promise<void>
+    >
+    const call = (callID: string) => hooks["tool.execute.before"]({ tool: "task", callID, args: {} }, { args: {} })
+    for (const id of ["t1", "t2", "t3", "t4", "t5"]) await expect(call(id)).resolves.toBeUndefined()
+    expect(f.onDisk().active_task_count).toBe(5)
+    expect(Object.keys(f.onDisk().active_tasks).sort()).toEqual(["t1", "t2", "t3", "t4", "t5"])
+    await expect(call("t6")).rejects.toThrow(/parallel task limit reached \(5\/5\)/)
+    expect(f.onDisk().active_task_count).toBe(5)
+    expect(Object.keys(f.onDisk().active_tasks).sort()).toEqual(["t1", "t2", "t3", "t4", "t5"])
+    expect(f.blocks("task")).toHaveLength(1)
+  })
+})
+
 describe("two writers at once", () => {
   // Measured in the real 2.x server (2026-11-29): two chat.params hooks mark in the same millisecond, and
   // `Bun.file(path).text()` there returned the content from before a resolved write of the same path. The read is
@@ -491,6 +527,81 @@ describe("two writers at once", () => {
     expect(integrity.verify()).toMatchObject({ kind: "trusted", data: { n: 2999 } })
   })
 
+  // A writer that does not take the lock (an older plugin, a shell) may sit between its two files. Its state is
+  // new for 3 ms while its record is still the old one: exactly the pair a reader must not report. While it runs
+  // the caller writes nothing over it and fails closed; it is never reported. A writer that writes both files
+  // consistently is indistinguishable from the plugin (README, limits), so nothing is reported afterwards either.
+  test("a writer between its two files is never reported, and nothing is written over it", async () => {
+    const f = await setup()
+    await f.ctx.mark({ reviewed: true })
+    const integrity = createIntegrity(f.state, f.directory)
+    const rogue = path.join(f.directory, "rogue.ts")
+    writeFileSync(
+      rogue,
+      `import { createHash } from "node:crypto"\n` +
+        `import { writeFileSync } from "node:fs"\n` +
+        `const [state, record] = process.argv.slice(2)\n` +
+        `const sha = (t: string) => createHash("sha256").update(t).digest("hex")\n` +
+        `for (let i = 0; i < 1500; i++) {\n` +
+        `  const text = JSON.stringify({ n: i }) + "\\n"\n` +
+        `  writeFileSync(state, text)\n` +
+        `  Bun.sleepSync(3)\n` +
+        `  writeFileSync(record, JSON.stringify({ schema: 1, sha256: sha(text) }) + "\\n")\n` +
+        `  Bun.sleepSync(1)\n` +
+        `}\n`,
+    )
+    const child = Bun.spawn(["bun", rogue, f.state, integrity.record], { stdout: "ignore", stderr: "pipe" })
+    // The first attempt begins once the writer has started, not while its process is still starting.
+    const pluginState = readFileSync(f.state, "utf8")
+    for (let i = 0; i < 400 && readFileSync(f.state, "utf8") === pluginState; i++) await Bun.sleep(2)
+    let refused = 0
+    let attempts = 0
+    for (let i = 0; i < 12 && child.exitCode === null; i++) {
+      const result = await f.ctx.mark({ probe: i }).then(
+        () => "written",
+        (error: Error) =>
+          error instanceof Error && /being written by another process/.test(error.message)
+            ? "refused"
+            : `other: ${error.message}`,
+      )
+      attempts++
+      if (result === "refused") refused++
+      else if (result !== "written") throw new Error(result)
+      expect(f.blocks("state.tampered")).toHaveLength(0)
+    }
+    child.kill()
+    await child.exited
+    expect(attempts).toBeGreaterThan(2)
+    expect(refused).toBeGreaterThan(0)
+    expect(f.blocks("state.tampered")).toHaveLength(0)
+  })
+
+  test("a lock left by a process that died is cleared, and one that is held is waited for", async () => {
+    const f = await setup()
+    await f.ctx.mark({ reviewed: true })
+    const mutex = `${f.state}.lock`
+    const old = new Date(Date.now() - 10_000)
+    mkdirSync(mutex)
+    utimesSync(mutex, old, old)
+    expect((await f.ctx.read()).reviewed).toBe(true)
+    expect(existsSync(mutex)).toBe(false)
+    mkdirSync(mutex)
+    await expect(f.ctx.read()).rejects.toThrow(/being written by another process/)
+    expect(existsSync(mutex)).toBe(true)
+    rmdirSync(mutex)
+    expect((await f.ctx.read()).reviewed).toBe(true)
+  })
+
+  test("a directory with content at the state name is not removed: the write fails closed", async () => {
+    const f = await setup()
+    rmSync(f.state, { force: true })
+    mkdirSync(f.state)
+    writeFileSync(path.join(f.state, "keep.txt"), "keep")
+    await expect(f.ctx.read()).rejects.toThrow()
+    expect(readFileSync(path.join(f.state, "keep.txt"), "utf8")).toBe("keep")
+    expect(f.blocks("state.tampered")).toHaveLength(1)
+  })
+
   // PAIR: the state and its record are read and written through node:fs in guardrail-integrity.ts; pinned on the code
   // (comments removed), since the Bun calls are what returned stale content in the server.
   test("PAIR: the state and its record do not go through Bun.file or Bun.write", () => {
@@ -498,8 +609,11 @@ describe("two writers at once", () => {
       .replace(/\/\*[\s\S]*?\*\//g, "")
       .replace(/^\s*\/\/.*$/gm, "")
     expect(code).not.toMatch(/\bBun\s*(?:\.|\[\s*["'])\s*(?:file|write)\b/)
-    expect(code).toContain("readFileSync(file)")
+    expect(code).toContain("readFileSync(fd)")
     expect(code).toContain("renameSync(from, to)")
+    expect(code.split('{ flag: "wx" }').length).toBe(3) // both temporary files
+    // The reader and the writer share one lock; the two replacements are adjacent inside it.
+    expect(code).toContain("locked(() => {")
   })
 })
 
