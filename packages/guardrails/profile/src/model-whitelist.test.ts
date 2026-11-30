@@ -420,14 +420,16 @@ describe("model whitelist stays consistent across its copies", () => {
     // 262144 / 2 = 131072 (the Mac router had the same split from 2026-09-13, ai-cluster #389 requested in #385,
     // while this said 262144). The ai-cluster
     // generator (scripts/cluster-ops/evo_router.py) emits this value from config/llama-router/evo1-router.yaml.
-    // 2026-11-19: the lane serves four ids. qwen3.8-flash-next is defined at limit.context 32768;
-    // the other three stay at 131072.
+    // 2026-11-19: the lane served four ids with qwen3.8-flash-next at limit.context 32768
+    // (ctx 131072 / parallel 4, so n_ctx_slot = 32768).
     // 2026-11-24: inkling-2-mini-abliterated joins at limit.context 32768 -- its model card
     // (orcarouter/Inkling-2-Mini-abliterated-GGUF) serves with `-c 32768` and lists long context
     // as unmeasured on these builds, so the 1M inherited limit is not advertised.
+    // 2026-12-01: qwen3.8-flash-next moved to --ctx-size 131072 --parallel 1 (n_ctx_slot = 131072),
+    // leaving full 16384 output headroom for 31700-token compactions (#387). Output stays 16384.
     for (const id of ids) {
       test(`${id}: limit.context matches the router and limit.output is 16384 in both copies`, () => {
-        const context = id === "qwen3.8-flash-next" || id === "inkling-2-mini-abliterated" ? 32768 : 131072
+        const context = id === "inkling-2-mini-abliterated" ? 32768 : 131072
         expect(modelLimit(managed as Config, "cor-local", id)).toEqual({
           context,
           output: 16384,
