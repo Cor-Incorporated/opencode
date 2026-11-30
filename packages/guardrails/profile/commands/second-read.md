@@ -5,7 +5,7 @@ agent: implement
 
 Run the second-opinion read for the current PR, after `/review` and before `/ship`.
 
-1. Collect what the reader cannot produce itself. It runs no test and no probe (its permission block allows read-only `git` and `gh` queries only), so gather: the diff range (`git merge-base origin/<default-branch> HEAD` to `HEAD`), the test summary line, and the raw output of every probe or mutation run that a claim of the PR rests on.
+1. Collect what the reader cannot produce itself. It runs no test and no probe (its permission block allows read-only `git` and `gh` queries only), so gather: the diff range (`git merge-base origin/<default-branch> HEAD` to `HEAD`), the test summary line, the raw output of every probe or mutation run that a claim of the PR rests on, and the PR's number (`gh pr list --head $(git branch --show-current)`).
 2. Write the prompt to a file outside the worktree (the answer, the head file and the body file of the next steps stay there too). It names the worktree and the diff range, says what the change guards, lists the evidence (file paths the reader can open, or the raw output pasted in), and carries the output contract below.
 3. From the PR worktree, after the push, record the head in a file (each shell call is a fresh shell) and run the reader:
 
