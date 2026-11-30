@@ -8,7 +8,7 @@
 - Push checks to the fastest reliable layer first, then fall back to command workflows and CI for authoritative gates.
 - Keep project-local `.opencode` assets working; use them for repo-specific workflows instead of editing this profile unless the rule is organization-wide.
 - Treat `.opencode/guardrails/` as plugin-owned runtime state, not a manual editing surface.
-- Use `implement` as the guarded default primary agent. Route review, ship, and handoff work through the packaged `/review`, `/ship`, and `/handoff` commands instead of freeform release flows.
+- Use `implement` as the guarded default primary agent. Route review, ship, and handoff work through the packaged `/review`, `/second-read`, `/ship`, and `/handoff` commands instead of freeform release flows.
 - Keep review paths read-only. If a workflow needs edits, return to `implement` or a project-local implementation agent instead of widening the review agent.
 - All configured providers are available for standard work. The `provider-eval` agent and `/provider-eval` command remain available for dedicated evaluation workflows.
 - Provider admission is default-deny: only the providers named in `profile/opencode.json` `policies` are listed, whatever keys are set, and no user or project config can add one. A provider that stays missing after its key is set is a profile change, not a credential problem (the launcher names a set `*_API_KEY` variable the catalog lists for it on stderr; `OPENCODE_GUARDRAILS_HIDDEN_NOTICE=off` silences it); see `packages/guardrails/README.md` "Provider admission".
@@ -172,7 +172,7 @@ authoritative wording remains the payload-managed contract above.
 
 - Dialog, judgment, design → main agent
 - 1+ independent tasks → `team` tool via `/delegate` (1-5 tasks, supports single-task isolation)
-- Review → `/review` command (stays read-only; uses `code-reviewer` subagent internally)
+- Review → `/review` command (the read-only `review` agent), then `/second-read` (a fresh GLM-5.4 read-only session, recorded as a PR comment)
 - Parallel limits: subagents 1-5, Bash 3-4, total ≤ 7
 
 ## Commands
@@ -211,7 +211,7 @@ authoritative wording remains the payload-managed contract above.
 | `planner` | `/plan`, complex feature requests | Read-only planning agent. Produces phased plans with risk assessment without modifying code. |
 | `investigate` | `/investigate`, debugging tasks | Deep exploration subagent. Reads code, traces data flow, and identifies root causes without edits. |
 | `security` | `/review` (security scope), OWASP checks | Security-focused review subagent. Scans for OWASP Top 10 vulnerabilities, credential leaks, and injection risks. |
-| `code-reviewer` | `/review`, PR review pipeline | Read-only review agent. Analyzes diffs for quality, correctness, and style issues. |
+| `code-reviewer` | `/code-review`, PR review pipeline | Read-only review agent. Analyzes diffs for quality, correctness, and style issues. |
 | `ship` | `/ship` command | Ship agent for merge execution. Verifies CI status and executes `gh pr merge`. Write-restricted except for merge commands. |
 | `terraform-engineer` | Infrastructure-as-code tasks | Terraform specialist for module design, state management, and multi-cloud provisioning. Write-capable with safe Terraform CLI commands only. |
 | `cloud-architect` | Architecture design, Well-Architected reviews | Read-only cloud architecture analyst for system design, scalability, and compliance. |

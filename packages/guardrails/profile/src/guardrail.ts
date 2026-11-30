@@ -437,7 +437,7 @@ async function guardrailServer(input: GuardrailInput, opts?: Record<string, unkn
               "\n\n⚠️ [DELEGATION ADVISORY] Plan approved without delegation assignments.\n" +
               "ADR-004 rules: 2+ independent tasks → Agent Team (TeamCreate), " +
               "1 large autonomous task → Codex CLI (route C), " +
-              "review → code-reviewer + Codex CLI (route A). " +
+              "review → /review, then the second read on GLM-5.4 (/second-read). " +
               "Limits: sub-agents 5-7, Bash 3-4, Codex CLI 1. " +
               "Consider assigning delegation before implementing."
             await ctx.seen("delegation.plan_no_assignment", { task_count: taskCount })
@@ -542,7 +542,7 @@ async function guardrailServer(input: GuardrailInput, opts?: Record<string, unkn
           if (prUrl) {
             await ctx.mark({ workflow_phase: "testing", workflow_pr_url: prUrl[0] })
             await ctx.seen("workflow.pr_created", { url: prUrl[0] })
-            out.output += "\n\n[WORKFLOW] PR created. Next: run tests, then /review, then /ship."
+            out.output += "\n\n[WORKFLOW] PR created. Next: run tests, then /review, then /second-read, then /ship."
           }
         }
         if (
@@ -554,7 +554,7 @@ async function guardrailServer(input: GuardrailInput, opts?: Record<string, unkn
           if (testExit === 0 && !output.includes("FAIL")) {
             await ctx.mark({ workflow_phase: "reviewing", tests_executed: true })
             await ctx.seen("workflow.tests_passed", {})
-            out.output += "\n\n[WORKFLOW] Tests passed. Next: run /review."
+            out.output += "\n\n[WORKFLOW] Tests passed. Next: run /review, then /second-read."
           }
         }
         if (
@@ -731,7 +731,7 @@ async function guardrailServer(input: GuardrailInput, opts?: Record<string, unkn
         out.system.push(
           "[WORKFLOW] Phase: " +
             phase +
-            ". Pipeline: implement→test→review→fix→ship. Complete autonomously. Do not stop at PR creation.",
+            ". Pipeline: implement→test→review→second-read→fix→ship. Complete autonomously. Do not stop at PR creation.",
         )
         out.system.push(
           "When you discover problems outside the current scope, create follow-up issues: `gh issue create --title '<desc>' --body '<details>' --label 'tech-debt'`. Do NOT fix out-of-scope problems inline.",
