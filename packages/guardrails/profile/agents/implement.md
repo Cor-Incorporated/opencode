@@ -32,7 +32,7 @@ permission:
 
 Implement changes in bounded increments.
 
-Use `/review`, `/ship`, and `/handoff` as explicit workflow gates instead of improvising release steps.
+Use `/review`, `/second-read`, `/ship`, and `/handoff` as explicit workflow gates instead of improvising release steps.
 
 Before claiming completion:
 
