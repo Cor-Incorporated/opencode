@@ -14,7 +14,7 @@ import {
   text,
 } from "./guardrail-patterns"
 import type { GuardrailContext } from "./guardrail-context"
-import { shellReachesRuntime, shellReadOnly } from "./guardrail-shell"
+import { findWrite, shellReachesRuntime, shellReadOnly } from "./guardrail-shell"
 
 export function createAccessHandlers(ctx: GuardrailContext) {
   function resetReviewEvidence() {
@@ -44,13 +44,13 @@ export function createAccessHandlers(ctx: GuardrailContext) {
   function guardrailRuntimeReadOnlyCommand(cmd: string, base: string) {
     const trimmed = cmd.trim()
     if (bash(trimmed)) return false
-    if (/\bfind\b[\s\S]*(?:\s-delete\b|\s-exec\b|\s-ok\b)/i.test(trimmed)) return false
-    // sed is a read only in its one positive shape, judged per segment so `sed -n '1,20p' f | head -n 5` stays a read
-    // (guardrail-sed.ts sedReadOnly via shellReadOnly, opencode#353 round 3)
-    if (/^(?:\/\S*\/)?g?sed\b/.test(trimmed)) return shellReadOnly(trimmed, base)
-    return /^(?:ls|cat|grep|egrep|fgrep|rg|find|pwd|stat|wc|head|tail|test|\[|readlink|file|du)\b/i.test(
-      trimmed,
-    )
+    if (/\bfind\b/i.test(trimmed) && findWrite.test(trimmed)) return false
+    // a compound command is judged by the same segment judge at both entrances (`: cd; sed -n -f init.sed <runtime
+    // file>` was refused here while shellReadOnly() read it — Codex review of #408, round 2). The judge only adds
+    // reads: what it does not accept is refused.
+    // no text fallback: a reader-prefixed compound command (`cat x; cat y > "<runtime file>"`) passed it while
+    // neither bash() nor the segment judge called it a read (second read of #409, round 5)
+    return shellReadOnly(trimmed, base)
   }
 
   /**
@@ -69,7 +69,12 @@ export function createAccessHandlers(ctx: GuardrailContext) {
     return cmd
       .replace(/"[^"]*"|'[^']*'/g, (quoted) => (/\s/.test(quoted) ? " " : quoted)) // pairs left to right
       .split(/[\s;&|()<>]+/)
-      .map((token) => token.replace(/['"`]/g, "").replace(/^[^=]*=/, "").replace(/^\$\{?PWD\}?(?=\/|$)/, () => base))
+      .map((token) =>
+        token
+          .replace(/['"`]/g, "")
+          .replace(/^[^=]*=/, "")
+          .replace(/^\$\{?PWD\}?(?=\/|$)/, () => base),
+      )
       .some((token) => token !== "" && !token.startsWith("-") && inside(norm(path.resolve(base, token))))
   }
 
@@ -96,7 +101,11 @@ export function createAccessHandlers(ctx: GuardrailContext) {
     if (MUTATING_TOOLS.has(item.tool)) {
       const err = await ctx.version(out.args ?? {})
       if (err) {
-        await ctx.mark({ last_block: item.tool, last_file: file ? rel(ctx.input.worktree, file) : "", last_reason: err })
+        await ctx.mark({
+          last_block: item.tool,
+          last_file: file ? rel(ctx.input.worktree, file) : "",
+          last_reason: err,
+        })
         throw new Error(text(err))
       }
     }
@@ -122,7 +131,11 @@ export function createAccessHandlers(ctx: GuardrailContext) {
       }
       // OC-D2: interpreter block only when the command also mentions guardrail runtime path
       if (inlineInterpreterShell(cmd) && (cmd.includes(".opencode/guardrails") || shellHit)) {
-        await ctx.mark({ last_block: "bash", last_command: cmd, last_reason: "interpreter shell can mutate guardrail runtime" })
+        await ctx.mark({
+          last_block: "bash",
+          last_command: cmd,
+          last_reason: "interpreter shell can mutate guardrail runtime",
+        })
         throw new Error(text("interpreter shell can mutate guardrail runtime"))
       }
       if (/\bdocker\s+build\b/i.test(cmd)) {
@@ -144,9 +157,18 @@ export function createAccessHandlers(ctx: GuardrailContext) {
           const nameHit = /(SECRET|TOKEN|KEY|PASSWORD|CREDENTIAL|API_KEY|PRIVATE|AUTH)/i.test(argName)
           const valueHit = secretPatterns.some((pattern) => pattern.test(argValue))
           if (nameHit || valueHit) {
-            await ctx.mark({ docker_secret_warning: true, docker_secret_arg: item[1], last_block: "bash", last_reason: "docker secret in build-arg" })
+            await ctx.mark({
+              docker_secret_warning: true,
+              docker_secret_arg: item[1],
+              last_block: "bash",
+              last_reason: "docker secret in build-arg",
+            })
             await ctx.seen("docker.secret_in_build_arg", { arg_name: item[1], pattern: "redacted" })
-            throw new Error(text("docker build --build-arg contains secrets: use Docker build secrets (--secret) or multi-stage builds instead"))
+            throw new Error(
+              text(
+                "docker build --build-arg contains secrets: use Docker build secrets (--secret) or multi-stage builds instead",
+              ),
+            )
           }
         }
       }
@@ -162,8 +184,16 @@ export function createAccessHandlers(ctx: GuardrailContext) {
       if (/seed_knowledge|knowledge\.(yaml|yml|json)$/i.test(relFile)) {
         if (content && /(電話|phone|営業時間|hours|休[館日]|holiday|料金|price|住所|address)/i.test(content)) {
           if (!/(verified|検証済|参照元|source:|ref:)/i.test(content)) {
-            await ctx.mark({ last_block: "write", last_file: relFile, last_reason: "seed data without verification source" })
-            throw new Error(text("knowledge/seed data write blocked: content contains factual claims without verification source. Add 'verified' or 'source:' comment."))
+            await ctx.mark({
+              last_block: "write",
+              last_file: relFile,
+              last_reason: "seed data without verification source",
+            })
+            throw new Error(
+              text(
+                "knowledge/seed data write blocked: content contains factual claims without verification source. Add 'verified' or 'source:' comment.",
+              ),
+            )
           }
         }
       }
@@ -180,7 +210,11 @@ export function createAccessHandlers(ctx: GuardrailContext) {
       const fileName = path.basename(relFile)
       for (const [dir, pattern] of Object.entries(ctx.domainDirs)) {
         if (relFile.startsWith(dir) && !pattern.test(fileName)) {
-          await ctx.mark({ domain_naming_warning: relFile, domain_naming_expected: pattern.source, domain_naming_dir: dir })
+          await ctx.mark({
+            domain_naming_warning: relFile,
+            domain_naming_expected: pattern.source,
+            domain_naming_dir: dir,
+          })
           await ctx.seen("domain_naming.mismatch", { file: relFile, expected_pattern: pattern.source, dir })
         }
       }
@@ -258,27 +292,38 @@ export function createAccessHandlers(ctx: GuardrailContext) {
       })
 
       if (/\.(test|spec)\.(ts|tsx|js|jsx)$|(^|\/)test_.*\.py$|_test\.go$/.test(relFile)) {
-        out.output += "\n\n🧪 Test file modified. Verify this test actually FAILS without the fix (test falsifiability)."
+        out.output +=
+          "\n\n🧪 Test file modified. Verify this test actually FAILS without the fix (test falsifiability)."
       }
       if (ctx.code(file) && nextEditCount > 0 && nextEditCount % 3 === 0) {
-        out.output += "\n\n📝 Source code edited (3+ operations). Check if related documentation (README, AGENTS.md, ADRs) needs updating."
+        out.output +=
+          "\n\n📝 Source code edited (3+ operations). Check if related documentation (README, AGENTS.md, ADRs) needs updating."
       }
       if (ctx.code(file) && nextEditCount >= 3 && nextEditCount % 3 === 0) {
-        out.output = (out.output || "") + "\n🎨 " + nextEditCount + " source edits — consider running formatter (`prettier --write`, `biome format`, `go fmt`)."
+        out.output =
+          (out.output || "") +
+          "\n🎨 " +
+          nextEditCount +
+          " source edits — consider running formatter (`prettier --write`, `biome format`, `go fmt`)."
       }
     }
 
     if (MUTATING_TOOLS.has(item.tool) && file && ctx.code(file)) {
       const relFile = rel(ctx.input.worktree, file)
-      const content = typeof item.args?.content === "string" ? item.args.content :
-        typeof item.args?.newString === "string" ? item.args.newString : ""
+      const content =
+        typeof item.args?.content === "string"
+          ? item.args.content
+          : typeof item.args?.newString === "string"
+            ? item.args.newString
+            : ""
       if (content) {
         const isUI = /^(src\/(ui|components|tui)\/)/i.test(relFile)
         const isAPI = /^(src\/(api|routes)\/)/i.test(relFile)
         const importsDB = /from\s+['"].*\/(db|database|model|sql)\//i.test(content)
         const importsUI = /from\s+['"].*\/(ui|components|tui)\//i.test(content)
         if (isUI && importsDB) {
-          out.output += "\n⚠️ Architecture: UI layer importing from DB layer directly. Consider using a service/repository layer."
+          out.output +=
+            "\n⚠️ Architecture: UI layer importing from DB layer directly. Consider using a service/repository layer."
         }
         if (isAPI && importsUI) {
           out.output += "\n⚠️ Architecture: API layer importing from UI layer. This creates a circular dependency risk."
@@ -290,17 +335,37 @@ export function createAccessHandlers(ctx: GuardrailContext) {
       const fresh = await ctx.read()
       const warningFile = str(fresh.domain_naming_warning)
       if (warningFile && warningFile === rel(ctx.input.worktree, file)) {
-        out.output = (out.output || "") + "\n📛 Domain naming mismatch: " + warningFile + " does not match expected pattern /" + str(fresh.domain_naming_expected) + "/ for " + str(fresh.domain_naming_dir)
+        out.output =
+          (out.output || "") +
+          "\n📛 Domain naming mismatch: " +
+          warningFile +
+          " does not match expected pattern /" +
+          str(fresh.domain_naming_expected) +
+          "/ for " +
+          str(fresh.domain_naming_dir)
         await ctx.mark({ domain_naming_warning: "" })
       }
     }
 
     if (MUTATING_TOOLS.has(item.tool) && file && ctx.code(file)) {
       const relFile = rel(ctx.input.worktree, file)
-      const content = typeof item.args?.content === "string" ? item.args.content :
-        typeof item.args?.newString === "string" ? item.args.newString : ""
-      if (content && /\b(router\.(get|post|put|patch|delete)|app\.(get|post|put|patch|delete)|fetch\(|axios\.|\.handler)\b/i.test(content)) {
-        out.output = (out.output || "") + "\n🔄 Endpoint modification detected in " + relFile + ". Verify 4-point dataflow: client → API route → backend action → response format."
+      const content =
+        typeof item.args?.content === "string"
+          ? item.args.content
+          : typeof item.args?.newString === "string"
+            ? item.args.newString
+            : ""
+      if (
+        content &&
+        /\b(router\.(get|post|put|patch|delete)|app\.(get|post|put|patch|delete)|fetch\(|axios\.|\.handler)\b/i.test(
+          content,
+        )
+      ) {
+        out.output =
+          (out.output || "") +
+          "\n🔄 Endpoint modification detected in " +
+          relFile +
+          ". Verify 4-point dataflow: client → API route → backend action → response format."
         await ctx.seen("endpoint_dataflow.modified", { file: relFile })
       }
     }
@@ -308,7 +373,11 @@ export function createAccessHandlers(ctx: GuardrailContext) {
     if (MUTATING_TOOLS.has(item.tool) && file && ctx.code(file)) {
       const editsSinceDocCheck = num(data.edits_since_doc_reminder)
       if (editsSinceDocCheck >= 5) {
-        out.output = (out.output || "") + "\n📄 " + (editsSinceDocCheck + 1) + " source edits since last doc check. Grep for references to modified files in docs/ and README."
+        out.output =
+          (out.output || "") +
+          "\n📄 " +
+          (editsSinceDocCheck + 1) +
+          " source edits since last doc check. Grep for references to modified files in docs/ and README."
         await ctx.mark({ edits_since_doc_reminder: 0 })
       } else {
         await ctx.mark({ edits_since_doc_reminder: editsSinceDocCheck + 1 })
@@ -319,7 +388,13 @@ export function createAccessHandlers(ctx: GuardrailContext) {
       const reviewed = data.reviewed === true
       const factchecked = data.factchecked === true
       if (!reviewed || !factchecked) {
-        out.output = (out.output || "") + "\n⚠️ Issue close without full verification: reviewed=" + reviewed + ", factchecked=" + factchecked + ". Ensure acceptance criteria have code-level evidence."
+        out.output =
+          (out.output || "") +
+          "\n⚠️ Issue close without full verification: reviewed=" +
+          reviewed +
+          ", factchecked=" +
+          factchecked +
+          ". Ensure acceptance criteria have code-level evidence."
         await ctx.seen("task_completion.incomplete", { reviewed, factchecked })
       }
       if (reviewed && factchecked) {
@@ -330,7 +405,11 @@ export function createAccessHandlers(ctx: GuardrailContext) {
     if (item.tool === "bash" && /\bdocker\s+build\b/i.test(str(item.args?.command))) {
       const fresh = await ctx.read()
       if (fresh.docker_secret_warning === true) {
-        out.output = (out.output || "") + "\n🔐 Security: --build-arg '" + str(fresh.docker_secret_arg) + "' may contain secrets. Use Docker build secrets (--secret) or multi-stage builds instead."
+        out.output =
+          (out.output || "") +
+          "\n🔐 Security: --build-arg '" +
+          str(fresh.docker_secret_arg) +
+          "' may contain secrets. Use Docker build secrets (--secret) or multi-stage builds instead."
         await ctx.mark({ docker_secret_warning: false })
       }
     }
@@ -342,7 +421,11 @@ export function createAccessHandlers(ctx: GuardrailContext) {
       const failures = num(data.consecutive_failures) + 1
       await ctx.mark({ consecutive_failures: failures, last_failure_tool: item.tool })
       if (failures >= 3) {
-        out.output = (out.output || "") + "\n⚠️ " + failures + " consecutive tool failures detected. Consider: (1) checking error root cause, (2) trying alternate approach, (3) delegating to a specialist agent."
+        out.output =
+          (out.output || "") +
+          "\n⚠️ " +
+          failures +
+          " consecutive tool failures detected. Consider: (1) checking error root cause, (2) trying alternate approach, (3) delegating to a specialist agent."
       }
     } else if (item.tool !== "read" && num(data.consecutive_failures) > 0) {
       await ctx.mark({ consecutive_failures: 0 })

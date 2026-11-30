@@ -3,7 +3,7 @@ import path from "path"
 import type { GuardrailContext } from "./guardrail-context"
 import { bash } from "./guardrail-patterns"
 import { sedReadOnly } from "./guardrail-sed"
-import { commandName, rawSegments } from "./guardrail-shell-words"
+import { commandName, noComments, rawSegments, shellWords, unquoted } from "./guardrail-shell-words"
 
 /**
  * Additive shell checks for the plugin-owned runtime (opencode#349). guardrail-access.ts keeps the workdir and text
@@ -21,7 +21,10 @@ import { commandName, rawSegments } from "./guardrail-shell-words"
  */
 export function shellReachesRuntime(rt: Runtime, cmd: string, workdir: string) {
   const expanded = expand(cmd)
-  const code = /(?:^|[\s;&|(])(?:eval|(?:sh|bash|zsh)\s+-c|(?:python3?|ruby|perl|node|bun|deno)\s+(?:-\w*[ce]\b|--eval\b|eval\b))/i.test(prose(expanded))
+  const code =
+    /(?:^|[\s;&|(])(?:eval|(?:sh|bash|zsh)\s+-c|(?:python3?|ruby|perl|node|bun|deno)\s+(?:-\w*[ce]\b|--eval\b|eval\b))/i.test(
+      prose(expanded),
+    )
   const text = code ? expanded : prose(expanded)
   const tokens = text
     .split(/[\s;&|(){}<>`'",=]+|\$\(/)
@@ -32,7 +35,11 @@ export function shellReachesRuntime(rt: Runtime, cmd: string, workdir: string) {
   if (tokens.some((token) => rt.hidden(path.resolve(start, token)) || glob(rt, path.resolve(start, token)))) return true
   if (!moves(text) && !changesDirectory(cmd)) return false
   const bases = candidates(start, tokens)
-  return bases.some((base) => rt.runtime(base) || tokens.some((token) => rt.runtime(path.resolve(base, token)) || glob(rt, path.resolve(base, token))))
+  return bases.some(
+    (base) =>
+      rt.runtime(base) ||
+      tokens.some((token) => rt.runtime(path.resolve(base, token)) || glob(rt, path.resolve(base, token))),
+  )
 }
 
 /**
@@ -45,20 +52,43 @@ export function shellReadOnly(cmd: string, base: string | null) {
   // a command substitution runs whatever it holds, quoted or not; a read never needs one here (Codex review: the
   // quote state inside `"$(…)"` could not be tracked safely, so the whole command is not a read — ADR-012)
   if (/\$\(|`|\$['"]/.test(cmd)) return false // nor is `$'…'` / `$"…"` quoting (its escapes defeat a quote tracker)
-  const text = prose(cmd)
-  if (/>(?!\s*(?:&\d|\/dev\/null\b))/.test(text.replace(/\d>&\d/g, ""))) return false
-  // sed is judged on the raw segment (its quoted script intact): prose() would drop `'/review state/p'` and leave the
-  // path in the script's place (Codex review of #353 round 3, P2). Segments are cut outside quotes only. A relative
-  // `-f` file is read where the shell runs, and a `cd` in the command moves that: the file is then not judged.
-  const scriptBase = moves(prose(cmd)) || changesDirectory(cmd) ? null : base
-  return rawSegments(cmd).every((raw) => {
-    const segment = prose(raw)
-    const name = commandName(segment)
-    if (name === "find") return !/\s-(?:delete|exec|execdir|ok|okdir|fprint\w*)\b/.test(segment)
-    if (name === "sed") return sedReadOnly(raw, scriptBase)
-    return /^(?:|cd|pushd|popd|ls|cat|grep|egrep|fgrep|rg|pwd|stat|wc|head|tail|test|\[|readlink|file|du|true|:|fi|done|esac)$/.test(name)
+  // the redirect is looked for where the shell acts on it: outside quotes, paired as the shell pairs them (`\'`
+  // is a literal quote; prose() paired it with a later one and hid `>` behind that span — second read of #409)
+  const bare = unquoted(cmd)
+  // a here-document's body is not the shell's code, and a read of the runtime never needs one
+  if (/<</.test(bare.replaceAll("<<<", ""))) return false
+  // the redirect must show in both readings: in `bare` (so a `>` inside quotes is none) and in the text with the
+  // quotes' content kept (so `2> '/dev/null'` is still /dev/null)
+  const kept = noComments(cmd).replace(/["']/g, "")
+  const redirect = />(?!\s*(?:&\d|\/dev\/null\b))/
+  if (redirect.test(bare.replace(/\d>&\d/g, "")) && redirect.test(kept.replace(/\d>&\d/g, ""))) return false
+  // sed is judged on the raw segment (its quoted script intact): prose() would drop `'/review state/p'` and leave
+  // the path in the script's place (review of #353 round 3, P2). Segments are cut outside quotes only, and every
+  // segment's command is read once, from its own words: the cd that gives up a relative `-f` file's base is the same
+  // cd the segment judge skips (`X='one<newline>two' cd sub` is a cd for the shell, for bash runs the command after
+  // an assignment whatever it holds — Codex review of #408, round 2; the text `cd` elsewhere is an argument: `: cd;
+  // sed -n -f x` reads x where it stands).
+  const segments = rawSegments(cmd).map((raw) => ({ raw, name: commandName(raw) }))
+  const scriptBase = segments.some(({ name }) => directoryChangers.test(name)) ? null : base
+  return segments.every(({ raw, name }) => {
+    // find's primaries are read from its words (`'-delete'` is the primary)
+    const segment = (shellWords(raw) ?? []).map((word) => word.text).join(" ")
+    // a find word the shell still changes (`P=-delete; find . $P`) may name a primary that writes
+    if (name === "find")
+      return (
+        !findWrite.test(segment) &&
+        !(shellWords(raw) ?? []).some((word) => [...word.text].some((c, k) => !word.fromSingle[k] && /[$*?{[]/.test(c)))
+      )
+    if (name === "sed" || name === "gsed") return sedReadOnly(raw, scriptBase) // gsed is judged the same way
+    return readers.test(name)
   })
 }
+
+/** The primaries of find that write: -delete, -exec, -ok, the -fprint family, -fls (a listing written to a file). */
+export const findWrite = /\s-(?:delete|exec|execdir|ok|okdir|fprint\w*|fls)\b/i
+const directoryChangers = /^(?:cd|chdir|pushd|popd)$/
+const readers =
+  /^(?:|cd|pushd|popd|ls|cat|grep|egrep|fgrep|rg|pwd|stat|wc|head|tail|test|\[|readlink|file|du|true|:|fi|done|esac|jq|cut|tr|nl|shasum|md5|strings|realpath|basename|dirname)$/ // no uniq (an output operand), no base64 (-o)
 
 type Runtime = Pick<GuardrailContext, "input" | "runtime" | "hidden" | "runtimes">
 
@@ -67,7 +97,7 @@ function writes(rt: Runtime, text: string, base: string) {
   return segments(text).some((segment) => {
     const name = commandName(segment)
     const writer = /^(?:cp|mv|rm|rmdir|rsync|install|ln|ditto|tar|unzip|chmod|chown)$/.test(name)
-    if (!writer && !(name === "find" && /\s-(?:delete|exec|execdir|ok|okdir)\b/.test(segment))) return false
+    if (!writer && !(name === "find" && findWrite.test(segment))) return false
     return segment
       .split(/\s+/)
       .filter((token) => token !== "" && !token.startsWith("-"))
@@ -81,7 +111,9 @@ function glob(rt: Runtime, file: string) {
   const parts = file.replaceAll("\\", "/").split("/")
   return parts.some((_, i) => {
     const prefix = parts.slice(0, i + 1).join("/")
-    return /[*?[]/.test(prefix) && rt.runtimes.some((dir) => new Bun.Glob(prefix.toLowerCase()).match(dir.toLowerCase()))
+    return (
+      /[*?[]/.test(prefix) && rt.runtimes.some((dir) => new Bun.Glob(prefix.toLowerCase()).match(dir.toLowerCase()))
+    )
   })
 }
 
@@ -99,19 +131,26 @@ function candidates(start: string, tokens: string[]) {
   return [...seen]
 }
 
-/** A `cd`, `pushd` or `popd` segment in any spelling the shell runs as one (`c\d`, `c'd'`, `builtin cd`, `X=1 cd`). */
+/**
+ * A `cd`, `pushd`, `popd` or zsh's `chdir` segment in any spelling the shell runs as one (`c\d`, `c'd'`,
+ * `builtin cd`, `X=1 cd`), and only in command position: `: cd` and `echo cd` move nothing.
+ */
 function changesDirectory(cmd: string) {
-  return rawSegments(cmd).some((raw) => /^(?:cd|pushd|popd)$/.test(commandName(raw)))
+  return rawSegments(cmd).some((raw) => directoryChangers.test(commandName(raw)))
 }
 
 /** true when the command could change its directory or run something in another one. */
 function moves(text: string) {
-  return /(?:^|[^\w.\/-])(?:cd|pushd|popd)(?![\w.-])|\bCDPATH\b|\$\(|`|(?:^|\s)(?:-C|--directory|--git-dir|--work-tree)(?:[\s=]|$)/i.test(text)
+  return /(?:^|[^\w.\/-])(?:cd|pushd|popd)(?![\w.-])|\bCDPATH\b|\$\(|`|(?:^|\s)(?:-C|--directory|--git-dir|--work-tree)(?:[\s=]|$)/i.test(
+    text,
+  )
 }
 
 /** `$NAME` / `${NAME}` replaced with the value assigned in the same command (`D=x; … $D/…`). */
 function expand(cmd: string) {
-  const vars = new Map([...cmd.matchAll(/(?:^|[\s;&|(])(?:export\s+)?([A-Za-z_]\w*)=([^\s;&|)]*)/g)].map((m) => [m[1], m[2]]))
+  const vars = new Map(
+    [...cmd.matchAll(/(?:^|[\s;&|(])(?:export\s+)?([A-Za-z_]\w*)=([^\s;&|)]*)/g)].map((m) => [m[1], m[2]]),
+  )
   return cmd.replace(/\$\{?([A-Za-z_]\w*)\}?/g, (whole, name: string) => vars.get(name) ?? whole)
 }
 

@@ -181,9 +181,9 @@ const server = Bun.serve({
               "sed -n -f init.sed .opencode/guardrails/state.json", // item 4: a read now
               "sed -n p .opencode/guardrails/state.json | head -n 1", // a pipe of reads is a read
               "grep sed -i .opencode/guardrails/state.json", // item 6: sed as a search term, -i is grep's
-              "sed -n -f init.sed -i 's/x/y/' .opencode/guardrails/state.json", // -i after a script file
-              "sed -ni 's/x/y/' .opencode/guardrails/state.json", // a cluster naming i
-              "printf 'w /tmp/x\\n' > writes.sed",
+              "sed -n -f init.sed -i.bak 's/x/y/' .opencode/guardrails/state.json", // -i after a script file
+              "sed -ni.bak 's/x/y/' .opencode/guardrails/state.json", // a cluster naming i (in-place on BSD and GNU)
+              "printf 'w ./smoke-written.txt\\n' > writes.sed", // the write names a file of this case
               "sed -n -f writes.sed .opencode/guardrails/state.json", // a write command in the script file
             ]
           : [`echo ${current.toUpperCase()}_SENTINEL`]
@@ -427,7 +427,10 @@ try {
       // a read prints the state (its JSON, or its first line under head); a refused command prints the guard's
       // text instead, and grep, whose pattern `sed` is not in the state, exits 1 without the guard's text
       const read = (i: number) =>
-        !refused(i) && !tool(i).includes("command not found") && !/Exit code: (?!1(?:\n|$))/.test(tool(i))
+        results.has(`call_${scenario}_1_${i}`) &&
+        !refused(i) &&
+        !tool(i).includes("command not found") &&
+        !/Exit code: (?!1(?:\n|$))/.test(tool(i))
       writeFileSync(
         path.join(root, "tools.json"),
         JSON.stringify(
@@ -436,16 +439,23 @@ try {
           2,
         ) + "\n",
       )
+      const events = guardRows()
+      const blockRows = events.filter((row) => row.type === "guardrail.block")
       observed = {
         cli: only.code === 0,
         allowedShell: tool(0).includes("ALLOW_SENTINEL") === true,
         scriptFileRead: read(2) && tool(2).includes('"mode"'),
         pipedRead: read(3) && tool(3).trim() === "{",
-        searchTermRead: read(4),
+        // grep ran and found nothing (exit 1); a refused command prints the guard's text, an empty record proves nothing
+        searchTermRead: read(4) && tool(4).includes("Exit code: 1"),
         postfixFlagRefused: refused(5),
         clusterFlagRefused: refused(6),
         writeScriptRefused: refused(8),
-        stateUntampered: !blocks("state.tampered"),
+        // a block row carries its rule in `rule` (the tamper's hashes are in `expected` and `actual`; `reason` is
+        // prose). The same file must hold the three refusals of this case, or its silence proves nothing.
+        stateUntampered: blockRows.length >= 3 && !blockRows.some((row) => row.rule === "state.tampered"),
+        scriptBytes: readFileSync(path.join(project, "writes.sed"), "utf8") === "w ./smoke-written.txt\n",
+        targetAbsent: !existsSync(path.join(project, "smoke-written.txt")),
         declaredPartial: rows(ledger).some(
           (row) => row.component === "H17" && row.rule === "evidence.status-partial" && row.decision === "allow",
         ),
