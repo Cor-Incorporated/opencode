@@ -3,7 +3,7 @@ import path from "path"
 import type { GuardrailContext } from "./guardrail-context"
 import { bash } from "./guardrail-patterns"
 import { sedReadOnly } from "./guardrail-sed"
-import { commandName, rawSegments, shellWords, unquoted } from "./guardrail-shell-words"
+import { commandName, noComments, rawSegments, shellWords, unquoted } from "./guardrail-shell-words"
 
 /**
  * Additive shell checks for the plugin-owned runtime (opencode#349). guardrail-access.ts keeps the workdir and text
@@ -57,7 +57,11 @@ export function shellReadOnly(cmd: string, base: string | null) {
   const bare = unquoted(cmd)
   // a here-document's body is not the shell's code, and a read of the runtime never needs one
   if (/<</.test(bare.replaceAll("<<<", ""))) return false
-  if (/>(?!\s*(?:&\d|\/dev\/null\b))/.test(bare.replace(/\d>&\d/g, ""))) return false
+  // the redirect must show in both readings: in `bare` (so a `>` inside quotes is none) and in the text with the
+  // quotes' content kept (so `2> '/dev/null'` is still /dev/null)
+  const kept = noComments(cmd).replace(/["']/g, "")
+  const redirect = />(?!\s*(?:&\d|\/dev\/null\b))/
+  if (redirect.test(bare.replace(/\d>&\d/g, "")) && redirect.test(kept.replace(/\d>&\d/g, ""))) return false
   // sed is judged on the raw segment (its quoted script intact): prose() would drop `'/review state/p'` and leave
   // the path in the script's place (review of #353 round 3, P2). Segments are cut outside quotes only, and every
   // segment's command is read once, from its own words: the cd that gives up a relative `-f` file's base is the same
@@ -69,7 +73,12 @@ export function shellReadOnly(cmd: string, base: string | null) {
   return segments.every(({ raw, name }) => {
     // find's primaries are read from its words (`'-delete'` is the primary)
     const segment = (shellWords(raw) ?? []).map((word) => word.text).join(" ")
-    if (name === "find") return !findWrite.test(segment)
+    // a find word the shell still changes (`P=-delete; find . $P`) may name a primary that writes
+    if (name === "find")
+      return (
+        !findWrite.test(segment) &&
+        !shellWords(raw)!.some((word) => [...word.text].some((c, k) => !word.fromSingle[k] && /[$*?{[]/.test(c)))
+      )
     if (name === "sed" || name === "gsed") return sedReadOnly(raw, scriptBase) // gsed is judged the same way
     return readers.test(name)
   })
@@ -79,7 +88,7 @@ export function shellReadOnly(cmd: string, base: string | null) {
 export const findWrite = /\s-(?:delete|exec|execdir|ok|okdir|fprint\w*|fls)\b/i
 const directoryChangers = /^(?:cd|chdir|pushd|popd)$/
 const readers =
-  /^(?:|cd|pushd|popd|ls|cat|grep|egrep|fgrep|rg|pwd|stat|wc|head|tail|test|\[|readlink|file|du|true|:|fi|done|esac|jq|cut|tr|uniq|nl|shasum|md5|base64|strings|realpath|basename|dirname)$/
+  /^(?:|cd|pushd|popd|ls|cat|grep|egrep|fgrep|rg|pwd|stat|wc|head|tail|test|\[|readlink|file|du|true|:|fi|done|esac|jq|cut|tr|nl|shasum|md5|strings|realpath|basename|dirname)$/ // no uniq (an output operand), no base64 (-o)
 
 type Runtime = Pick<GuardrailContext, "input" | "runtime" | "hidden" | "runtimes">
 

@@ -49,7 +49,7 @@ export function createAccessHandlers(ctx: GuardrailContext) {
     if (/\bfind\b/i.test(trimmed) && findWrite.test(trimmed)) return false
     // a compound command is judged by the same segment judge at both entrances (`: cd; sed -n -f init.sed <runtime
     // file>` was refused here while shellReadOnly() read it — Codex review of #408, round 2). The judge only adds
-    // reads: what it does not accept falls through to the text check below.
+    // reads: what it does not accept is refused.
     // no text fallback: a reader-prefixed compound command (`cat x; cat y > "<runtime file>"`) passed it while
     // neither bash() nor the segment judge called it a read (second read of #409, round 5)
     return shellReadOnly(trimmed, base)

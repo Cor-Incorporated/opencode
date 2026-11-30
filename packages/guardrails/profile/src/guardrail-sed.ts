@@ -27,8 +27,19 @@ export function sedInPlace(cmd: string) {
   if (codeMode(cmd)) return conservative(cmd)
   const segments = rawSegments(cmd)
   const names = segments.map((segment) => commandName(segment))
+  // a pipe, or a process substitution (`>(bash)`, `<(printf …)`), hands what a text consumer prints on to a later
+  // command: when that one is not a reader, the text is code for it. A non-reader before the consumers (`man x |
+  // grep sed -i`) runs no text as code
   const piped = unquoted(cmd).replace(/\|\|/g, "").includes("|")
-  if (piped && names.some((name) => !readerish.test(name) && !sedWord(name))) return conservative(cmd)
+  const fed = names.some(
+    (name, at) =>
+      !readerish.test(name) && !sedWord(name) && names.slice(0, at).some((earlier) => textConsumer.test(earlier)),
+  )
+  // a process substitution has no textual order (`bash <(printf …)`): a non-reader anywhere with a consumer anywhere
+  const feeds = /<\(|>\(/.test(unquoted(cmd))
+  const mixes =
+    names.some((name) => !readerish.test(name) && !sedWord(name)) && names.some((name) => textConsumer.test(name))
+  if ((piped && fed) || (feeds && mixes)) return conservative(cmd)
   return segments.some((segment, at) => {
     const words = shellWords(segment)
     if (words === null) return true // a quote left open or a trailing backslash: not a shape we can judge
@@ -45,10 +56,10 @@ export function sedInPlace(cmd: string) {
 
 /** Commands whose later words are text (a pattern, a message) and that run none of them. */
 const textConsumer =
-  /^(?:rg|grep|egrep|fgrep|echo|printf|cat|ls|man|head|tail|wc|stat|which|file|du|readlink|jq|cut|tr|uniq|nl)$/
+  /^(?:rg|grep|egrep|fgrep|echo|printf|cat|ls|head|tail|wc|stat|which|file|du|readlink|jq|cut|tr|nl)$/ // no man (-P runs a pager)
 /** The same, and the commands that only move or report: text piped into one of them is not code. */
 const readerish =
-  /^(?:rg|grep|egrep|fgrep|echo|printf|cat|ls|man|head|tail|wc|stat|which|file|du|readlink|pwd|test|true|:|cd|pushd|popd|\[|fi|done|esac|jq|cut|tr|uniq|nl|shasum|md5|base64|strings|realpath|basename|dirname)$/
+  /^(?:rg|grep|egrep|fgrep|echo|printf|cat|ls|head|tail|wc|stat|which|file|du|readlink|pwd|test|true|:|cd|pushd|popd|\[|fi|done|esac|jq|cut|tr|nl|shasum|md5|strings|realpath|basename|dirname)$/
 
 /**
  * `eval`, `sh -c` and the like (their quoted text is code), `$'…'` / `$"…"` (bash decodes those before the command

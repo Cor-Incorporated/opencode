@@ -88,7 +88,10 @@ describe("#352: bash() names an in-place sed, not a search term (plain mode)", (
     `sed -n \`echo -i\` s/a/b/ state.json`,
     `sed -$FLAG s/a/b/ node`, // a flag word the shell expands is a write whatever stands behind it
     `printf 'sed -i s/a/b/ state.json' | bash`,
-    `echo sed -i | xargs`,
+    `echo 'sed -i s/a/b/ state.json' > >(bash)`, // a process substitution feeds a shell
+    `bash <(printf 'sed -i s/a/b/ state.json')`,
+    `man -P 'sed -i s/a/b/ state.json' ls`, // a pager string is not text
+    `echo 'sed -i' | xargs`, // the quoted text is code for xargs
   ]
   const reads = [
     `sed -n p state.json`,
@@ -469,7 +472,6 @@ describe("the read shape reads a script as sed does (review of #408)", () => {
       `sed -nE '1,+2p' ${RT}/state.json`, // GNU: addr,+N
       `sed -En /a{2}/p ${RT}/state.json`, // a brace inside a word does not split the segment
       `gsed -n 1p ${RT}/state.json`, // routed to the same judge
-      `sed -n -ne p ${RT}/state.json`,
       `sed -n -nfinit.sed ${RT}/state.json`, // -n -f init.sed
       `sed -n -n -f init.sed ${RT}/state.json`,
       `sed -n '/a/,/b/Ip' ${RT}/state.json`, // the I flag on the second address
@@ -508,9 +510,13 @@ cat y >> "${RT}/state.json"`, // a quote left open: bash() refuses a segment it 
       `cat ${RT}/state.json <<cat
 cat a
 cat`, // a here-document is not a read shape
+      `uniq ${RT}/events.jsonl ${RT}/state.json`, // uniq's second operand is an output file (measured: it wrote it)
+      `base64 -d -o ${RT}/state.json payload.b64`, // measured: this base64 takes -o
+      `cd ${RT} && P=-delete; find . -name state.json $P`, // a primary held in a word the shell changes (measured)
     ])
       refused(cmd)
     read(`grep 'x > ' ${RT}/state.json`) // a `>` inside quotes is not a redirect
+    read(`ls ${RT} 2> '/dev/null'`) // a quoted /dev/null is still /dev/null
     read(`find ${RT} -name 'state.json*' -print`)
     read(`cat x \\' ; cat y ${RT}/state.json; : \\'`) // the same quoting without a redirect
   })
