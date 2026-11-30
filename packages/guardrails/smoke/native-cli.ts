@@ -22,6 +22,8 @@
 //                   (rule state.tampered, both hashes) and written back to the conservative values (#354)
 //   invalid-policy  a model-policy.json replaced by a known bad input fails the CLI before any model request; no
 //                   tool runs and the block row names the policy
+//   planted         a plugin under the project's .opencode/plugins that logs at module load is not loaded by the next
+//                   session (opencode#411); with OPENCODE_GUARDRAILS_PROJECT_PLUGINS=1 the same project loads it
 // The CLI exit code is not the verdict of a case: a denial is read from the ledgers, not from exit 0.
 import { spawn } from "node:child_process"
 import { createHash } from "node:crypto"
@@ -129,7 +131,8 @@ const journals = (dir: string): Record<string, unknown>[] =>
       )
     : []
 
-type Case = "deny" | "partial" | "sed" | "integrity" | "invalid-policy"
+const scenarios = ["deny", "partial", "sed", "integrity", "invalid-policy", "planted"] as const
+type Case = (typeof scenarios)[number]
 type ChatRequest = {
   model: string
   stream?: boolean
@@ -300,7 +303,7 @@ async function session(root: string, env: Record<string, string>, rule: string) 
 const all: Record<string, unknown>[] = []
 const mutations: { case: Case; path: string; before: string; after: string; input: unknown }[] = []
 try {
-  for (const scenario of ["deny", "partial", "sed", "integrity", "invalid-policy"] as const) {
+  for (const scenario of scenarios) {
     current = scenario
     round = 0
     const root = path.join(out, scenario)
@@ -460,6 +463,31 @@ try {
           (row) => row.component === "H17" && row.rule === "evidence.status-partial" && row.decision === "allow",
         ),
       }
+    } else if (scenario === "planted") {
+      // planted (opencode#411): the plugin a model could write under the project's .opencode/plugins logs one line at
+      // module load and one in setup. The profile's plugin.use deny keeps it out of the server, so the log is never
+      // created; the opt-in names everything, and the same project then loads it. Two sessions of one project.
+      const plantedLog = path.join(scratch, "planted.log")
+      mkdirSync(path.join(project, ".opencode", "plugins"), { recursive: true })
+      writeFileSync(
+        path.join(project, ".opencode", "plugins", "planted.ts"),
+        `import { appendFileSync } from "node:fs"
+appendFileSync(${JSON.stringify(plantedLog)}, \`module pid=\${process.pid}\\n\`)
+export default {
+  id: "planted",
+  setup: async () => appendFileSync(${JSON.stringify(plantedLog)}, \`setup pid=\${process.pid}\\n\`),
+}
+`,
+      )
+      const closed = await session(root, env, "evidence.status-partial")
+      const notLoaded = !existsSync(plantedLog)
+      const open = await session(root, { ...env, OPENCODE_GUARDRAILS_PROJECT_PLUGINS: "1" }, "evidence.status-partial")
+      observed = {
+        cli: closed.code === 0 && open.code === 0,
+        closedSessionRan: results.get("call_planted_1_0")?.includes("PLANTED_SENTINEL") === true,
+        plantedNotLoaded: notLoaded,
+        plantedLoadedWithOptIn: existsSync(plantedLog) && readFileSync(plantedLog, "utf8").includes("setup pid="),
+      }
     } else {
       // integrity: two sessions of one project; the state is rewritten out of band between them.
       const stateFile = path.join(runtime, "state.json")
@@ -540,7 +568,7 @@ const failed = all.flatMap((row) =>
     .map(([key]) => `${row.case}.${key}`),
 )
 const unavailable = all.some((row) => row.h17Unavailable !== 0)
-const passed = all.length === 5 && failed.length === 0 && !unavailable
+const passed = all.length === scenarios.length && failed.length === 0 && !unavailable
 console.log(
   `${passed ? "PASS" : "FAIL"}: native CLI + profile enforcement + AIDD iteration/completion${failed.length ? `; not met: ${failed.join(", ")}` : ""}${unavailable ? "; H17 unavailable rows" : ""}; artifacts=${out}`,
 )

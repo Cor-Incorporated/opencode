@@ -15,6 +15,10 @@
 // layer — merged into an existing OPENCODE_CONFIG_CONTENT, never replacing it — so the profile file itself stays free
 // of machine-specific paths. Plugin lists of all layers are concatenated by the 2.x loader.
 //
+// Plugins: the profile denies `plugin.use` on every plugin discovered under a project's `.opencode/plugin(s)/` and
+// allows what OPENCODE_GUARDRAILS_PLUGIN_ALLOW names (bin/plugin-policy.js); this launcher sets that variable on every
+// launch, so only OPENCODE_GUARDRAILS_PROJECT_PLUGINS=1, read before any `.env`, opens project-local plugins.
+//
 // Hidden providers: the profile admits providers by name and outranks every config of the user's, so a credential
 // alone never makes a provider appear. A set `*_API_KEY` environment variable that only denied providers declare is
 // named on stderr at every launch (cheap: the profile and provider-env.json), and a credential that `auth login`
@@ -29,6 +33,7 @@ import { applyCorLocalDefaults } from "./cor-local-env.js"
 import { applyZaiAuthDefaults } from "./zai-auth-env.js"
 import { withStandalone } from "./standalone-args.js"
 import { cliCommand } from "./cli-command.js"
+import { PROJECT_PLUGINS, applyPluginPolicy } from "./plugin-policy.js"
 import {
   hiddenConnections,
   hiddenNotice,
@@ -214,6 +219,8 @@ const dir = path.resolve(here, "..", "profile")
 const argv = process.argv.slice(2)
 // Read before `load`: the flags the launcher was started with are the caller's decision, a `.env` is not (keepOff).
 const given = process.env.OPENCODE_FLAGS ?? ""
+// Pinned before `load`, for the same reason: opting into project-local plugins is the caller's decision (plugin-policy.js).
+const projectPlugins = process.env[PROJECT_PLUGINS] === "1"
 // Pinned before `load`, for the same reason: the guardrail plugin keeps its integrity records under
 // XDG_STATE_HOME (profile/src/guardrail-integrity.ts), and a `.env` must not move them into the project.
 // The XDG default is what every reader of the variable falls back to anyway.
@@ -225,6 +232,7 @@ keepGhConfig()
 applyCorLocalDefaults()
 applyZaiAuthDefaults()
 extraPlugins()
+applyPluginPolicy(process.env, process.env.OPENCODE_CONFIG_DIR, projectPlugins)
 keepApiLocal()
 keepPathsLocal()
 const hidden = warnHidden(argv, process.env)

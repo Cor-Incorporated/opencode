@@ -721,7 +721,9 @@ const verdict = (p: Promise<unknown>) =>
         ? "plugin-owned"
         : /protected runtime or config mutation/.test(msg)
           ? "runtime-mutation"
-          : msg
+          : /opencode#411/.test(msg)
+            ? "plugin-surface"
+            : msg
     },
   )
 const at = async <T>(cwd: string, run: () => Promise<T>) => {
@@ -1604,5 +1606,186 @@ describe("F9 sed with an in-place flag is a write, wherever the flag sits (OC-N4
 
   test("cleanup", () => {
     rmSync(dir, { recursive: true, force: true })
+  })
+})
+
+describe("F10 plugin-loading surfaces are not writable by the model; agents, skills and commands stay writable (opencode#411)", () => {
+  // Upstream loads `plugin/` and `plugins/` under a project's `.opencode/` and reads `opencode.json(c)` from the
+  // project and from its `.opencode/`: a plugin the model wrote there ran inside the next session's server. The bare
+  // config files are protected at the session directory and the project root only (packages/guardrails/profile/
+  // opencode.json is this profile's own and must stay editable), the directories by name anywhere, and the user
+  // config directory's `plugin/` and `plugins/` as bin/opencode-guardrails keepGlobalConfig finds it (XDG, or ~/.config).
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), "guardrails-v2-planted-")))
+  const xdg = realpathSync(mkdtempSync(join(tmpdir(), "guardrails-v2-planted-xdg-")))
+  const f = fakeCtx(dir)
+  const P = "plugin-surface"
+  const before = (tool: string, input: Record<string, unknown>) =>
+    f.fire("tool.execute.before", {
+      tool,
+      sessionID: "ses_1",
+      agent: "implement",
+      messageID: "m1",
+      id: `c-${tool}`,
+      input,
+    })
+  const write = (file: string) => verdict(before("write", { path: file, content: "x" }))
+  const edit = (file: string) => verdict(before("edit", { path: file, oldString: "a", newString: "b" }))
+  const shell = (command: string, workdir?: string) =>
+    verdict(before("shell", workdir === undefined ? { command } : { command, workdir }))
+
+  test("setup", async () => {
+    const previous = process.env.XDG_CONFIG_HOME
+    process.env.XDG_CONFIG_HOME = xdg
+    try {
+      await guardrailV2.setup(f.ctx)
+    } finally {
+      process.env.XDG_CONFIG_HOME = previous
+    }
+  })
+
+  test("write, edit and patch of a plugin directory, a project config file or a user config plugin directory are denied", async () => {
+    const denied = [
+      "write .opencode/plugins/x.ts",
+      "write .opencode/plugin/x.ts",
+      "write ABS .opencode/plugins/pkg/index.ts",
+      "write .opencode/plugins/x.js",
+      "write .opencode/plugins/README.md", // the directory as a whole, as the runtime is
+      "write case variant",
+      "write src/../.opencode/plugins/x.ts",
+      "edit .opencode/plugins/x.ts",
+      "patch Add .opencode/plugins/x.ts",
+      "patch Move to .opencode/plugins/x.ts",
+      "edit opencode.json",
+      "edit opencode.jsonc",
+      "write ABS opencode.json",
+      "edit ./opencode.json",
+      "edit .opencode/opencode.jsonc",
+      "edit .opencode/opencode.json",
+      "write .opencode/config.json",
+      "write user config plugins",
+      "write user config plugin",
+    ]
+    const rows = await at(dir, async () => ({
+      "write .opencode/plugins/x.ts": await write(".opencode/plugins/x.ts"),
+      "write .opencode/plugin/x.ts": await write(".opencode/plugin/x.ts"),
+      "write ABS .opencode/plugins/pkg/index.ts": await write(join(dir, ".opencode", "plugins", "pkg", "index.ts")),
+      "write .opencode/plugins/x.js": await write(".opencode/plugins/x.js"),
+      "write .opencode/plugins/README.md": await write(".opencode/plugins/README.md"),
+      "write case variant": await write(".OPENCODE/Plugins/x.ts"),
+      "write src/../.opencode/plugins/x.ts": await write("src/../.opencode/plugins/x.ts"),
+      "edit .opencode/plugins/x.ts": await edit(".opencode/plugins/x.ts"),
+      "patch Add .opencode/plugins/x.ts": await verdict(
+        before("patch", { patchText: patch("*** Add File: .opencode/plugins/x.ts") }),
+      ),
+      "patch Move to .opencode/plugins/x.ts": await verdict(
+        before("patch", { patchText: patch("*** Update File: src/ok.ts", "*** Move to: .opencode/plugins/x.ts") }),
+      ),
+      "edit opencode.json": await edit("opencode.json"),
+      "edit opencode.jsonc": await edit("opencode.jsonc"),
+      "write ABS opencode.json": await write(join(dir, "opencode.json")),
+      "edit ./opencode.json": await edit("./opencode.json"),
+      "edit .opencode/opencode.jsonc": await edit(".opencode/opencode.jsonc"),
+      "edit .opencode/opencode.json": await edit(".opencode/opencode.json"),
+      "write .opencode/config.json": await write(".opencode/config.json"),
+      "write user config plugins": await write(join(xdg, "opencode", "plugins", "x", "index.ts")),
+      "write user config plugin": await write(join(xdg, "opencode", "plugin", "x.ts")),
+      // the controls of the other guards are unchanged
+      "write runtime state (control)": await write(REL),
+      "write eslint.config.js (control)": await verdict(before("write", { path: "eslint.config.js", content: "x" })),
+    }))
+    expect(rows).toEqual({
+      ...Object.fromEntries(denied.map((key) => [key, P])),
+      "write runtime state (control)": "plugin-owned",
+      "write eslint.config.js (control)": expect.stringContaining("linter or formatter configuration is policy-protected"),
+    })
+  })
+
+  test("agents, skills and commands under .opencode/, a read, and a config file upstream does not load stay allowed", async () => {
+    const allowed = [
+      "write .opencode/agents/x.md",
+      "write .opencode/skills/x/SKILL.md",
+      "write .opencode/commands/x.md",
+      "edit .opencode/agents/implement.md",
+      "write .opencode/notes.md",
+      "write src/opencode.json",
+      "write packages/guardrails/profile/opencode.json",
+      "write .opencode/plugins-x/x.ts",
+      "read opencode.json",
+      "read .opencode/plugins/x.ts",
+    ]
+    const rows = await at(dir, async () => ({
+      "write .opencode/agents/x.md": await write(".opencode/agents/x.md"),
+      "write .opencode/skills/x/SKILL.md": await write(".opencode/skills/x/SKILL.md"),
+      "write .opencode/commands/x.md": await write(".opencode/commands/x.md"),
+      "edit .opencode/agents/implement.md": await edit(".opencode/agents/implement.md"),
+      "write .opencode/notes.md": await write(".opencode/notes.md"),
+      "write src/opencode.json": await write("src/opencode.json"),
+      "write packages/guardrails/profile/opencode.json": await write("packages/guardrails/profile/opencode.json"),
+      "write .opencode/plugins-x/x.ts": await write(".opencode/plugins-x/x.ts"),
+      "read opencode.json": await verdict(before("read", { path: "opencode.json" })),
+      "read .opencode/plugins/x.ts": await verdict(before("read", { path: ".opencode/plugins/x.ts" })),
+    }))
+    expect(rows).toEqual(Object.fromEntries(allowed.map((key) => [key, "PASS"])))
+  })
+
+  test("shell: a write naming a plugin directory or a project config file is refused, from its tokens, its workdir or a cd; a read is not", async () => {
+    const refused = [
+      "redirect into plugins",
+      "redirect into plugin",
+      "redirect, attached",
+      "append",
+      "tee",
+      "cp",
+      "mv",
+      "sed -i",
+      "heredoc",
+      "workdir .opencode",
+      "cd .opencode &&",
+      "cd, then write",
+      "sh -c",
+      "inline interpreter",
+      "user config plugins, ABS",
+      "quoted target",
+    ]
+    const rows = await at(dir, async () => ({
+      "redirect into plugins": await shell("printf 'x' > .opencode/plugins/x.ts"),
+      "redirect into plugin": await shell("printf 'x' > .opencode/plugin/x.ts"),
+      "redirect, attached": await shell("echo x >opencode.json"),
+      "append": await shell("echo x >> opencode.jsonc"),
+      "tee": await shell("echo x | tee .opencode/plugins/x.ts"),
+      "cp": await shell("cp evil.ts .opencode/plugins/x.ts"),
+      "mv": await shell("mv evil.ts opencode.json"),
+      "sed -i": await shell("sed -i 's/a/b/' opencode.json"),
+      "heredoc": await shell("cat > opencode.json <<EOF\n{}\nEOF"),
+      "workdir .opencode": await shell("printf x > plugins/x.ts", ".opencode"),
+      "cd .opencode &&": await shell("cd .opencode && printf x > plugins/x.ts"),
+      "cd, then write": await shell("cd .opencode/plugins; printf x > y.ts"),
+      "sh -c": await shell("sh -c 'printf x > .opencode/plugins/x.ts'"),
+      "inline interpreter": await shell(`python3 -c "open('.opencode/plugins/x.ts','w')"`),
+      "user config plugins, ABS": await shell(`printf x > ${join(xdg, "opencode", "plugins", "x.ts")}`),
+      "quoted target": await shell('printf x > ".opencode/plugins/x.ts"'),
+      "read: cat": await shell("cat opencode.json"),
+      "read: ls": await shell("ls .opencode/plugins"),
+      "read: git diff": await shell("git diff opencode.json"),
+      "prose mentions the file": await shell('echo "see opencode.json" > notes.md'),
+      "nested config upstream does not load": await shell("echo x > src/opencode.json"),
+      "ordinary write": await shell("printf x > src/a.ts"),
+      "runtime state (control)": await shell(`printf '{}' > ${REL}`),
+    }))
+    expect(rows).toEqual({
+      ...Object.fromEntries(refused.map((key) => [key, P])),
+      "read: cat": "PASS",
+      "read: ls": "PASS",
+      "read: git diff": "PASS",
+      "prose mentions the file": "PASS",
+      "nested config upstream does not load": "PASS",
+      "ordinary write": "PASS",
+      "runtime state (control)": "runtime-mutation",
+    })
+  })
+
+  test("cleanup", () => {
+    rmSync(dir, { recursive: true, force: true })
+    rmSync(xdg, { recursive: true, force: true })
   })
 })

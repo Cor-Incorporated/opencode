@@ -47,6 +47,21 @@
       "action": "provider.use",
       "resource": "google",
       "effect": "allow"
+    },
+    {
+      "action": "plugin.use",
+      "resource": "*/.opencode/plugins/*",
+      "effect": "deny"
+    },
+    {
+      "action": "plugin.use",
+      "resource": "*/.opencode/plugin/*",
+      "effect": "deny"
+    },
+    {
+      "action": "plugin.use",
+      "resource": "{env:OPENCODE_GUARDRAILS_PLUGIN_ALLOW}",
+      "effect": "allow"
     }
   ],
   "share": "disabled",

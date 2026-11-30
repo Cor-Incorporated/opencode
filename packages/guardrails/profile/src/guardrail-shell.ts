@@ -20,16 +20,7 @@ import { commandName, noComments, rawSegments, shellWords, unquoted } from "./gu
  * interpreters, whose quoted code is read as tokens too.
  */
 export function shellReachesRuntime(rt: Runtime, cmd: string, workdir: string) {
-  const expanded = expand(cmd)
-  const code =
-    /(?:^|[\s;&|(])(?:eval|(?:sh|bash|zsh)\s+-c|(?:python3?|ruby|perl|node|bun|deno)\s+(?:-\w*[ce]\b|--eval\b|eval\b))/i.test(
-      prose(expanded),
-    )
-  const text = code ? expanded : prose(expanded)
-  const tokens = text
-    .split(/[\s;&|(){}<>`'",=]+|\$\(/)
-    .map((token) => token.replace(/\\/g, ""))
-    .filter((token) => token !== "" && !token.startsWith("-"))
+  const { text, tokens } = words(cmd)
   const start = path.resolve(rt.input.directory, workdir)
   if (writes(rt, text, start)) return true
   if (tokens.some((token) => rt.hidden(path.resolve(start, token)) || glob(rt, path.resolve(start, token)))) return true
@@ -42,6 +33,59 @@ export function shellReachesRuntime(rt: Runtime, cmd: string, workdir: string) {
   )
 }
 
+/** eval, `sh -c`, and an inline interpreter: whose quoted code is read as tokens, not as prose. */
+const INLINE_CODE =
+  /(?:^|[\s;&|(])(?:eval|(?:sh|bash|zsh)\s+-c|(?:python3?|ruby|perl|node|bun|deno)\s+(?:-\w*[ce]\b|--eval\b|eval\b))/i
+
+/**
+ * Whether `cmd` writes through an output redirection other than `>&N` and `>/dev/null`, in any shape the mutating
+ * pattern of guardrail-patterns does not see (`>>`, a quoted target). The redirect must show in both readings of the
+ * command (see shellReadOnly), so a `>` inside quotes is none and `\'` hides none.
+ */
+function redirects(cmd: string) {
+  const redirect = />(?!\s*(?:&\d|\/dev\/null\b))/
+  const bare = unquoted(cmd).replace(/\d>&\d/g, "")
+  const kept = noComments(cmd)
+    .replace(/["']/g, "")
+    .replace(/\d>&\d/g, "")
+  return redirect.test(bare) && redirect.test(kept)
+}
+
+/** Whether `cmd` writes through a redirection: the plugin-loading surfaces are checked for it too (opencode#411). */
+export function shellRedirects(cmd: string) {
+  return redirects(cmd)
+}
+
+/** `cmd` with its prose set aside (`text`) and its path-like words, quoted code included (`tokens`). */
+function words(cmd: string) {
+  const expanded = expand(cmd)
+  const text = INLINE_CODE.test(prose(expanded)) ? expanded : prose(expanded)
+  const tokens = text
+    .split(/[\s;&|(){}<>`'",=]+|\$\(/)
+    .map((token) => token.replace(/\\/g, ""))
+    .filter((token) => token !== "" && !token.startsWith("-"))
+  return { text, tokens }
+}
+
+/**
+ * The plugin-loading surface a command names (opencode#411), as the reason it is refused; undefined when it names none.
+ * Every path token resolved at the workdir, and — when the command could change directory — at every base the cd
+ * machinery above finds, is handed to `where.planted`. The caller decides what counts as a write (guardrail-access.ts).
+ */
+export function shellNamesSurface(
+  where: Pick<GuardrailContext, "input" | "planted">,
+  cmd: string,
+  workdir: string,
+): string | undefined {
+  const { text, tokens } = words(cmd)
+  const start = path.resolve(where.input.directory, workdir)
+  const named = (base: string) => tokens.map((token) => path.resolve(base, token)).find((file) => where.planted(file))
+  const hit =
+    named(start) ??
+    (moves(text) || changesDirectory(cmd) ? candidates(start, tokens).map(named).find(Boolean) : undefined)
+  return hit ? where.planted(hit) : undefined
+}
+
 /**
  * Read-only only when no segment writes: every segment is a cd or a listed reader, and nothing is redirected.
  * `base` is the directory the shell runs in, for a relative sed `-f` script file; null when that is not known.
@@ -52,16 +96,9 @@ export function shellReadOnly(cmd: string, base: string | null) {
   // a command substitution runs whatever it holds, quoted or not; a read never needs one here (Codex review: the
   // quote state inside `"$(…)"` could not be tracked safely, so the whole command is not a read — ADR-012)
   if (/\$\(|`|\$['"]/.test(cmd)) return false // nor is `$'…'` / `$"…"` quoting (its escapes defeat a quote tracker)
-  // the redirect is looked for where the shell acts on it: outside quotes, paired as the shell pairs them (`\'`
-  // is a literal quote; prose() paired it with a later one and hid `>` behind that span — second read of #409)
-  const bare = unquoted(cmd)
   // a here-document's body is not the shell's code, and a read of the runtime never needs one
-  if (/<</.test(bare.replaceAll("<<<", ""))) return false
-  // the redirect must show in both readings: in `bare` (so a `>` inside quotes is none) and in the text with the
-  // quotes' content kept (so `2> '/dev/null'` is still /dev/null)
-  const kept = noComments(cmd).replace(/["']/g, "")
-  const redirect = />(?!\s*(?:&\d|\/dev\/null\b))/
-  if (redirect.test(bare.replace(/\d>&\d/g, "")) && redirect.test(kept.replace(/\d>&\d/g, ""))) return false
+  if (/<</.test(unquoted(cmd).replaceAll("<<<", ""))) return false
+  if (redirects(cmd)) return false
   // sed is judged on the raw segment (its quoted script intact): prose() would drop `'/review state/p'` and leave
   // the path in the script's place (review of #353 round 3, P2). Segments are cut outside quotes only, and every
   // segment's command is read once, from its own words: the cd that gives up a relative `-f` file's base is the same

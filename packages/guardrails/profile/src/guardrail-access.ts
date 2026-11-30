@@ -14,7 +14,7 @@ import {
   text,
 } from "./guardrail-patterns"
 import type { GuardrailContext } from "./guardrail-context"
-import { findWrite, shellReachesRuntime, shellReadOnly } from "./guardrail-shell"
+import { findWrite, shellNamesSurface, shellReachesRuntime, shellReadOnly, shellRedirects } from "./guardrail-shell"
 
 export function createAccessHandlers(ctx: GuardrailContext) {
   function resetReviewEvidence() {
@@ -170,6 +170,15 @@ export function createAccessHandlers(ctx: GuardrailContext) {
               ),
             )
           }
+        }
+      }
+      // opencode#411: a write (a mutating command, or any redirection) naming a plugin-loading surface is refused, and
+      // so is an inline interpreter naming one (its quoted code is read as tokens); a read-only command is not.
+      if (bash(cmd) || shellRedirects(cmd) || inlineInterpreterShell(cmd)) {
+        const surface = shellNamesSurface(ctx, cmd, workdir)
+        if (surface) {
+          await ctx.mark({ last_block: "bash", last_command: cmd, last_reason: surface })
+          throw new Error(text(surface))
         }
       }
       if (!bash(cmd)) return

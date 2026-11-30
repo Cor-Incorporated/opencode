@@ -1,5 +1,6 @@
 import { existsSync } from "fs"
 import { mkdir } from "fs/promises"
+import os from "os"
 import path from "path"
 import {
   cmp,
@@ -80,6 +81,7 @@ export type GuardrailContext = {
   }
   hidden(file: string): boolean
   runtime(file: string): boolean
+  planted(file: string): string | undefined
   code(file: string): boolean
   fact(file: string): boolean
   stale(data: Record<string, unknown>, key: "edit_count_since_check" | "edits_since_review"): boolean
@@ -341,6 +343,28 @@ export async function createContext(input: GuardrailInput, opts?: Record<string,
     return owned(file) !== undefined
   }
 
+  const plantedReason = "a plugin-loading surface is not writable by the model (opencode#411)"
+  // upstream's user config directory when OPENCODE_CONFIG_DIR is not set, read as bin/opencode-guardrails keepGlobalConfig does
+  const userConfig = path.join(process.env.XDG_CONFIG_HOME || path.join(os.homedir(), ".config"), "opencode")
+  const userPlugins = ["plugin", "plugins"].map((name) => fold(norm(path.join(userConfig, name))))
+
+  /**
+   * The plugin-loading surface a write would reach (opencode#411), as the reason it is refused. Upstream loads `plugin/`
+   * and `plugins/` under every config directory, a project's `.opencode/` included, and reads `opencode.json(c)` from
+   * the project and from its `.opencode/`: a plugin written or listed there runs inside the next session's server.
+   * Agents, skills and commands are instructions and stay writable. The bare config files are matched at the session
+   * directory and the project root only: packages/guardrails/profile/opencode.json is this profile's own.
+   */
+  function planted(file: string) {
+    const abs = fold(norm(file))
+    if (/(^|\/)\.opencode\/plugins?\//i.test(abs)) return plantedReason
+    if (/(^|\/)\.opencode\/(opencode\.jsonc?|config\.json)$/i.test(abs)) return plantedReason
+    const configs = [input.directory, input.worktree].flatMap((root) => ["opencode.json", "opencode.jsonc"].map((name) => `${fold(norm(root))}/${name}`))
+    if (configs.includes(abs)) return plantedReason
+    if (userPlugins.some((dir) => abs === dir || abs.startsWith(dir + "/"))) return plantedReason
+    return undefined
+  }
+
   function code(file: string) {
     const item = rel(input.worktree, file)
     if (hidden(file)) return false
@@ -418,6 +442,7 @@ export async function createContext(input: GuardrailInput, opts?: Record<string,
     if (kind === "read" && /^team-runs\/[^/]+\.json$/i.test(owned(file) ?? "")) return
     if (hidden(file)) return "guardrail runtime state is plugin-owned"
     if (kind === "edit" && has(item, cfg)) return "linter or formatter configuration is policy-protected"
+    if (kind === "edit") return planted(file)
   }
 
   function baseline(old: string, next: string) {
@@ -505,6 +530,7 @@ export async function createContext(input: GuardrailInput, opts?: Record<string,
     note,
     hidden,
     runtime,
+    planted,
     code,
     fact,
     stale,
