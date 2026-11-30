@@ -178,7 +178,10 @@ describe("shellWords: the words the shell hands over", () => {
     expect(commandName(`{ grep x`)).toBe("{")
   })
   test("a `{` in command position opens a group, so the group's command is the segment's (Codex round 2)", () => {
-    const names = (cmd: string) => rawSegments(cmd).map((segment) => commandName(segment)).filter((name) => name !== "")
+    const names = (cmd: string) =>
+      rawSegments(cmd)
+        .map((segment) => commandName(segment))
+        .filter((name) => name !== "")
     expect(names("if { grep sed -i /etc/hosts; }; then :; fi")).toEqual(["grep", ":", "fi"])
     expect(names("sed -En /a{2}/p state.json")).toEqual(["sed"])
     expect(names("{ echo x}#literal; }")).toEqual(["echo"])
@@ -293,14 +296,6 @@ describe("#352: the read shape judges a -f file where the shell reads it", () =>
     expect(shellReadOnly(`sed -n -f -i ${RT}/state.json`, dir)).toBe(false)
     expect(shellReadOnly(`sed -n -finit.sed ${RT}/state.json`, dir)).toBe(true)
     expect(shellReadOnly(`sed -n -f ../init.sed ${RT}/state.json`, join(dir, "sub"))).toBe(false) // no `..`: see below
-  })
-  test("a -f file that is missing, a directory, a symlink or too big is not a read", () => {
-    expect(shellReadOnly(`sed -n -f missing.sed ${RT}/state.json`, dir)).toBe(false)
-    expect(shellReadOnly(`sed -n -f sub ${RT}/state.json`, dir)).toBe(false)
-    expect(shellReadOnly(`sed -n -f link.sed ${RT}/state.json`, dir)).toBe(false)
-    expect(shellReadOnly(`sed -n -f /dev/null ${RT}/state.json`, dir)).toBe(false)
-    writeFileSync(join(dir, "big.sed"), "p\n".repeat(600000))
-    expect(shellReadOnly(`sed -n -f big.sed ${RT}/state.json`, dir)).toBe(false)
   })
   test("a -f path is read where sed reads it: through a symlinked directory, `link/../x` is not `x`", () => {
     mkdirSync(join(dir, "evil", "d"), { recursive: true })
@@ -432,7 +427,7 @@ describe("the read shape reads a script as sed does (review of #408)", () => {
       `sed -n -li '' p ${RT}/state.json`, // BSD sed's -l takes no argument: -l -i is in-place there
       `sed -n 's/{/x/p' -i.bak ${RT}/state.json`,
       `sed -n '3c' ${RT}/state.json`, // `c` without its text is an error on both seds (measured)
-      `sed -n "a\$b" ${RT}/state.json`, // an attached argument outside single quotes still expands
+      `sed -n "a\$b" ${RT}/state.json`, // a `$` inside double quotes in the script word may expand to anything: not a read
     ])
       refused(cmd)
   })

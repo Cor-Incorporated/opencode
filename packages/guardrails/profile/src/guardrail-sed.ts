@@ -157,7 +157,15 @@ function scriptFile(file: string, base: string | null) {
     // opened without following a link and without blocking (a FIFO would block), and its kind is read from the
     // descriptor itself, so the file judged is the file opened; no more than the limit is read, and a file that turns
     // out longer is not a read (Codex reviews of #408, rounds 1 and 2)
-    const fd = fs.openSync(full, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK)
+    // O_NOFOLLOW and O_NONBLOCK are not everywhere (Windows has neither): where O_NOFOLLOW is missing, the last
+    // component's kind is read from the name first, as before the second read (unit (windows) went red on the link)
+    const nofollow = fs.constants.O_NOFOLLOW as number | undefined
+    const nonblock = fs.constants.O_NONBLOCK as number | undefined
+    if (nofollow === undefined) {
+      const named = fs.lstatSync(full)
+      if (named.isSymbolicLink() || !named.isFile()) return null
+    }
+    const fd = fs.openSync(full, fs.constants.O_RDONLY | (nofollow ?? 0) | (nonblock ?? 0))
     try {
       if (!fs.fstatSync(fd).isFile()) return null
       const bytes = Buffer.alloc(limit + 1)
