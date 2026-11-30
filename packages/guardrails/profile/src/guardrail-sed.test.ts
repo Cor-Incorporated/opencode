@@ -91,6 +91,8 @@ describe("#352: bash() names an in-place sed, not a search term (plain mode)", (
     `echo 'sed -i s/a/b/ state.json' > >(bash)`, // a process substitution feeds a shell
     `bash <(printf 'sed -i s/a/b/ state.json')`,
     `man -P 'sed -i s/a/b/ state.json' ls`, // a pager string is not text
+    `sed -n 's/x/sed -i s/a/b/ biome.json/p' notes.txt | bash`, // sed prints code that bash runs
+    `bash <(sed -n 's/x/sed -i s/a/b/ biome.json/p' notes.txt)`,
     `echo 'sed -i' | xargs`, // the quoted text is code for xargs
   ]
   const reads = [
@@ -141,6 +143,7 @@ describe("#352: bash() names an in-place sed, not a search term (plain mode)", (
     `grep sed -i node state.json`,
     `rg sed -n -i f; git status`, // an unrelated later command does not make a search term code
     `echo "sed -i" | grep sed`, // text piped into a reader
+    `cat x | sed -n 's/a/b/p' | bash`, // what sed prints holds no in-place flag
   ]
   test("every write spelling is a write", () => {
     expect(writes.filter((cmd) => !bash(cmd))).toEqual([])

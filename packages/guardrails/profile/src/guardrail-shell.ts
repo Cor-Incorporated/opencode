@@ -77,7 +77,7 @@ export function shellReadOnly(cmd: string, base: string | null) {
     if (name === "find")
       return (
         !findWrite.test(segment) &&
-        !shellWords(raw)!.some((word) => [...word.text].some((c, k) => !word.fromSingle[k] && /[$*?{[]/.test(c)))
+        !(shellWords(raw) ?? []).some((word) => [...word.text].some((c, k) => !word.fromSingle[k] && /[$*?{[]/.test(c)))
       )
     if (name === "sed" || name === "gsed") return sedReadOnly(raw, scriptBase) // gsed is judged the same way
     return readers.test(name)

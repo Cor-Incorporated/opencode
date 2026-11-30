@@ -27,18 +27,17 @@ export function sedInPlace(cmd: string) {
   if (codeMode(cmd)) return conservative(cmd)
   const segments = rawSegments(cmd)
   const names = segments.map((segment) => commandName(segment))
-  // a pipe, or a process substitution (`>(bash)`, `<(printf …)`), hands what a text consumer prints on to a later
-  // command: when that one is not a reader, the text is code for it. A non-reader before the consumers (`man x |
-  // grep sed -i`) runs no text as code
+  // a pipe, or a process substitution (`>(bash)`, `<(printf …)`), hands what a reader or sed prints on to a later
+  // command: when that one is not a reader, the text is code for it (`sed -n 's/x/sed -i …/p' notes | bash`). A
+  // non-reader before the readers (`man x | grep sed -i`) runs no text as code
   const piped = unquoted(cmd).replace(/\|\|/g, "").includes("|")
+  const feedsText = (name: string) => readerish.test(name) || sedWord(name)
   const fed = names.some(
-    (name, at) =>
-      !readerish.test(name) && !sedWord(name) && names.slice(0, at).some((earlier) => textConsumer.test(earlier)),
+    (name, at) => !readerish.test(name) && !sedWord(name) && names.slice(0, at).some((earlier) => feedsText(earlier)),
   )
-  // a process substitution has no textual order (`bash <(printf …)`): a non-reader anywhere with a consumer anywhere
+  // a process substitution has no textual order (`bash <(printf …)`): a non-reader anywhere with a feeder anywhere
   const feeds = /<\(|>\(/.test(unquoted(cmd))
-  const mixes =
-    names.some((name) => !readerish.test(name) && !sedWord(name)) && names.some((name) => textConsumer.test(name))
+  const mixes = names.some((name) => !readerish.test(name) && !sedWord(name)) && names.some((name) => feedsText(name))
   if ((piped && fed) || (feeds && mixes)) return conservative(cmd)
   return segments.some((segment, at) => {
     const words = shellWords(segment)
