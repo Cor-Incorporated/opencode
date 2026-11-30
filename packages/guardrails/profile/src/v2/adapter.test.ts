@@ -1362,6 +1362,8 @@ describe("F9 sed with an in-place flag is a write, wherever the flag sits (OC-N4
   mkdirSync(join(dir, "sub"))
   writeFileSync(join(dir, "sub", "only-there.sed"), "p\n")
   writeFileSync(join(dir, "sub", "writes.sed"), `w .opencode/guardrails/state.json\n`)
+  // Codex review of #408, round 2: the same name as the read script in the session dir, but it writes
+  writeFileSync(join(dir, "sub", "init.sed"), `w .opencode/guardrails/state.json\n`)
   // review of #408: a script line BSD sed cuts in two, and a -f path through a symlinked directory
   writeFileSync(join(dir, "long.sed"), "b" + " ".repeat(2047) + `w .opencode/guardrails/state.json\n`)
   mkdirSync(join(dir, "evil", "d"), { recursive: true })
@@ -1525,10 +1527,19 @@ describe("F9 sed with an in-place flag is a write, wherever the flag sits (OC-N4
       [`sed -n '/^[[:space:]]*reviewed/p' ${RT}/state.json`, "PASS"], // a class that holds no delimiter reads
       [`sed -n '1{/a[/]b/p;}' ${RT}/state.json`, "PASS"],
       [`sed -n -ne p ${RT}/state.json`, "PASS"], // Codex review of #408: clusters read from the left
-      [`sed -En '1,+2p' ${RT}/state.json`, "PASS"],
-      [`sed -En /a{2}/p ${RT}/state.json`, "PASS"], // a brace inside a word
+      [`sed -n -nf init.sed ${RT}/state.json`, "PASS"], // -n -f init.sed (attached and detached)
+      [`sed -n -n -f init.sed ${RT}/state.json`, "PASS"],
+      [`sed -n -e'$p' ${RT}/state.json`, "PASS"], // the attached argument keeps its single quotes, through bash() too
+      [`sed -n -En '1,+2p' ${RT}/state.json`, "PASS"],
+      [`sed -n -En /a{2}/p ${RT}/state.json`, "PASS"], // a brace inside a word
       [`gsed -n 1p ${RT}/state.json`, "PASS"],
+      [`gsed -n '1,~2p' ${RT}/state.json`, "PASS"], // GNU: addr,~step
       [`sed -n '/[[:digit:]/]/p' ${RT}/state.json`, "PASS"],
+      [`sed -n '/[a[:digit:]/]/p' ${RT}/state.json`, "PASS"], // a class is one member anywhere in the expression
+      // a compound read is judged by the same segment judge at both entrances (Codex review of #408, round 2)
+      [`: cd; sed -n -f init.sed ${RT}/state.json`, "PASS"],
+      [`cd . && cat ${RT}/state.json`, "PASS"],
+      [`if { sed -n p ${RT}/state.json; }; then :; fi`, "PASS"], // a brace group: `{` is not the command
     ])
   })
 
@@ -1549,14 +1560,20 @@ describe("F9 sed with an in-place flag is a write, wherever the flag sits (OC-N4
       [`sed -n -e "\$p" ${RT}/state.json`, M], // `$p` would read, but the shell may expand it to any script
       [`sed -n 'p' "my file" ${RT}/state.json`, M], // a path that is not a bare word
       [`sed -n -f writes.sed ${RT}/state.json`, M], // a write command in the script file
-      [`sed -n -f ../writes.sed ../${RT}/state.json`, M, join(dir, "sub")], // judged from the workdir too
+      [`sed -n -f ../writes.sed ../${RT}/state.json`, M, join(dir, "sub")], // `..` in the name: refused before its content
       [`sed -n -f only-there.sed ${RT}/state.json`, M], // not found from the session dir: not a read
       [`sed -n -f sub/writes.sed ${RT}/state.json`, M], // judged from the session dir, by content
       // Codex review of #408: bash() plain mode missed these (real BSD sed rewrote the file). A config path is
-      // protected by bash() alone, so these rows fail without the fix (the runtime rows above are M by the read shape)
+      // protected by bash() alone, so the first two rows fail without the fix; the third is refused by the parent
+      // too (a quoted brace never split): it stays as a guard of the GNU option order
       [`sed -li '' 's/x/y/' ./biome.json`, M], // BSD sed's -l takes no argument: -l -i
       [`/USR/BIN/SED -n -i '' 's/x/y/' ./biome.json`, M], // a case-folding filesystem runs SED as sed
-      [`sed -n 's/{/x/p' -i.bak 's/x/y/' ./biome.json`, M], // GNU sed permutes -i; a brace in a word is no split
+      [`sed -n 's/{/x/p' -i.bak 's/x/y/' ./biome.json`, M], // GNU sed permutes -i; the last word is an input file
+      // Codex review of #408, round 2: an assignment may hold a quoted newline, and bash runs the cd after it, so
+      // sed reads sub/init.sed (which writes); the judge kept the session dir's init.sed (a read) before the fix
+      [`X='one\nfoo\ntwo' cd sub && sed -n -f init.sed ${RT}/state.json`, M],
+      [`sed -n '+2p' ${RT}/state.json`, M], // `+N` is no first address: both seds refuse it (measured)
+      [`if { sed -n -i '' 's/x/y/' ${RT}/state.json; }; then :; fi`, M], // a brace group around the write
       [`cd ${RT} && sed -n -f init.sed state.json`, M], // a cd moves the shell: a relative -f file is not judged
       [`sed -n -f '' p ${RT}/state.json`, M], // an empty -f value
       [`sed -n -f ~/init.sed ${RT}/state.json`, M], // a -f value the shell expands

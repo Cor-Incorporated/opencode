@@ -1,11 +1,12 @@
 import { describe, expect, test } from "bun:test"
+import { execFileSync } from "node:child_process"
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "os"
 import { join } from "path"
 import { bash } from "./guardrail-patterns"
-import { sedReadOnly, sedWord } from "./guardrail-sed"
+import { sedWord } from "./guardrail-sed"
 import { shellReadOnly } from "./guardrail-shell"
-import { commandName, noComments, shellWords } from "./guardrail-shell-words"
+import { commandName, noComments, rawSegments, shellWords } from "./guardrail-shell-words"
 
 // opencode#352 (owner approval 2026-11-29): the sed checks read a command the way the shell hands it to sed.
 // The write check (`bash()`) used to see `sed` and `-i` as text anywhere in a segment, so a search term, a script with
@@ -63,8 +64,11 @@ describe("#352: bash() names an in-place sed, not a search term (plain mode)", (
     // Codex review of #408: real BSD sed rewrote the file behind each of these while bash() saw no write
     `sed -li '' s/a/b/ state.json`, // BSD sed's -l takes no argument: -l -i
     `/usr/bin/SED -n -i '' s/a/b/ state.json`, // a case-folding filesystem runs /USR/BIN/SED as sed
-    `SED -ni s/x/y/ state.json`,
+    `SED -ni '' s/x/y/ state.json`, // in-place on BSD (the empty suffix) and GNU (-n -i) alike
     `sed -n 's/{/x/p' -i '' state.json`, // a brace inside the script word: GNU sed permutes -i
+    // Codex review of #408, round 2: a `{` in command position opens a group, it is not the command's name
+    `if { sed -n -i '' s/a/b/ state.json; }; then :; fi`,
+    `X='one\nfoo\ntwo' sed -n -i '' s/a/b/ state.json`, // an assignment holds a quoted newline
   ]
   const reads = [
     `sed -n p state.json`,
@@ -101,6 +105,11 @@ describe("#352: bash() names an in-place sed, not a search term (plain mode)", (
     `sed -ln p state.json`, // -l ends nothing: BSD reads it as -l -n
     `sed -En /a{2}/p state.json`, // a brace inside a word does not split the segment
     `echo a{b,c}d && sed -n p state.json`,
+    // Codex review of #408, round 2
+    `sed -n -e'$p' state.json`, // the attached argument of -e keeps its single quotes: not a `$` the shell changes
+    `if { grep sed -i state.json; }; then :; fi`, // a brace group: grep is the command, sed its search term
+    `if { sed -n 1p state.json; }; then :; fi`,
+    `printf '%s' x}#literal && sed -n p state.json`, // a `#` right after a brace is not a comment
   ]
   test("every write spelling is a write", () => {
     expect(writes.filter((cmd) => !bash(cmd))).toEqual([])
@@ -163,9 +172,25 @@ describe("shellWords: the words the shell hands over", () => {
     expect(commandName(`: cd`)).toBe(":")
     expect(commandName(`c"d" 'd e'`)).toBe("cd")
   })
+  test("an assignment holds a quoted newline too; a literal quote in a word is part of its name (Codex round 2)", () => {
+    expect(commandName(`X='one\nfoo\ntwo' cd sub`)).toBe("cd") // bash runs cd here: measured
+    expect(commandName(`'p"wd' x`)).toBe(`p"wd`) // command not found for bash: not pwd
+    expect(commandName(`{ grep x`)).toBe("{")
+  })
+  test("a `{` in command position opens a group, so the group's command is the segment's (Codex round 2)", () => {
+    const names = (cmd: string) => rawSegments(cmd).map((segment) => commandName(segment)).filter((name) => name !== "")
+    expect(names("if { grep sed -i /etc/hosts; }; then :; fi")).toEqual(["grep", ":", "fi"])
+    expect(names("sed -En /a{2}/p state.json")).toEqual(["sed"])
+    expect(names("{ echo x}#literal; }")).toEqual(["echo"])
+  })
   test("noComments: a backslash is literal inside single quotes; a comment starts at a line start too", () => {
     expect(noComments(`printf '%s' '\\' # comment`)).toBe(`printf '%s' '\\' `)
     expect(noComments("ls # one\n# two\ncat x # three")).toBe("ls \n\ncat x ")
+  })
+  test("noComments keeps a `#` the shell keeps: after a brace, and after a line continuation (Codex round 2)", () => {
+    expect(noComments(`printf '%s' x}#literal`)).toBe(`printf '%s' x}#literal`)
+    expect(noComments("printf '%s' ab\\\n#cd")).toBe("printf '%s' ab#cd") // bash prints ab#cd: measured
+    expect(noComments("echo x \\\n# a comment")).toBe("echo x ") // a blank before the `#`: a comment
   })
   test("sedWord: the read shape's command word is sed, gsed or a plain path to it (`./sed` is left to the write check)", () => {
     expect([`sed`, `gsed`, `/usr/bin/sed`, `./sed`, `sedx`, `ssed`, ``].map(sedWord)).toEqual([
@@ -190,6 +215,8 @@ describe("#352: the read shape judges a -f file where the shell reads it", () =>
   writeFileSync(join(dir, "writes.sed"), "w /tmp/x\n")
   writeFileSync(join(dir, "sub", "only-there.sed"), "p\n")
   writeFileSync(join(dir, "sub", "writes.sed"), `w ${RT}/state.json\n`)
+  // the same name in two directories, with different content: a cd that the judge misses reads the wrong one
+  writeFileSync(join(dir, "sub", "init.sed"), `w ${RT}/state.json\n`)
   symlinkSync(join(dir, "init.sed"), join(dir, "link.sed"))
   // a directory literally named `~`: the tokenizer does not expand `~`, so without the bare-path rule `-f ~/init.sed`
   // would be judged from here, while sed reads $HOME/init.sed
@@ -219,16 +246,20 @@ describe("#352: the read shape judges a -f file where the shell reads it", () =>
   })
   test("a cd in any spelling moves the shell (review of #408: the regex saw `cd` only as a plain word)", () => {
     mkdirSync(join(dir, "d e"), { recursive: true })
-    writeFileSync(join(dir, "d e", "evil.sed"), `w ${RT}/state.json\n`)
+    writeFileSync(join(dir, "d e", "init.sed"), `w ${RT}/state.json\n`)
+    // each cd lands in a directory whose init.sed writes, while init.sed where the judge would read is a read
     for (const cmd of [
       `c\\d sub && sed -n -f init.sed ${RT}/state.json`,
       `c'd' sub && sed -n -f init.sed ${RT}/state.json`,
-      `c"d" 'd e' && sed -n -f evil.sed ${RT}/state.json`, // the shell runs cd with the quoted name
+      `c"d" 'd e' && sed -n -f init.sed ${RT}/state.json`, // the shell runs cd with the quoted name
       `builtin cd sub && sed -n -f init.sed ${RT}/state.json`,
       `X=1 cd sub && sed -n -f init.sed ${RT}/state.json`,
       `pu\\shd sub && sed -n -f init.sed ${RT}/state.json`,
       `pop'd' sub && sed -n -f init.sed ${RT}/state.json`,
       `if cd sub; then sed -n -f init.sed ${RT}/state.json; fi`,
+      // Codex review of #408, round 2: an assignment may hold a quoted newline; bash runs the cd after it (measured)
+      `X='one\nfoo\ntwo' cd sub && sed -n -f init.sed ${RT}/state.json`,
+      `{ cd sub; } && sed -n -f init.sed ${RT}/state.json`, // a brace group runs in this shell
     ])
       expect(shellReadOnly(cmd, dir)).toBe(false)
     // the word cd inside an argument is not a command
@@ -236,8 +267,22 @@ describe("#352: the read shape judges a -f file where the shell reads it", () =>
     expect(shellReadOnly(`: cd; sed -n -f init.sed ${RT}/state.json`, dir)).toBe(true) // `:` takes cd as its argument
     expect(shellReadOnly(`cat cd && sed -n -f init.sed ${RT}/state.json`, dir)).toBe(true)
     expect(shellReadOnly(`echo cd && sed -n -f init.sed ${RT}/state.json`, dir)).toBe(false) // echo is not a reader
-    // the same directory, the same file name: the base is given up because of the cd, and the control reads
+    // the control: the same file name, read where the shell stands
+    expect(shellReadOnly(`cat x && sed -n -f init.sed ${RT}/state.json`, dir)).toBe(true)
     expect(shellReadOnly(`c"d" 'd e' && sed -n -f ${abs}/init.sed ${RT}/state.json`, dir)).toBe(true)
+  })
+  test("a -f file that is missing, a directory, a symlink, a device or too big is not a read", () => {
+    expect(shellReadOnly(`sed -n -f missing.sed ${RT}/state.json`, dir)).toBe(false)
+    expect(shellReadOnly(`sed -n -f sub ${RT}/state.json`, dir)).toBe(false)
+    expect(shellReadOnly(`sed -n -f link.sed ${RT}/state.json`, dir)).toBe(false)
+    expect(shellReadOnly(`sed -n -f /dev/null ${RT}/state.json`, dir)).toBe(false)
+    writeFileSync(join(dir, "big.sed"), "p\n".repeat(600000))
+    expect(shellReadOnly(`sed -n -f big.sed ${RT}/state.json`, dir)).toBe(false)
+    // a FIFO: real sed blocks on the open (measured: still blocked after 3 s); the judge answers at once and refuses
+    if (process.platform !== "win32") {
+      execFileSync("mkfifo", [join(dir, "pipe.sed")])
+      expect(shellReadOnly(`sed -n -f pipe.sed ${RT}/state.json`, dir)).toBe(false)
+    }
   })
   test("a -f value the shell would change is not a read (even where the unexpanded name exists)", () => {
     expect(shellReadOnly(`sed -n -f ~/init.sed ${RT}/state.json`, dir)).toBe(false)
@@ -275,6 +320,7 @@ describe("#352: the read shape judges a -f file where the shell reads it", () =>
 describe("the read shape reads a script as sed does (review of #408)", () => {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), "guardrails-sed-script-")))
   const RT = ".opencode/guardrails"
+  writeFileSync(join(dir, "init.sed"), "p\n")
   const refused = (cmd: string) => expect(shellReadOnly(cmd, dir)).toBe(false)
   const read = (cmd: string) => expect(shellReadOnly(cmd, dir)).toBe(true)
 
@@ -330,9 +376,44 @@ describe("the read shape reads a script as sed does (review of #408)", () => {
     refused(`sed -n '/a[/p' ${RT}/state.json`)
     refused(`sed -n '/a[/]/p; w x' ${RT}/state.json`)
     read(`sed -n p ${RT}/state.json # -i is an option`)
-    // the attached argument keeps its single quotes; shellReadOnly refuses `$'` before the read shape sees it
-    expect(sedReadOnly(`sed -n -e'$p' ${RT}/state.json`, null)).toBe(true)
-    expect(sedReadOnly(`sed -n -e"$p" ${RT}/state.json`, null)).toBe(false)
+    // the attached argument keeps its single quotes, through both judges: bash() saw a `$` in the word and called it
+    // a write (Codex review of #408, round 2; real BSD and GNU sed print the last line: measured)
+    read(`sed -n -e'$p' ${RT}/state.json`)
+    refused(`sed -n -e"$p" ${RT}/state.json`) // `$p` inside double quotes may expand to any script
+    read(`sed -n -ne p ${RT}/state.json`)
+    read(`sed -n -nfinit.sed ${RT}/state.json`) // -n -f init.sed
+    read(`sed -n -n -f init.sed ${RT}/state.json`)
+  })
+
+  test("a bracket expression ends at its own `]`: a class, a collating symbol or an equivalence class is one member", () => {
+    for (const cmd of [
+      `sed -n '/[a[:digit:]/]/p' ${RT}/state.json`, // measured: prints on BSD and GNU sed (Codex review, round 2)
+      `sed -n '/[[:alpha:][:digit:]/]/p' ${RT}/state.json`,
+      `sed -n '/[]a[:digit:]/]/p' ${RT}/state.json`,
+      `sed -n '/[[.a.]/]/p' ${RT}/state.json`,
+      `sed -n '/[[=a=]/]/p' ${RT}/state.json`,
+    ])
+      read(cmd)
+    // the class is one member and `w` after it is a command (measured: both seds wrote the canary)
+    refused(`sed -n '/[a[:digit:]/]/w x' ${RT}/state.json`)
+    refused(`sed -n '/[[:foo:]/]/w x' ${RT}/state.json`) // an unknown class: both seds stop with an error
+  })
+
+  test("GNU's addresses: `first~step` and `addr,~step` read; `+N` and `~N` are no first address", () => {
+    read(`gsed -n '1,~2p' ${RT}/state.json`) // GNU prints the first two lines (measured); BSD refuses it at run time
+    read(`gsed -n '1~2p' ${RT}/state.json`)
+    read(`sed -n '1,+2p' ${RT}/state.json`)
+    // measured: both seds refuse these (`invalid usage of +N`), so nothing runs; they are not reads either
+    refused(`sed -n '+2p' ${RT}/state.json`)
+    refused(`sed -n '~2p' ${RT}/state.json`)
+  })
+
+  test("a `{` in command position opens a group: the group's command is judged, not the brace (Codex round 2)", () => {
+    read(`if { sed -n 1p ${RT}/state.json; }; then :; fi`)
+    read(`if { grep sed -i ${RT}/state.json; }; then :; fi`) // measured: bash runs grep, exit 0
+    read(`while { cat ${RT}/state.json; } | head -n 1; do :; done`)
+    refused(`if { sed -n -i '' s/a/b/ ${RT}/state.json; }; then :; fi`)
+    refused(`if { echo x > ${RT}/state.json; }; then :; fi`)
   })
 
   test("the over-blocks of the first version are reads: literals, classes, clusters from the left, gsed, GNU addresses", () => {
@@ -350,7 +431,7 @@ describe("the read shape reads a script as sed does (review of #408)", () => {
     for (const cmd of [
       `sed -n -li '' p ${RT}/state.json`, // BSD sed's -l takes no argument: -l -i is in-place there
       `sed -n 's/{/x/p' -i.bak ${RT}/state.json`,
-      `sed -n '3c' ${RT}/state.json`, // not an address
+      `sed -n '3c' ${RT}/state.json`, // `c` without its text is an error on both seds (measured)
       `sed -n "a\$b" ${RT}/state.json`, // an attached argument outside single quotes still expands
     ])
       refused(cmd)

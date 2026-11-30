@@ -5,15 +5,16 @@
  */
 
 /**
- * The command's segments, cut at unquoted `;`, `|`, `&`, `(`, `)`, newline, a `{` or `}` that stands as a word of its
- * own (a brace group: `x; { y; }`; a brace inside a word, as in `sed -En /a{2}/p` or `${x}`, is part of that word —
- * review of #408), and the then / else / elif / do words. A keyword cuts only where a command can start (right
- * after such a cut), never inside a command's arguments: `sed -n else -i p` keeps its flag (review of #408). A keyword
- * inside quotes does not cut (`sed -n '/do work/p'` is one segment). A `#` outside quotes, after a blank or a
- * separator, or at the start of a line, runs to the end of the line and its quotes mean nothing (Codex reviews of
- * #353 round 3: `# '` swallowed the next line; of #408: a CR, a form feed or a non-breaking space is not a blank for
- * the shell, so `:\r#` is a word and what follows is not a comment). Command substitutions are not tracked here:
- * shellReadOnly refuses any command that holds one.
+ * The command's segments, cut at unquoted `;`, `|`, `&`, `(`, `)`, newline, a `{` in command position and a `}` that
+ * stands as a word of its own (a brace group: `x; { y; }`, `if { y; }; then …`; a brace inside a word, as in
+ * `sed -En /a{2}/p` or `${x}`, is part of that word — review of #408), and the then / else / elif / do words. A
+ * keyword cuts only where a command can start (right after such a cut), never inside a command's arguments: `sed -n
+ * else -i p` keeps its flag (review of #408). A keyword inside quotes does not cut (`sed -n '/do work/p'` is one
+ * segment). A `#` outside quotes, after a blank, an operator or the start of a line, runs to the end of the line and
+ * its quotes mean nothing; a brace is neither, so `x}#literal` keeps its `#` (Codex reviews of #353 round 3: `# '`
+ * swallowed the next line; of #408: a CR, a form feed or a non-breaking space is not a blank for the shell, so
+ * `:\r#` is a word and what follows is not a comment). Command substitutions are not tracked here: shellReadOnly
+ * refuses any command that holds one.
  */
 export function rawSegments(cmd: string) {
   const out: string[] = []
@@ -40,11 +41,11 @@ export function rawSegments(cmd: string) {
     } else if (quote === '"') {
       if (ch === '"') quote = ""
       cur += ch
-    } else if (ch === "#" && !wasEscaped && /(?:^|[ \t;|&(){}\n])$/.test(cur)) {
+    } else if (ch === "#" && !wasEscaped && /(?:^|[ \t;|&()\n])$/.test(cur)) {
       // a comment runs to the end of the line and its quotes mean nothing (Codex review: `# '` swallowed the next line)
       while (i + 1 < cmd.length && cmd[i + 1] !== "\n") i++
     } else if (/[;|&()\n]/.test(ch)) cut()
-    else if (ch === "{" && cur.trim() === "") cut()
+    else if (ch === "{" && startsCommand(cur)) cut()
     else if (ch === "}" && cur.trim() === "" && !/[\w$]/.test(cmd[i + 1] ?? "")) cut()
     else if (cur.trim() === "" && /^(?:then|else|elif|do)\b/.test(cmd.slice(i))) {
       cut()
@@ -59,9 +60,18 @@ export function rawSegments(cmd: string) {
 }
 
 /**
+ * True when the segment read so far holds nothing a command is made of: only blanks, operators and the reserved words
+ * after which one starts (`if {`, `then {`, `do {`, `! {`). A `{` there opens a brace group (Codex review of #408,
+ * round 2: `if { grep sed -i /etc/hosts; }` was read as a command named `{`); elsewhere it is part of a word.
+ */
+function startsCommand(cur: string) {
+  return cur.replace(/[\s;&|(){}]|(?<![\w$])(?:if|then|else|elif|while|until|do|time|!)(?![\w$])/g, "") === ""
+}
+
+/**
  * A `#` outside quotes, at the start of a word or of a line, runs to the end of the line and the shell never sees
  * it (#352 item 8): the checks judge the command without it. Quotes pair left to right; a backslash is an escape
- * outside single quotes only; an escaped `#` (\#) is part of the word.
+ * outside single quotes only; an escaped `#` (\#) is part of the word, and so is a `#` right after a brace.
  */
 export function noComments(cmd: string) {
   return scan(cmd)
@@ -80,8 +90,7 @@ function scan(cmd: string) {
       if (ch === "'") quote = ""
       cur += ch
     } else if (ch === "\\" && cmd[i + 1] === "\n") {
-      i++
-      cur += " "
+      i++ // a line continuation vanishes before the shell reads the word: `ab\<newline>#cd` is the word `ab#cd`
       escaped = wasEscaped
     } else if (ch === "\\") {
       cur += ch + (cmd[++i] ?? "")
@@ -89,7 +98,7 @@ function scan(cmd: string) {
     } else if (quote === '"') {
       if (ch === '"') quote = ""
       cur += ch
-    } else if (ch === "#" && !wasEscaped && /(?:^|[ \t;|&(){}\n])$/.test(cur)) {
+    } else if (ch === "#" && !wasEscaped && /(?:^|[ \t;|&()\n])$/.test(cur)) {
       while (i + 1 < cmd.length && cmd[i + 1] !== "\n") i++
     } else {
       if (ch === "'" || ch === '"') quote = ch
@@ -171,22 +180,20 @@ export function shellWords(segment: string) {
 
 /**
  * The command a segment runs: leading assignments and wrappers are skipped, as the shell does (`FOO=1 builtin \cd`
- * runs cd). The words are the shell's (`X='two words' pwd` runs pwd); when they do not divide (an open quote), the
- * text is read as before.
+ * runs cd). The words are the shell's (`X='two words' pwd` runs pwd, and so does `X='one<newline>two' pwd`: bash
+ * runs the command after an assignment whatever the assignment holds — Codex review of #408, round 2); when they do
+ * not divide (an open quote), the text is read as before.
  */
 export function commandName(segment: string) {
   // an assignment word (`X=1`, `X='two words'`) and the wrappers are not the command
-  const skip = /^(?:[A-Za-z_]\w*=.*|builtin|command|sudo|env|exec|nohup|time|export|if|while|until|!)$/
+  const skip = /^(?:[A-Za-z_]\w*=[\s\S]*|builtin|command|sudo|env|exec|nohup|time|export|if|while|until|!)$/
   const words = shellWords(segment)
-  const word =
-    (
-      words ??
-      segment
+  const names = words
+    ? words.map((word) => word.text) // quote removal is done: a literal quote in a word is part of its name
+    : segment
         .trim()
         .split(/[ \t]+/)
-        .map((text) => ({ text }))
-    )
-      .map((w) => w.text.replace(/['"\\]/g, ""))
-      .find((w) => w !== "" && !skip.test(w)) ?? ""
+        .map((text) => text.replace(/['"\\]/g, ""))
+  const word = names.find((name) => name !== "" && !skip.test(name)) ?? ""
   return word.split("/").pop()!.toLowerCase()
 }

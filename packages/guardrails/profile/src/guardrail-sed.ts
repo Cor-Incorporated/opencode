@@ -1,6 +1,6 @@
 import fs from "node:fs"
 import path from "path"
-import { commandName, noComments, rawSegments, shellWords } from "./guardrail-shell-words"
+import { commandName, noComments, rawSegments, shellWords, type Word } from "./guardrail-shell-words"
 
 /**
  * The two sed judges of the runtime guard (opencode#351, #353, #352). `sedInPlace` feeds `bash()`: is this command an
@@ -33,7 +33,7 @@ export function sedInPlace(cmd: string) {
     // any path that ends in sed runs sed (`./sed` too), in any letter case on a filesystem that folds it
     // (Codex review of #408: /USR/BIN/SED -i wrote the file); the read shape's command word is stricter (sedWord)
     return words.some(
-      (word, i) => /(?:^|.*\/)g?sed$/i.test(word.text) && words.slice(i + 1).some((w) => sedInPlaceFlag(w.text)),
+      (word, i) => /(?:^|.*\/)g?sed$/i.test(word.text) && words.slice(i + 1).some((w) => sedInPlaceFlag(w)),
     )
   })
 }
@@ -49,20 +49,22 @@ function codeMode(cmd: string) {
 
 /**
  * An in-place flag word as getopt reads it: `-i`, `-I`, `-i.bak`, `-ni`, or `--i…` (`--i` is GNU getopt_long's
- * unambiguous prefix of --in-place). A letter that takes an argument (`-e`, `-f`) ends the cluster, so
- * `-finit.sed` is a script file (#352 item 4). `-l` does not: GNU sed's `-l` takes a line length, BSD sed's
- * takes nothing, so `-li` is `-l -i` there (Codex review of #408: real BSD sed rewrote the file behind
- * `sed -li '' s/a/b/ f` while the walk stopped at `l`). A word the shell still changes (`-$X`, `-?`: an
- * expansion or a glob may name -i) is not judged: a write.
+ * unambiguous prefix of --in-place). The cluster is read from the left: a letter that takes an argument (`-e`, `-f`)
+ * ends it, so `-finit.sed` is a script file (#352 item 4) and `-e'$p'` is a script and not a flag holding a `$`
+ * (Codex review of #408, round 2). `-l` does not end it: GNU sed's `-l` takes a line length, BSD sed's takes
+ * nothing, so `-li` is `-l -i` there (Codex review of #408: real BSD sed rewrote the file behind `sed -li '' s/a/b/
+ * f` while the walk stopped at `l`). An expansion or a glob the shell still changes (`-$X`, `-?`, `-n$i`) may name
+ * -i: a write. A `$` inside single quotes is a literal.
  */
-function sedInPlaceFlag(text: string) {
-  if (!text.startsWith("-")) return false
+function sedInPlaceFlag(word: Word) {
+  const { text, fromSingle } = word
   if (text.startsWith("--")) return /^--i/.test(text)
-  if (/[$`*?[\]{}]/.test(text)) return true
-  if (!/^-[a-zA-Z]/.test(text)) return false
-  for (const c of text.slice(1)) {
+  if (!text.startsWith("-")) return false
+  for (let k = 1; k < text.length; k++) {
+    const c = text[k]
     if (c === "i" || c === "I") return true
     if (c === "e" || c === "f") return false
+    if (!fromSingle[k] && /[$`*?[\]{}]/.test(c)) return true
     if (!/[a-zA-Z]/.test(c)) return false
   }
   return false
@@ -150,21 +152,22 @@ export function sedReadOnly(segment: string, base: string | null) {
 function scriptFile(file: string, base: string | null) {
   const full = path.isAbsolute(file) ? file : base === null ? null : path.resolve(base, file)
   if (full === null) return null
-  // the kind is checked before a byte is read (a FIFO would block, a device has no end), and no more than the
-  // limit is read from the same descriptor (Codex review of #408)
+  const limit = 1 << 20
   try {
-    const stats = fs.lstatSync(full)
-    if (stats.isSymbolicLink() || !stats.isFile() || stats.size > 1 << 20) return null
-    const fd = fs.openSync(full, "r")
+    // opened without following a link and without blocking (a FIFO would block), and its kind is read from the
+    // descriptor itself, so the file judged is the file opened; no more than the limit is read, and a file that turns
+    // out longer is not a read (Codex reviews of #408, rounds 1 and 2)
+    const fd = fs.openSync(full, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK)
     try {
-      const bytes = Buffer.alloc(1 << 20)
+      if (!fs.fstatSync(fd).isFile()) return null
+      const bytes = Buffer.alloc(limit + 1)
       let read = 0
       while (read < bytes.length) {
         const n = fs.readSync(fd, bytes, read, bytes.length - read, read)
         if (n === 0) break
         read += n
       }
-      return bytes.toString("utf8", 0, read)
+      return read > limit ? null : bytes.toString("utf8", 0, read)
     } finally {
       fs.closeSync(fd)
     }
@@ -225,25 +228,26 @@ function lineReads(line: string) {
 
 /**
  * The rest of the line after an optional address (`12`, `$`, `/regex/` with `I` / `M` flags) and an optional second
- * one after `,` (an address), `+` (GNU: addr,+N) or `~` (GNU: first~step, which BSD sed refuses); null when a
- * `/regex/` does not close on the line. What follows an address and is none of these is left for the command:
+ * one after `,` (an address, GNU's `addr,+N` and `addr,~step`) or `~` (GNU's `first~step`, which BSD sed refuses);
+ * null when a `/regex/` does not close on the line. `+N` and `~N` are no first address: BSD and GNU sed refuse
+ * `+2p` (Codex review of #408, round 2). What follows an address and is none of these is left for the command:
  * GNU's `1,+2p` is a read (the first version refused it; Codex review of #408) and `3c` is not an address.
  */
 function address(rest: string) {
   const first = afterAddress(rest)
-  if (first === null) return null
-  const second = /^[ \t]*,[ \t]*(?=\d|\$|\/|[+~][ \t]*\d)|^[ \t]*~[ \t]*(?=\d)/.exec(first)
+  const second = first !== rest && /^[ \t]*(?:,[ \t]*(?=[+~]?\d|\$|\/)|~[ \t]*(?=\d))/.exec(first)
   if (!second) return first
-  const after = afterAddress(first.slice(second[0].length))
-  return after === null ? null : after.replace(/^[ \t]+/, "")
+  const tail = afterAddress(first.slice(second[0].length), true)
+  return tail === null ? null : tail.replace(/^[ \t]+/, "")
 }
 
-function afterAddress(text: string) {
+/** The text after a first address, or after the `,` / `~` of a second one (which may also be `+N` or `~N`). */
+function afterAddress(text: string, second = false) {
   if (text.startsWith("/")) {
     const end = regexEnd(text, 0, "/")
     return end === -1 ? null : text.slice(end).replace(/^[IM]+/, "")
   }
-  return text.replace(/^(?:\+?\d+|\$)/, "")
+  return text.replace(second ? /^(?:[+~]?\d+|\$)/ : /^(?:\d+|\$)/, "")
 }
 
 /** The rest of the line after `s/…/…/[flags]` or `y/…/…/` with any delimiter; null when a part does not close. */
@@ -260,9 +264,10 @@ function substitution(rest: string, c: string) {
 
 /**
  * The index just past the delimiter that closes the part opening at `text[i]`: `\x` is an escape, and a `[…]`
- * bracket expression may hold the delimiter. A class never reaches further than the first `]` that does not open it,
- * which is how GNU sed reads it; whatever BSD sed reads into a class beyond that is not a command for the judge
- * either. -1 when the part does not close on this line.
+ * bracket expression may hold the delimiter. Its end is the `]` that closes it (classEnd), so a delimiter inside
+ * one does not end the part, and nothing after an unclosed `[` is taken for a command (real BSD and GNU sed wrote
+ * the file behind `/a[/:/]/w file` and `s/a[/]x/b/w file` while a `/`-only scanner saw a label). -1 when the part
+ * does not close on this line.
  */
 function regexEnd(text: string, i: number, d: string) {
   for (let j = i + 1; j < text.length; j++) {
@@ -270,19 +275,29 @@ function regexEnd(text: string, i: number, d: string) {
     if (c === "\\") j++
     else if (c === d) return j + 1
     else if (c === "[") {
-      j += text[j + 1] === "^" ? 2 : 1
-      // a character class `[:name:]` is one unit inside the expression: its `]` does not close the expression
-      if (text[j] === "[" && text[j + 1] === ":") {
-        const close = text.indexOf(":]", j + 2)
-        if (close === -1) return -1
-        j = close + 1
-      }
-      if (text[j] === "]") j++
-      while (j < text.length && text[j] !== "]") j++
-      if (text[j] !== "]") return -1
+      j = classEnd(text, j)
+      if (j === -1) return -1
     }
   }
   return -1
+}
+
+/**
+ * The index of the `]` that closes the bracket expression opening at `text[i]`; -1 when it does not close on the
+ * line. A `]` right after `[` or `[^` is a member, and a character class `[:name:]`, a collating symbol `.x.` and
+ * an equivalence class `=x=` are one member wherever they stand in the expression (how BSD and GNU sed read them;
+ * measured: `/[a[:digit:]/]/p` prints on both, Codex review of #408, round 2). A `[` that opens none of them is a
+ * member. The first version knew a class only right after the outer `[` and refused `[a[:digit:]/]`.
+ */
+function classEnd(text: string, i: number) {
+  let j = i + (text[i + 1] === "^" ? 2 : 1)
+  if (text[j] === "]") j++
+  while (j < text.length && text[j] !== "]") {
+    const mark = text[j] === "[" ? text[j + 1] : ""
+    const close = /[:.=]/.test(mark) ? text.indexOf(mark + "]", j + 2) : -1
+    j = close === -1 ? j + 1 : close + 2
+  }
+  return j < text.length ? j : -1
 }
 
 /**
@@ -298,8 +313,7 @@ function literalEnd(text: string, i: number, d: string) {
 }
 
 /**
- * The words the shell hands to the command, for the parts quoting can hide: `\-i`
-, `-\i`, `\sed`, `s\ed` (a backslash
+ * The words the shell hands to the command, for the parts quoting can hide: `\-i`, `-\i`, `\sed`, `s\ed` (a backslash
  * outside quotes escapes the next character and vanishes) and `$'-i'` / `$'\x2di'` (ANSI-C quoting, decoded by bash
  * before the command runs). Single-quoted text is kept as written. opencode#353 acceptance P1-1 / P1-2: real BSD sed
  * rewrote state.json through each of these while the check saw no `-i` or no `sed`.

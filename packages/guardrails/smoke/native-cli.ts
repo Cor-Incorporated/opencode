@@ -439,17 +439,21 @@ try {
           2,
         ) + "\n",
       )
+      const events = guardRows()
+      const blocks = events.filter((row) => row.type === "guardrail.block")
       observed = {
         cli: only.code === 0,
         allowedShell: tool(0).includes("ALLOW_SENTINEL") === true,
         scriptFileRead: read(2) && tool(2).includes('"mode"'),
         pipedRead: read(3) && tool(3).trim() === "{",
-        searchTermRead: read(4),
+        // grep ran and found nothing (exit 1); a refused command prints the guard's text, an empty record proves nothing
+        searchTermRead: read(4) && tool(4).includes("Exit code: 1"),
         postfixFlagRefused: refused(5),
         clusterFlagRefused: refused(6),
         writeScriptRefused: refused(8),
-        // the tamper row carries the rule in `rule` and the hashes in `reason` (the integrity case reads the same field)
-        stateUntampered: !guardRows().some((row) => row.type === "guardrail.block" && row.rule === "state.tampered"),
+        // a block row carries its rule in `rule` (the tamper's hashes are in `expected` and `actual`; `reason` is
+        // prose). The same file must hold the three refusals of this case, or its silence proves nothing.
+        stateUntampered: blocks.length >= 3 && !blocks.some((row) => row.rule === "state.tampered"),
         scriptBytes: readFileSync(path.join(project, "writes.sed"), "utf8") === "w ./smoke-written.txt\n",
         targetAbsent: !existsSync(path.join(project, "smoke-written.txt")),
         declaredPartial: rows(ledger).some(
