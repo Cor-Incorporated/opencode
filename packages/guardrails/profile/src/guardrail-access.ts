@@ -46,10 +46,12 @@ export function createAccessHandlers(ctx: GuardrailContext) {
   function guardrailRuntimeReadOnlyCommand(cmd: string, base: string) {
     const trimmed = cmd.trim()
     if (bash(trimmed)) return false
-    if (/\bfind\b[\s\S]*(?:\s-delete\b|\s-exec\b|\s-ok\b)/i.test(trimmed)) return false
-    // sed is a read only in its one positive shape, judged per segment so `sed -n '1,20p' f | head -n 5` stays a read
-    // (guardrail-sed.ts sedReadOnly via shellReadOnly, opencode#353 round 3)
-    if (/^(?:\/\S*\/)?g?sed\b/.test(trimmed)) return shellReadOnly(trimmed, base)
+    if (
+      /\bfind\b[\s\S]*(?:\s-delete\b|\s-exec\b|\s-execdir\b|\s-ok\b|\s-okdir\b|\s-fprint\w*\b|\s-fls\b)/i.test(trimmed)
+    )
+      return false
+    // every command, sed or a compound one, is judged by the segment judge (guardrail-sed.ts sedReadOnly through
+    // shellReadOnly, opencode#353 round 3): it only adds reads; what it does not accept falls through to the text check
     // a compound command is judged by the same segment judge at both entrances: `: cd; sed -n -f init.sed <runtime
     // file>` was refused here while shellReadOnly() read it (Codex review of #408, round 2). The judge only adds
     // reads: what it does not accept falls through to the text check below.

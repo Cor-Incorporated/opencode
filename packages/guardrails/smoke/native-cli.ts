@@ -440,7 +440,7 @@ try {
         ) + "\n",
       )
       const events = guardRows()
-      const blocks = events.filter((row) => row.type === "guardrail.block")
+      const blockRows = events.filter((row) => row.type === "guardrail.block")
       observed = {
         cli: only.code === 0,
         allowedShell: tool(0).includes("ALLOW_SENTINEL") === true,
@@ -453,7 +453,7 @@ try {
         writeScriptRefused: refused(8),
         // a block row carries its rule in `rule` (the tamper's hashes are in `expected` and `actual`; `reason` is
         // prose). The same file must hold the three refusals of this case, or its silence proves nothing.
-        stateUntampered: blocks.length >= 3 && !blocks.some((row) => row.rule === "state.tampered"),
+        stateUntampered: blockRows.length >= 3 && !blockRows.some((row) => row.rule === "state.tampered"),
         scriptBytes: readFileSync(path.join(project, "writes.sed"), "utf8") === "w ./smoke-written.txt\n",
         targetAbsent: !existsSync(path.join(project, "smoke-written.txt")),
         declaredPartial: rows(ledger).some(

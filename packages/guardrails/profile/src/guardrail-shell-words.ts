@@ -77,8 +77,17 @@ export function noComments(cmd: string) {
   return scan(cmd)
 }
 
+/**
+ * The operators and bare words of a command, quotes paired as the shell pairs them (`\'` is a literal quote, not
+ * the start of a quoted span) and the text inside quotes left out: a `>` that is still there is one the shell acts
+ * on. Comments are kept (a `>` in one refuses, which only over-blocks).
+ */
+export function unquoted(cmd: string) {
+  return scan(cmd, false)
+}
+
 /** The same scanner as rawSegments, with the separators kept: the command as the shell reads it, comments dropped. */
-function scan(cmd: string) {
+function scan(cmd: string, quoted = true) {
   let cur = ""
   let quote = ""
   let escaped: boolean = false
@@ -87,22 +96,26 @@ function scan(cmd: string) {
     const wasEscaped: boolean = escaped
     escaped = false
     if (quote === "'") {
-      if (ch === "'") quote = ""
-      cur += ch
+      if (ch === "'") {
+        quote = ""
+        cur += quoted ? ch : " " // a quoted span is left out; a blank stands in its place
+      } else if (quoted) cur += ch
     } else if (ch === "\\" && cmd[i + 1] === "\n") {
       i++ // a line continuation vanishes before the shell reads the word: `ab\<newline>#cd` is the word `ab#cd`
       escaped = wasEscaped
     } else if (ch === "\\") {
-      cur += ch + (cmd[++i] ?? "")
+      cur += (quoted ? ch : "") + (cmd[++i] ?? "")
       escaped = true
     } else if (quote === '"') {
-      if (ch === '"') quote = ""
-      cur += ch
-    } else if (ch === "#" && !wasEscaped && /(?:^|[ \t;|&()\n])$/.test(cur)) {
+      if (ch === '"') {
+        quote = ""
+        cur += quoted ? ch : " "
+      } else if (quoted) cur += ch
+    } else if (quoted && ch === "#" && !wasEscaped && /(?:^|[ \t;|&()\n])$/.test(cur)) {
       while (i + 1 < cmd.length && cmd[i + 1] !== "\n") i++
     } else {
       if (ch === "'" || ch === '"') quote = ch
-      cur += ch
+      if (quoted || (ch !== "'" && ch !== '"')) cur += ch
     }
   }
   return cur

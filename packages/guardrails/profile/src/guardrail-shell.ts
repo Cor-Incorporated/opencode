@@ -3,7 +3,7 @@ import path from "path"
 import type { GuardrailContext } from "./guardrail-context"
 import { bash } from "./guardrail-patterns"
 import { sedReadOnly } from "./guardrail-sed"
-import { commandName, rawSegments } from "./guardrail-shell-words"
+import { commandName, rawSegments, shellWords, unquoted } from "./guardrail-shell-words"
 
 /**
  * Additive shell checks for the plugin-owned runtime (opencode#349). guardrail-access.ts keeps the workdir and text
@@ -52,8 +52,9 @@ export function shellReadOnly(cmd: string, base: string | null) {
   // a command substitution runs whatever it holds, quoted or not; a read never needs one here (Codex review: the
   // quote state inside `"$(…)"` could not be tracked safely, so the whole command is not a read — ADR-012)
   if (/\$\(|`|\$['"]/.test(cmd)) return false // nor is `$'…'` / `$"…"` quoting (its escapes defeat a quote tracker)
-  const text = prose(cmd)
-  if (/>(?!\s*(?:&\d|\/dev\/null\b))/.test(text.replace(/\d>&\d/g, ""))) return false
+  // the redirect is looked for where the shell acts on it: outside quotes, paired as the shell pairs them (`\'`
+  // is a literal quote; prose() paired it with a later one and hid `>` behind that span — second read of #409)
+  if (/>(?!\s*(?:&\d|\/dev\/null\b))/.test(unquoted(cmd).replace(/\d>&\d/g, ""))) return false
   // sed is judged on the raw segment (its quoted script intact): prose() would drop `'/review state/p'` and leave
   // the path in the script's place (review of #353 round 3, P2). Segments are cut outside quotes only, and every
   // segment's command is read once, from its own words: the cd that gives up a relative `-f` file's base is the same
@@ -63,8 +64,10 @@ export function shellReadOnly(cmd: string, base: string | null) {
   const segments = rawSegments(cmd).map((raw) => ({ raw, name: commandName(raw) }))
   const scriptBase = segments.some(({ name }) => directoryChangers.test(name)) ? null : base
   return segments.every(({ raw, name }) => {
-    const segment = prose(raw)
-    if (name === "find") return !/\s-(?:delete|exec|execdir|ok|okdir|fprint\w*)\b/.test(segment)
+    // find's primaries are read from its words (`'-delete'` is the primary): -fls writes a listing to its file
+    const words = shellWords(raw)
+    const segment = words === null ? prose(raw) : words.map((word) => word.text).join(" ")
+    if (name === "find") return !/\s-(?:delete|exec|execdir|ok|okdir|fprint\w*|fls)\b/.test(segment)
     if (name === "sed" || name === "gsed") return sedReadOnly(raw, scriptBase) // gsed is judged the same way
     return readers.test(name)
   })

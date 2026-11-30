@@ -17,19 +17,18 @@ import { commandName, noComments, rawSegments, shellWords, type Word } from "./g
  * anything the tokenizer does not follow — keeps the old conservative shape: the quotes are stripped first, so a sed
  * inside `sh -c "…"` is seen, and the flag may sit anywhere in the segment (opencode#351, #353 acceptance P2-1: `-n
  * -i ''`, `-E -n -i`, `-ni`, `-i.bak`, BSD `-I`, `--in-place` and every GNU prefix of it, `--i` included).
+ * A shell, an eval, su or an interpreter among a segment's words (`/bin/sh -c "…"`, `bash -lc "…"`, `find -execdir
+ * sh -c '…'`, `awk 'system("…")'`) runs its later words as code: that segment is judged by the conservative shape
+ * too (second read of #409: plain mode saw the code as one word that was not `sed`).
  */
 export function sedInPlace(cmd: string) {
-  if (codeMode(cmd)) {
-    return unescapeShell(noComments(cmd))
-      .replace(/["'`]/g, " ")
-      .split(/[;&|\n()]/)
-      .some((segment) => /(?:^|[\s/])g?sed\s(?:.*\s)?(?:-[a-z]*i|--i[a-z-]*(?:=\S*)?(?=\s|$))/i.test(segment))
-  }
+  if (codeMode(cmd)) return conservative(cmd)
   return rawSegments(cmd).some((segment) => {
-    const searcher = /^(?:rg|grep|egrep|fgrep)$/.test(commandName(segment))
-    if (searcher) return /`|\$\(/.test(segment) // a search term, not a command — unless a substitution runs in it
     const words = shellWords(segment)
     if (words === null) return true // a quote left open or a trailing backslash: not a shape we can judge
+    if (words.some((word) => codeRunner.test(word.text))) return conservative(segment)
+    const searcher = /^(?:rg|grep|egrep|fgrep)$/.test(commandName(segment))
+    if (searcher) return /`|\$\(/.test(segment) // a search term, not a command — unless a substitution runs in it
     // any path that ends in sed runs sed (`./sed` too), in any letter case on a filesystem that folds it
     // (Codex review of #408: /USR/BIN/SED -i wrote the file); the read shape's command word is stricter (sedWord)
     return words.some(
@@ -45,6 +44,18 @@ export function sedInPlace(cmd: string) {
  */
 function codeMode(cmd: string) {
   return /(?:^|[\s;&|(])(?:eval|(?:sh|bash|zsh)\s+-c)\b/i.test(cmd) || /\$['"(]|`/.test(cmd)
+}
+
+/** A word that names a shell, an eval, su or an interpreter, with or without a path. */
+const codeRunner =
+  /^(?:.*\/)?(?:sh|bash|zsh|ksh|dash|ash|mksh|yash|eval|su|awk|gawk|perl|ruby|python|python3|node|bun|deno|osascript)$/i
+
+/** The conservative shape: the quotes are stripped first, so a sed inside quoted code is seen; the flag may sit anywhere. */
+function conservative(cmd: string) {
+  return unescapeShell(noComments(cmd))
+    .replace(/["'`]/g, " ")
+    .split(/[;&|\n()]/)
+    .some((segment) => /(?:^|[\s/])g?sed\s(?:.*\s)?(?:-[a-z]*i|--i[a-z-]*(?:=\S*)?(?=\s|$))/i.test(segment))
 }
 
 /**

@@ -68,7 +68,19 @@ describe("#352: bash() names an in-place sed, not a search term (plain mode)", (
     `sed -n 's/{/x/p' -i '' state.json`, // a brace inside the script word: GNU sed permutes -i
     // Codex review of #408, round 2: a `{` in command position opens a group, it is not the command's name
     `if { sed -n -i '' s/a/b/ state.json; }; then :; fi`,
-    `X='one\nfoo\ntwo' sed -n -i '' s/a/b/ state.json`, // an assignment holds a quoted newline
+    // GLM-5.4 second read of #409: a shell or an interpreter among the words runs the later words as code; plain
+    // mode read that code as one word that was not sed
+    `/bin/sh -c "sed -n -i '' s/a/b/ state.json"`, // `sh` behind a path is not the code-mode shape
+    `bash -lc "sed -i s/a/b/ state.json"`, // an option before -c
+    `sh -xc "sed -ni s/a/b/ state.json"`,
+    `bash "-c" "sed -i s/a/b/ state.json"`, // -c in quotes
+    `"sh" -c 'sed -i s/a/b/ state.json'`,
+    `ksh -c 'sed -i s/a/b/ state.json'`, // a shell the code-mode shape does not name
+    `find . -execdir /bin/sh -c 'sed -i s/a/b/ state.json' ;`, // the shell is not the segment's command
+    `awk 'system("sed -i s/a/b/ state.json")'`,
+    `perl -e 'system("sed -ni s/a/b/ state.json")'`,
+    `node -e 'execSync("sed -i s/a/b/ state.json")'`,
+    `printf '%s' x}#literal && sed -n -i '' s/a/b/ state.json`, // the `#` after a brace is not a comment
   ]
   const reads = [
     `sed -n p state.json`,
@@ -109,7 +121,10 @@ describe("#352: bash() names an in-place sed, not a search term (plain mode)", (
     `sed -n -e'$p' state.json`, // the attached argument of -e keeps its single quotes: not a `$` the shell changes
     `if { grep sed -i state.json; }; then :; fi`, // a brace group: grep is the command, sed its search term
     `if { sed -n 1p state.json; }; then :; fi`,
-    `printf '%s' x}#literal && sed -n p state.json`, // a `#` right after a brace is not a comment
+    // GLM-5.4 second read of #409
+    `sed -n '-?' p state.json`, // a glob character inside single quotes is a literal for the shell
+    `man bash | grep sed -i state.json`, // a runner word without sed text in its own segment
+    `grep awk state.json`,
   ]
   test("every write spelling is a write", () => {
     expect(writes.filter((cmd) => !bash(cmd))).toEqual([])
@@ -375,9 +390,6 @@ describe("the read shape reads a script as sed does (review of #408)", () => {
     // a write (Codex review of #408, round 2; real BSD and GNU sed print the last line: measured)
     read(`sed -n -e'$p' ${RT}/state.json`)
     refused(`sed -n -e"$p" ${RT}/state.json`) // `$p` inside double quotes may expand to any script
-    read(`sed -n -ne p ${RT}/state.json`)
-    read(`sed -n -nfinit.sed ${RT}/state.json`) // -n -f init.sed
-    read(`sed -n -n -f init.sed ${RT}/state.json`)
   })
 
   test("a bracket expression ends at its own `]`: a class, a collating symbol or an equivalence class is one member", () => {
@@ -392,6 +404,12 @@ describe("the read shape reads a script as sed does (review of #408)", () => {
     // the class is one member and `w` after it is a command (measured: both seds wrote the canary)
     refused(`sed -n '/[a[:digit:]/]/w x' ${RT}/state.json`)
     refused(`sed -n '/[[:foo:]/]/w x' ${RT}/state.json`) // an unknown class: both seds stop with an error
+    refused(`sed -n '/[[.a.]/]/w x' ${RT}/state.json`)
+    refused(`sed -n '/[[=a=]/]/w x' ${RT}/state.json`)
+    // measured on both seds: the class runs to its last `]` (a `{` and a `/` after `:]` are members, not a command)
+    read(`sed -n '/[a[:digit:}/{x}/]/p' ${RT}/state.json`)
+    // `e cp in ./canary;:]` is a member there too and never ran; the cp text pattern refuses this one all the same
+    refused(`sed -n '/[a[:digit:]/e cp in ./canary;:]/p' ${RT}/state.json`)
   })
 
   test("GNU's addresses: `first~step` and `addr,~step` read; `+N` and `~N` are no first address", () => {
@@ -421,6 +439,11 @@ describe("the read shape reads a script as sed does (review of #408)", () => {
       `sed -nE '1,+2p' ${RT}/state.json`, // GNU: addr,+N
       `sed -En /a{2}/p ${RT}/state.json`, // a brace inside a word does not split the segment
       `gsed -n 1p ${RT}/state.json`, // routed to the same judge
+      `sed -n -ne p ${RT}/state.json`,
+      `sed -n -nfinit.sed ${RT}/state.json`, // -n -f init.sed
+      `sed -n -n -f init.sed ${RT}/state.json`,
+      `sed -n '/a/,/b/Ip' ${RT}/state.json`, // the I flag on the second address
+      `sed -n '/a/ p' ${RT}/state.json`, // a blank between the address and the command
     ])
       read(cmd)
     for (const cmd of [
@@ -430,6 +453,23 @@ describe("the read shape reads a script as sed does (review of #408)", () => {
       `sed -n "a\$b" ${RT}/state.json`, // a `$` inside double quotes in the script word may expand to anything: not a read
     ])
       refused(cmd)
+  })
+
+  // GLM-5.4 second read of #409: prose() paired the `\\'` with a later quote and dropped the span between them
+  test("quotes are paired as the shell pairs them: `\\'` hides no redirect and no find primary; -fls writes", () => {
+    for (const cmd of [
+      `cat x \\' ; cat y > ${RT}/state.json; : \\'`,
+      `cat x \\' ; cat y >> ${RT}/state.json ; : \\'`,
+      `cat x \\' ; cat y >${RT}/state.json; : \\'`,
+      `cd ${RT} && find . \\' -name state.json -delete \\'`,
+      `find . -fls ${RT}/state.json`, // a listing written to its file
+      `find . '-delete'`, // a quoted word is still find's primary
+      `find . -fprint ${RT}/state.json`,
+    ])
+      refused(cmd)
+    read(`grep 'x > ' ${RT}/state.json`) // a `>` inside quotes is not a redirect
+    read(`find ${RT} -name 'state.json*' -print`)
+    read(`cat x \\' ; cat y ${RT}/state.json; : \\'`) // the same quoting without a redirect
   })
 
   test("cleanup", () => {
