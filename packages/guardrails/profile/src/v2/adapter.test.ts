@@ -1577,7 +1577,7 @@ describe("F9 sed with an in-place flag is a write, wherever the flag sits (OC-N4
       [`if { sed -n -i '' 's/x/y/' ${RT}/state.json; }; then :; fi`, M], // a brace group around the write
       // GLM-5.4 second read of #409: a shell or an interpreter among the words runs code (a config path is
       // protected by bash() alone); quotes paired as prose() paired them hid a redirect; find's -fls writes
-      [`cat x \\' ; cat y > ${RT}/state.json; : \\'`, M],
+      [`cat x \\' ; cat y > "${RT}/state.json"; : \\'`, M],
       [`cd ${RT} && find . \\' -name state.json -delete \\'`, M],
       [`find . -fls ${RT}/state.json`, M],
       [`cd ${RT} && sed -n -f init.sed state.json`, M], // a cd moves the shell: a relative -f file is not judged

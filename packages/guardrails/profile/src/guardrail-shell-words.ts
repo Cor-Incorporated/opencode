@@ -79,8 +79,9 @@ export function noComments(cmd: string) {
 
 /**
  * The operators and bare words of a command, quotes paired as the shell pairs them (`\'` is a literal quote, not
- * the start of a quoted span) and the text inside quotes left out: a `>` that is still there is one the shell acts
- * on. Comments are kept (a `>` in one refuses, which only over-blocks).
+ * the start of a quoted span), the text inside quotes left out and the quote marks kept: a `>` that is still there is
+ * one the shell acts on, and a `#` right after a closing quote is part of its word (`'x'#c`). Comments are dropped as
+ * the shell drops them (second read of #409, round 5: a quote inside a comment opened a span and hid the next line).
  */
 export function unquoted(cmd: string) {
   return scan(cmd, false)
@@ -98,24 +99,27 @@ function scan(cmd: string, quoted = true) {
     if (quote === "'") {
       if (ch === "'") {
         quote = ""
-        cur += quoted ? ch : " " // a quoted span is left out; a blank stands in its place
+        cur += ch // the marks stay, the text between them is left out
       } else if (quoted) cur += ch
     } else if (ch === "\\" && cmd[i + 1] === "\n") {
       i++ // a line continuation vanishes before the shell reads the word: `ab\<newline>#cd` is the word `ab#cd`
       escaped = wasEscaped
     } else if (ch === "\\") {
-      cur += (quoted ? ch : "") + (cmd[++i] ?? "")
+      // inside double quotes the backslash stays before anything but " $ ` and \; quoted text is left out as a whole
+      if (quoted || quote === "") cur += (quoted ? ch : "") + (cmd[++i] ?? "")
+      else i++
       escaped = true
     } else if (quote === '"') {
       if (ch === '"') {
         quote = ""
-        cur += quoted ? ch : " "
+        cur += ch
       } else if (quoted) cur += ch
-    } else if (quoted && ch === "#" && !wasEscaped && /(?:^|[ \t;|&()\n])$/.test(cur)) {
+    } else if (ch === "#" && !wasEscaped && /(?:^|[ \t;|&()\n])$/.test(cur)) {
+      // a comment runs to the end of the line and its quotes mean nothing, in both modes
       while (i + 1 < cmd.length && cmd[i + 1] !== "\n") i++
     } else {
       if (ch === "'" || ch === '"') quote = ch
-      if (quoted || (ch !== "'" && ch !== '"')) cur += ch
+      cur += ch
     }
   }
   return cur

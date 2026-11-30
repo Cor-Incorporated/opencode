@@ -6,7 +6,7 @@ import { join } from "path"
 import { bash } from "./guardrail-patterns"
 import { sedWord } from "./guardrail-sed"
 import { shellReadOnly } from "./guardrail-shell"
-import { commandName, noComments, rawSegments, shellWords } from "./guardrail-shell-words"
+import { commandName, noComments, rawSegments, shellWords, unquoted } from "./guardrail-shell-words"
 
 // opencode#352 (owner approval 2026-11-29): the sed checks read a command the way the shell hands it to sed.
 // The write check (`bash()`) used to see `sed` and `-i` as text anywhere in a segment, so a search term, a script with
@@ -81,6 +81,14 @@ describe("#352: bash() names an in-place sed, not a search term (plain mode)", (
     `perl -e 'system("sed -ni s/a/b/ state.json")'`,
     `node -e 'execSync("sed -i s/a/b/ state.json")'`,
     `printf '%s' x}#literal && sed -n -i '' s/a/b/ state.json`, // the `#` after a brace is not a comment
+    // GLM-5.4 second read of #409, round 5: every command but a text consumer is judged by the conservative
+    // shape (an allow-list of runners missed these), and a pipe into a non-reader hands the text on as code
+    `tcsh -c 'sed -i "" s/a/b/ state.json'`, // measured on this device: tcsh ran sed -i
+    `sed -n "$(echo -i)" s/a/b/ state.json`, // a flag assembled by a substitution: code mode sees it
+    `sed -n \`echo -i\` s/a/b/ state.json`,
+    `sed -$FLAG s/a/b/ node`, // a flag word the shell expands is a write whatever stands behind it
+    `printf 'sed -i s/a/b/ state.json' | bash`,
+    `echo sed -i | xargs`,
   ]
   const reads = [
     `sed -n p state.json`,
@@ -125,6 +133,11 @@ describe("#352: bash() names an in-place sed, not a search term (plain mode)", (
     `sed -n '-?' p state.json`, // a glob character inside single quotes is a literal for the shell
     `man bash | grep sed -i state.json`, // a runner word without sed text in its own segment
     `grep awk state.json`,
+    // round 5
+    `rg -t sh sed -i state.json`, // a type name is not a shell
+    `grep sed -i node state.json`,
+    `rg sed -n -i f; git status`, // an unrelated later command does not make a search term code
+    `echo "sed -i" | grep sed`, // text piped into a reader
   ]
   test("every write spelling is a write", () => {
     expect(writes.filter((cmd) => !bash(cmd))).toEqual([])
@@ -209,6 +222,12 @@ describe("shellWords: the words the shell hands over", () => {
     expect(noComments(`printf '%s' x}#literal`)).toBe(`printf '%s' x}#literal`)
     expect(noComments("printf '%s' ab\\\n#cd")).toBe("printf '%s' ab#cd") // bash prints ab#cd: measured
     expect(noComments("echo x \\\n# a comment")).toBe("echo x ") // a blank before the `#`: a comment
+  })
+  test("unquoted keeps what the shell acts on: the quote marks stay, their text goes, comments go", () => {
+    expect(unquoted('grep "a \\> b" f')).toBe('grep "" f') // a backslash inside double quotes leaks nothing
+    expect(unquoted("cat x # it's\ny > z")).toBe("cat x \ny > z") // the quote in the comment opens nothing
+    expect(unquoted("echo 'x'#c d")).toBe("echo ''#c d")
+    expect(unquoted('cat y > ".opencode/x"')).toBe('cat y > ""')
   })
   test("sedWord: the read shape's command word is sed, gsed or a plain path to it (`./sed` is left to the write check)", () => {
     expect([`sed`, `gsed`, `/usr/bin/sed`, `./sed`, `sedx`, `ssed`, ``].map(sedWord)).toEqual([
@@ -417,8 +436,9 @@ describe("the read shape reads a script as sed does (review of #408)", () => {
     refused(`sed -n '/[[.a.]/]/w x' ${RT}/state.json`)
     refused(`sed -n '/[[=a=]/]/w x' ${RT}/state.json`)
     // measured on both seds: the class runs to its last `]` (a `{` and a `/` after `:]` are members, not a command)
-    read(`sed -n '/[a[:digit:}/{x}/]/p' ${RT}/state.json`)
-    // `e cp in ./canary;:]` is a member there too and never ran; the cp text pattern refuses this one all the same
+    read(`sed -n '/[a[:digit:]/{x}/]/p' ${RT}/state.json`)
+    // `e cp in ./canary;:]` is a member there too and never ran (measured); this row names a writer the text patterns do not:
+    read(`sed -n '/[a[:digit:]/e dd if=in of=./canary;:]/p' ${RT}/state.json`)
     refused(`sed -n '/[a[:digit:]/e cp in ./canary;:]/p' ${RT}/state.json`)
   })
 
@@ -468,13 +488,26 @@ describe("the read shape reads a script as sed does (review of #408)", () => {
   // GLM-5.4 second read of #409: prose() paired the `\\'` with a later quote and dropped the span between them
   test("quotes are paired as the shell pairs them: `\\'` hides no redirect and no find primary; -fls writes", () => {
     for (const cmd of [
-      `cat x \\' ; cat y > ${RT}/state.json; : \\'`,
-      `cat x \\' ; cat y >> ${RT}/state.json ; : \\'`,
-      `cat x \\' ; cat y >${RT}/state.json; : \\'`,
+      `cat x \\' ; cat y > "${RT}/state.json"; : \\'`,
+      `cat x \\' ; cat y >> "${RT}/state.json" ; : \\'`,
+      `cat x \\' ; cat y >"${RT}/state.json"; : \\'`,
       `cd ${RT} && find . \\' -name state.json -delete \\'`,
       `find . -fls ${RT}/state.json`, // a listing written to its file
       `find . '-delete'`, // a quoted word is still find's primary
       `find . -fprint ${RT}/state.json`,
+      // round 5, measured with real bash: the state was overwritten behind each of the first two
+      `cat ${RT}/state.json # it's
+cat y > "${RT}/state.json"`, // a quote inside a comment opens nothing
+      `cat <<EOF
+ls '
+EOF
+cat y > "${RT}/state.json"`, // a quote in a here-document body
+      `cat x 'y
+cat y >> "${RT}/state.json"`, // a quote left open: bash() refuses a segment it cannot divide
+      `cat x 'y'#; cat z > "${RT}/state.json"`, // a `#` right after a closing quote is part of the word
+      `cat ${RT}/state.json <<cat
+cat a
+cat`, // a here-document is not a read shape
     ])
       refused(cmd)
     read(`grep 'x > ' ${RT}/state.json`) // a `>` inside quotes is not a redirect

@@ -1,6 +1,6 @@
 import fs from "node:fs"
 import path from "path"
-import { commandName, noComments, rawSegments, shellWords, type Word } from "./guardrail-shell-words"
+import { commandName, noComments, rawSegments, shellWords, unquoted, type Word } from "./guardrail-shell-words"
 
 /**
  * The two sed judges of the runtime guard (opencode#351, #353, #352). `sedInPlace` feeds `bash()`: is this command an
@@ -9,26 +9,32 @@ import { commandName, noComments, rawSegments, shellWords, type Word } from "./g
  */
 
 /**
- * `sed` with an in-place flag. Plain mode (no `eval` / `sh -c` / `$'…'` / `$(…)` / backtick) reads the command as the
- * shell hands it to sed: quotes and backslash escapes hold words together, a comment never reaches it, and only whole
- * words are flags, so a `-i` inside a script is text and a `sed` among the arguments of rg / grep is a search term
- * (#352 items 6, 7 and 8). Every other command may run the `sed` among its arguments (`xargs sed -i`, `find -exec
- * sed -i`, `timeout 5 sed -i`), so a sed word followed by a flag word is a write wherever it stands. Code mode — and
- * anything the tokenizer does not follow — keeps the old conservative shape: the quotes are stripped first, so a sed
- * inside `sh -c "…"` is seen, and the flag may sit anywhere in the segment (opencode#351, #353 acceptance P2-1: `-n
- * -i ''`, `-E -n -i`, `-ni`, `-i.bak`, BSD `-I`, `--in-place` and every GNU prefix of it, `--i` included).
- * A shell, an eval, su or an interpreter among a segment's words (`/bin/sh -c "…"`, `bash -lc "…"`, `find -execdir
- * sh -c '…'`, `awk 'system("…")'`) runs its later words as code: that segment is judged by the conservative shape
- * too (second read of #409: plain mode saw the code as one word that was not `sed`).
+ * `sed` with an in-place flag. Code mode (`eval`, `sh -c`, `$'…'`, `$(…)`, a backtick) and
+ * anything the tokenizer does not follow keep the conservative shape: the quotes are stripped first, so a sed inside
+ * quoted code is seen, and the flag may sit anywhere (opencode#351, #353 acceptance P2-1: `-n -i ''`, `-E -n -i`,
+ * `-ni`, `-i.bak`, BSD `-I`, `--in-place` and every GNU prefix of it, `--i` included).
+ *
+ * Plain mode reads the command as the shell hands it over. A text consumer (`rg`, `grep`, `echo`, `cat`…) takes its
+ * later words as arguments — a search term, a message — so a `sed -i` among them is text (#352 items 6 and 8), unless
+ * a substitution runs among them. sed itself is read as getopt reads it: whole words are flags, so a `-i` inside a
+ * script is text (#352 item 7). Every other command (xargs, find -exec, a shell or an interpreter with or without
+ * `-c`, git, tcsh) runs its words as it likes and is judged by the conservative shape, and a pipe into a command that
+ * is not a reader hands the text of an earlier segment on as code (`printf 'sed -i …' | bash`), so the whole command
+ * is. (Second read of #409, rounds 4 and 5: plain mode read the code a shell runs as one word that was not `sed`,
+ * and an allow-list of runners missed tcsh, expect, sqlite3, vim.)
  */
 export function sedInPlace(cmd: string) {
   if (codeMode(cmd)) return conservative(cmd)
-  return rawSegments(cmd).some((segment) => {
+  const segments = rawSegments(cmd)
+  const names = segments.map((segment) => commandName(segment))
+  const piped = unquoted(cmd).replace(/\|\|/g, "").includes("|")
+  if (piped && names.some((name) => !readerish.test(name) && !sedWord(name))) return conservative(cmd)
+  return segments.some((segment, at) => {
     const words = shellWords(segment)
     if (words === null) return true // a quote left open or a trailing backslash: not a shape we can judge
-    if (words.some((word) => codeRunner.test(word.text))) return conservative(segment)
-    const searcher = /^(?:rg|grep|egrep|fgrep)$/.test(commandName(segment))
-    if (searcher) return /`|\$\(/.test(segment) // a search term, not a command — unless a substitution runs in it
+    const name = names[at]
+    if (textConsumer.test(name)) return /`|\$\(/.test(segment)
+    if (!sedWord(name)) return conservative(segment)
     // any path that ends in sed runs sed (`./sed` too), in any letter case on a filesystem that folds it
     // (Codex review of #408: /USR/BIN/SED -i wrote the file); the read shape's command word is stricter (sedWord)
     return words.some(
@@ -36,6 +42,13 @@ export function sedInPlace(cmd: string) {
     )
   })
 }
+
+/** Commands whose later words are text (a pattern, a message) and that run none of them. */
+const textConsumer =
+  /^(?:rg|grep|egrep|fgrep|echo|printf|cat|ls|man|head|tail|wc|stat|which|file|du|readlink|jq|cut|tr|uniq|nl)$/
+/** The same, and the commands that only move or report: text piped into one of them is not code. */
+const readerish =
+  /^(?:rg|grep|egrep|fgrep|echo|printf|cat|ls|man|head|tail|wc|stat|which|file|du|readlink|pwd|test|true|:|cd|pushd|popd|\[|fi|done|esac|jq|cut|tr|uniq|nl|shasum|md5|base64|strings|realpath|basename|dirname)$/
 
 /**
  * `eval`, `sh -c` and the like (their quoted text is code), `$'…'` / `$"…"` (bash decodes those before the command
@@ -46,14 +59,11 @@ function codeMode(cmd: string) {
   return /(?:^|[\s;&|(])(?:eval|(?:sh|bash|zsh)\s+-c)\b/i.test(cmd) || /\$['"(]|`/.test(cmd)
 }
 
-/** A word that names a shell, an eval, su or an interpreter, with or without a path. */
-const codeRunner =
-  /^(?:.*\/)?(?:sh|bash|zsh|ksh|dash|ash|mksh|yash|eval|su|awk|gawk|perl|ruby|python|python3|node|bun|deno|osascript)$/i
-
 /** The conservative shape: the quotes are stripped first, so a sed inside quoted code is seen; the flag may sit anywhere. */
 function conservative(cmd: string) {
   return unescapeShell(noComments(cmd))
     .replace(/["'`]/g, " ")
+    .replace(/\$\(/g, " ") // the parentheses of a substitution are no command separators: `sed -n "$(echo -i)" …`
     .split(/[;&|\n()]/)
     .some((segment) => /(?:^|[\s/])g?sed\s(?:.*\s)?(?:-[a-z]*i|--i[a-z-]*(?:=\S*)?(?=\s|$))/i.test(segment))
 }

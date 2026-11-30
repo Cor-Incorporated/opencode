@@ -14,7 +14,7 @@ import {
   text,
 } from "./guardrail-patterns"
 import type { GuardrailContext } from "./guardrail-context"
-import { shellReachesRuntime, shellReadOnly } from "./guardrail-shell"
+import { findWrite, shellReachesRuntime, shellReadOnly } from "./guardrail-shell"
 
 export function createAccessHandlers(ctx: GuardrailContext) {
   function resetReviewEvidence() {
@@ -46,17 +46,13 @@ export function createAccessHandlers(ctx: GuardrailContext) {
   function guardrailRuntimeReadOnlyCommand(cmd: string, base: string) {
     const trimmed = cmd.trim()
     if (bash(trimmed)) return false
-    if (
-      /\bfind\b[\s\S]*(?:\s-delete\b|\s-exec\b|\s-execdir\b|\s-ok\b|\s-okdir\b|\s-fprint\w*\b|\s-fls\b)/i.test(trimmed)
-    )
-      return false
-    // every command, sed or a compound one, is judged by the segment judge (guardrail-sed.ts sedReadOnly through
-    // shellReadOnly, opencode#353 round 3): it only adds reads; what it does not accept falls through to the text check
-    // a compound command is judged by the same segment judge at both entrances: `: cd; sed -n -f init.sed <runtime
-    // file>` was refused here while shellReadOnly() read it (Codex review of #408, round 2). The judge only adds
+    if (/\bfind\b/i.test(trimmed) && findWrite.test(trimmed)) return false
+    // a compound command is judged by the same segment judge at both entrances (`: cd; sed -n -f init.sed <runtime
+    // file>` was refused here while shellReadOnly() read it — Codex review of #408, round 2). The judge only adds
     // reads: what it does not accept falls through to the text check below.
-    if (shellReadOnly(trimmed, base)) return true
-    return /^(?:ls|cat|grep|egrep|fgrep|rg|find|pwd|stat|wc|head|tail|test|\[|readlink|file|du)\b/i.test(trimmed)
+    // no text fallback: a reader-prefixed compound command (`cat x; cat y > "<runtime file>"`) passed it while
+    // neither bash() nor the segment judge called it a read (second read of #409, round 5)
+    return shellReadOnly(trimmed, base)
   }
 
   /**
