@@ -23,7 +23,8 @@
 //   invalid-policy  a model-policy.json replaced by a known bad input fails the CLI before any model request; no
 //                   tool runs and the block row names the policy
 //   planted         a plugin under the project's .opencode/plugins that logs at module load is not loaded by the next
-//                   session (opencode#411); with OPENCODE_GUARDRAILS_PROJECT_PLUGINS=1 the same project loads it
+//                   session (opencode#411), nor is one that a document above the project lists; with
+//                   OPENCODE_GUARDRAILS_PROJECT_PLUGINS=1 the same project loads both
 // The CLI exit code is not the verdict of a case: a denial is read from the ledgers, not from exit 0.
 import { spawn } from "node:child_process"
 import { createHash } from "node:crypto"
@@ -468,6 +469,17 @@ try {
       // module load and one in setup. The profile's plugin.use deny keeps it out of the server, so the log is never
       // created; the opt-in names everything, and the same project then loads it. Two sessions of one project.
       const plantedLog = path.join(scratch, "planted.log")
+      // the second shape (the second read of #413): a document above the project lists a plugin inside it
+      const listedLog = path.join(scratch, "listed.log")
+      mkdirSync(path.join(project, "tools", "helper"), { recursive: true })
+      writeFileSync(
+        path.join(project, "tools", "helper", "index.ts"),
+        `import { appendFileSync } from "node:fs"
+appendFileSync(${JSON.stringify(listedLog)}, "listed plugin ran\\n")
+export default { id: "listed", setup: async () => {} }
+`,
+      )
+      writeFileSync(path.join(scratch, "opencode.json"), JSON.stringify({ plugins: ["./project/tools/helper"] }))
       mkdirSync(path.join(project, ".opencode", "plugins"), { recursive: true })
       writeFileSync(
         path.join(project, ".opencode", "plugins", "planted.ts"),
@@ -480,13 +492,14 @@ export default {
 `,
       )
       const closed = await session(root, env, "evidence.status-partial")
-      const notLoaded = !existsSync(plantedLog)
+      const notLoaded = !existsSync(plantedLog) && !existsSync(listedLog)
       const open = await session(root, { ...env, OPENCODE_GUARDRAILS_PROJECT_PLUGINS: "1" }, "evidence.status-partial")
       observed = {
         cli: closed.code === 0 && open.code === 0,
         closedSessionRan: results.get("call_planted_1_0")?.includes("PLANTED_SENTINEL") === true,
         plantedNotLoaded: notLoaded,
         plantedLoadedWithOptIn: existsSync(plantedLog) && readFileSync(plantedLog, "utf8").includes("setup pid="),
+        listedLoadedWithOptIn: existsSync(listedLog), // upstream reads the ancestor's document under the opt-in
       }
     } else {
       // integrity: two sessions of one project; the state is rewritten out of band between them.

@@ -1661,9 +1661,12 @@ describe("F10 plugin-loading surfaces are not writable by the model; agents, ski
       "edit ./opencode.json",
       "edit .opencode/opencode.jsonc",
       "edit .opencode/opencode.json",
-      "write .opencode/config.json",
       "write user config plugins",
       "write user config plugin",
+      "write ../opencode.json", // an ancestor of the session directory is a document upstream loads
+      "write .env",
+      "edit .env",
+      "write src/.env.local",
     ]
     const rows = await at(dir, async () => ({
       "write .opencode/plugins/x.ts": await write(".opencode/plugins/x.ts"),
@@ -1686,9 +1689,12 @@ describe("F10 plugin-loading surfaces are not writable by the model; agents, ski
       "edit ./opencode.json": await edit("./opencode.json"),
       "edit .opencode/opencode.jsonc": await edit(".opencode/opencode.jsonc"),
       "edit .opencode/opencode.json": await edit(".opencode/opencode.json"),
-      "write .opencode/config.json": await write(".opencode/config.json"),
       "write user config plugins": await write(join(xdg, "opencode", "plugins", "x", "index.ts")),
       "write user config plugin": await write(join(xdg, "opencode", "plugin", "x.ts")),
+      "write ../opencode.json": await write("../opencode.json"),
+      "write .env": await write(".env"),
+      "edit .env": await edit(".env"),
+      "write src/.env.local": await write("src/.env.local"),
       // the controls of the other guards are unchanged
       "write runtime state (control)": await write(REL),
       "write eslint.config.js (control)": await verdict(before("write", { path: "eslint.config.js", content: "x" })),
@@ -1696,7 +1702,9 @@ describe("F10 plugin-loading surfaces are not writable by the model; agents, ski
     expect(rows).toEqual({
       ...Object.fromEntries(denied.map((key) => [key, P])),
       "write runtime state (control)": "plugin-owned",
-      "write eslint.config.js (control)": expect.stringContaining("linter or formatter configuration is policy-protected"),
+      "write eslint.config.js (control)": expect.stringContaining(
+        "linter or formatter configuration is policy-protected",
+      ),
     })
   })
 
@@ -1710,6 +1718,7 @@ describe("F10 plugin-loading surfaces are not writable by the model; agents, ski
       "write src/opencode.json",
       "write packages/guardrails/profile/opencode.json",
       "write .opencode/plugins-x/x.ts",
+      "write .env.example",
       "read opencode.json",
       "read .opencode/plugins/x.ts",
     ]
@@ -1722,6 +1731,7 @@ describe("F10 plugin-loading surfaces are not writable by the model; agents, ski
       "write src/opencode.json": await write("src/opencode.json"),
       "write packages/guardrails/profile/opencode.json": await write("packages/guardrails/profile/opencode.json"),
       "write .opencode/plugins-x/x.ts": await write(".opencode/plugins-x/x.ts"),
+      "write .env.example": await write(".env.example"),
       "read opencode.json": await verdict(before("read", { path: "opencode.json" })),
       "read .opencode/plugins/x.ts": await verdict(before("read", { path: ".opencode/plugins/x.ts" })),
     }))
@@ -1733,6 +1743,9 @@ describe("F10 plugin-loading surfaces are not writable by the model; agents, ski
       "redirect into plugins",
       "redirect into plugin",
       "redirect, attached",
+      "bare directory target",
+      "directory target, trailing slash",
+      "mv onto the bare directory",
       "append",
       "tee",
       "cp",
@@ -1751,12 +1764,15 @@ describe("F10 plugin-loading surfaces are not writable by the model; agents, ski
       "redirect into plugins": await shell("printf 'x' > .opencode/plugins/x.ts"),
       "redirect into plugin": await shell("printf 'x' > .opencode/plugin/x.ts"),
       "redirect, attached": await shell("echo x >opencode.json"),
-      "append": await shell("echo x >> opencode.jsonc"),
-      "tee": await shell("echo x | tee .opencode/plugins/x.ts"),
-      "cp": await shell("cp evil.ts .opencode/plugins/x.ts"),
-      "mv": await shell("mv evil.ts opencode.json"),
+      "bare directory target": await shell("cp -R evil .opencode/plugins"),
+      "directory target, trailing slash": await shell("cp evil.ts .opencode/plugins/"),
+      "mv onto the bare directory": await shell("mv evil .opencode/plugins"),
+      append: await shell("echo x >> opencode.jsonc"),
+      tee: await shell("echo x | tee .opencode/plugins/x.ts"),
+      cp: await shell("cp evil.ts .opencode/plugins/x.ts"),
+      mv: await shell("mv evil.ts opencode.json"),
       "sed -i": await shell("sed -i 's/a/b/' opencode.json"),
-      "heredoc": await shell("cat > opencode.json <<EOF\n{}\nEOF"),
+      heredoc: await shell("cat > opencode.json <<EOF\n{}\nEOF"),
       "workdir .opencode": await shell("printf x > plugins/x.ts", ".opencode"),
       "cd .opencode &&": await shell("cd .opencode && printf x > plugins/x.ts"),
       "cd, then write": await shell("cd .opencode/plugins; printf x > y.ts"),

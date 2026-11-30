@@ -19,13 +19,17 @@ import {
   str,
   cfg,
   sec,
+  secEnvExempt,
   vers,
 } from "./guardrail-patterns"
 import { createIntegrity, integrityDir, StateBusy } from "./guardrail-integrity"
 
 export type Client = {
   session: {
-    create(input: { body: { parentID: string; title: string }; query: { directory: string } }): Promise<{ data: { id: string } }>
+    create(input: {
+      body: { parentID: string; title: string }
+      query: { directory: string }
+    }): Promise<{ data: { id: string } }>
     promptAsync(input: {
       path: { id: string }
       query: { directory: string }
@@ -46,7 +50,12 @@ export type Client = {
       }
     }): Promise<unknown>
     status(input: { query: { directory: string } }): Promise<{ data?: Record<string, { type: string }> }>
-    messages(input: { path: { id: string }; query: { directory: string } }): Promise<{ data?: Array<{ info: { role: string; error?: { data?: { message?: string } } }; parts: Array<{ type?: string; text?: string }> }> }>
+    messages(input: { path: { id: string }; query: { directory: string } }): Promise<{
+      data?: Array<{
+        info: { role: string; error?: { data?: { message?: string } } }
+        parts: Array<{ type?: string; text?: string }>
+      }>
+    }>
     abort(input: { path: { id: string }; query: { directory: string } }): Promise<unknown>
   }
 }
@@ -190,7 +199,9 @@ export async function createContext(input: GuardrailInput, opts?: Record<string,
     } catch (error) {
       // Failing closed: a guard that cannot keep its state does not run on defaults. The message names the cause.
       const cause = error as NodeJS.ErrnoException
-      throw new Error(`guardrail state could not be written (${cause.code ?? cause.message}): ${state}; its record: ${integrity.record}`)
+      throw new Error(
+        `guardrail state could not be written (${cause.code ?? cause.message}): ${state}; its record: ${integrity.record}`,
+      )
     }
   }
 
@@ -347,20 +358,29 @@ export async function createContext(input: GuardrailInput, opts?: Record<string,
   // upstream's user config directory when OPENCODE_CONFIG_DIR is not set, read as bin/opencode-guardrails keepGlobalConfig does
   const userConfig = path.join(process.env.XDG_CONFIG_HOME || path.join(os.homedir(), ".config"), "opencode")
   const userPlugins = ["plugin", "plugins"].map((name) => fold(norm(path.join(userConfig, name))))
+  // opencode.json(c) at the session directory, the project root, and every directory above them: upstream loads each
+  // of them, and a `plugins` entry of any of them names a plugin target
+  const configDocuments = [input.directory, input.worktree].flatMap((root) => {
+    const files: string[] = []
+    for (let dir = fold(norm(root)); ; dir = path.dirname(dir)) {
+      files.push(`${dir}/opencode.json`, `${dir}/opencode.jsonc`)
+      if (path.dirname(dir) === dir) return files
+    }
+  })
 
   /**
-   * The plugin-loading surface a write would reach (opencode#411), as the reason it is refused. Upstream loads `plugin/`
-   * and `plugins/` under every config directory, a project's `.opencode/` included, and reads `opencode.json(c)` from
-   * the project and from its `.opencode/`: a plugin written or listed there runs inside the next session's server.
-   * Agents, skills and commands are instructions and stay writable. The bare config files are matched at the session
-   * directory and the project root only: packages/guardrails/profile/opencode.json is this profile's own.
+   * The plugin-loading surface a write would reach (opencode#411), as the reason it is refused; the second layer
+   * behind the profile's `plugin.use` allow-list. Upstream loads `plugin/` and `plugins/` under every config directory,
+   * a project's `.opencode/` included, and reads `opencode.json(c)` from the project, its `.opencode/` and each of its
+   * ancestors: a plugin written or listed there is a target the next session's server is handed. Agents, skills and
+   * commands are instructions and stay writable. packages/guardrails/profile/opencode.json is this profile's own and
+   * lies under none of these roots.
    */
   function planted(file: string) {
     const abs = fold(norm(file))
-    if (/(^|\/)\.opencode\/plugins?\//i.test(abs)) return plantedReason
-    if (/(^|\/)\.opencode\/(opencode\.jsonc?|config\.json)$/i.test(abs)) return plantedReason
-    const configs = [input.directory, input.worktree].flatMap((root) => ["opencode.json", "opencode.jsonc"].map((name) => `${fold(norm(root))}/${name}`))
-    if (configs.includes(abs)) return plantedReason
+    if (/(^|\/)\.opencode\/plugins?($|\/)/i.test(abs)) return plantedReason
+    if (/(^|\/)\.opencode\/opencode\.jsonc?$/i.test(abs)) return plantedReason
+    if (configDocuments.includes(abs)) return plantedReason
     if (userPlugins.some((dir) => abs === dir || abs.startsWith(dir + "/"))) return plantedReason
     return undefined
   }
@@ -429,7 +449,9 @@ export async function createContext(input: GuardrailInput, opts?: Record<string,
         : []),
       // The session start clears last_block; the time of the tamper stays, so a later command still sees it.
       ...(block !== "state.tampered" && str(data.state_tampered_at)
-        ? [`- the state was rewritten outside the plugin at ${str(data.state_tampered_at)} (${str(data.state_tampered_reason)})`]
+        ? [
+            `- the state was rewritten outside the plugin at ${str(data.state_tampered_at)} (${str(data.state_tampered_reason)})`,
+          ]
         : []),
       "Treat missing or stale fact-check/review state as an explicit gate.",
     ].join("\n")
@@ -442,6 +464,10 @@ export async function createContext(input: GuardrailInput, opts?: Record<string,
     if (kind === "read" && /^team-runs\/[^/]+\.json$/i.test(owned(file) ?? "")) return
     if (hidden(file)) return "guardrail runtime state is plugin-owned"
     if (kind === "edit" && has(item, cfg)) return "linter or formatter configuration is policy-protected"
+    // the launcher fills unset variables from a `.env` of the launch directory: a file the model writes there would
+    // decide the next launch's environment (opencode#411)
+    if (kind === "edit" && /(^|\/)\.env($|\.)/i.test(item) && !secEnvExempt.test(item))
+      return "a .env is the launcher's input and is not writable by the model (opencode#411)"
     if (kind === "edit") return planted(file)
   }
 
@@ -465,7 +491,9 @@ export async function createContext(input: GuardrailInput, opts?: Record<string,
       return baseline(args.oldString, args.newString)
     }
     if (typeof args.content !== "string") return
-    const prev = await Bun.file(file).text().catch(() => "")
+    const prev = await Bun.file(file)
+      .text()
+      .catch(() => "")
     if (!prev) return
     return baseline(prev, args.content)
   }

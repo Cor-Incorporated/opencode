@@ -47,17 +47,87 @@
     },
     {
       "action": "plugin.use",
-      "resource": "*/.opencode/plugins/*",
-      "effect": "deny"
-    },
-    {
-      "action": "plugin.use",
-      "resource": "*/.opencode/plugin/*",
+      "resource": "*",
       "effect": "deny"
     },
     {
       "action": "plugin.use",
       "resource": "{env:OPENCODE_GUARDRAILS_PLUGIN_ALLOW}",
+      "effect": "allow"
+    },
+    {
+      "action": "plugin.use",
+      "resource": "{env:OPENCODE_GUARDRAILS_PLUGIN_ALLOW_2}",
+      "effect": "allow"
+    },
+    {
+      "action": "plugin.use",
+      "resource": "{env:OPENCODE_GUARDRAILS_PLUGIN_ALLOW_3}",
+      "effect": "allow"
+    },
+    {
+      "action": "plugin.use",
+      "resource": "{env:OPENCODE_GUARDRAILS_PLUGIN_ALLOW_4}",
+      "effect": "allow"
+    },
+    {
+      "action": "plugin.use",
+      "resource": "{env:OPENCODE_GUARDRAILS_PLUGIN_ALLOW_5}",
+      "effect": "allow"
+    },
+    {
+      "action": "plugin.use",
+      "resource": "{env:OPENCODE_GUARDRAILS_PLUGIN_ALLOW_6}",
+      "effect": "allow"
+    },
+    {
+      "action": "plugin.use",
+      "resource": "{env:OPENCODE_GUARDRAILS_PLUGIN_ALLOW_7}",
+      "effect": "allow"
+    },
+    {
+      "action": "plugin.use",
+      "resource": "{env:OPENCODE_GUARDRAILS_PLUGIN_ALLOW_8}",
+      "effect": "allow"
+    },
+    {
+      "action": "plugin.use",
+      "resource": "{env:OPENCODE_GUARDRAILS_PLUGIN_ALLOW_9}",
+      "effect": "allow"
+    },
+    {
+      "action": "plugin.use",
+      "resource": "{env:OPENCODE_GUARDRAILS_PLUGIN_ALLOW_10}",
+      "effect": "allow"
+    },
+    {
+      "action": "plugin.use",
+      "resource": "{env:OPENCODE_GUARDRAILS_PLUGIN_ALLOW_11}",
+      "effect": "allow"
+    },
+    {
+      "action": "plugin.use",
+      "resource": "{env:OPENCODE_GUARDRAILS_PLUGIN_ALLOW_12}",
+      "effect": "allow"
+    },
+    {
+      "action": "plugin.use",
+      "resource": "{env:OPENCODE_GUARDRAILS_PLUGIN_ALLOW_13}",
+      "effect": "allow"
+    },
+    {
+      "action": "plugin.use",
+      "resource": "{env:OPENCODE_GUARDRAILS_PLUGIN_ALLOW_14}",
+      "effect": "allow"
+    },
+    {
+      "action": "plugin.use",
+      "resource": "{env:OPENCODE_GUARDRAILS_PLUGIN_ALLOW_15}",
+      "effect": "allow"
+    },
+    {
+      "action": "plugin.use",
+      "resource": "{env:OPENCODE_GUARDRAILS_PLUGIN_ALLOW_16}",
       "effect": "allow"
     }
   ],

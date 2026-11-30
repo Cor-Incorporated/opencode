@@ -15,9 +15,10 @@
 // layer — merged into an existing OPENCODE_CONFIG_CONTENT, never replacing it — so the profile file itself stays free
 // of machine-specific paths. Plugin lists of all layers are concatenated by the 2.x loader.
 //
-// Plugins: the profile denies `plugin.use` on every plugin discovered under a project's `.opencode/plugin(s)/` and
-// allows what OPENCODE_GUARDRAILS_PLUGIN_ALLOW names (bin/plugin-policy.js); this launcher sets that variable on every
-// launch, so only OPENCODE_GUARDRAILS_PROJECT_PLUGINS=1, read before any `.env`, opens project-local plugins.
+// Plugins: the profile denies `plugin.use` on every plugin and allows what OPENCODE_GUARDRAILS_PLUGIN_ALLOW (and _2 … _8)
+// names (bin/plugin-policy.js); this launcher fills those variables on every launch with the plugin directories that
+// are the caller's, so a plugin under a project, under any of its ancestors, or named as a package loads only when
+// OPENCODE_GUARDRAILS_PROJECT_PLUGINS=1, read before any `.env`, opts in.
 //
 // Hidden providers: the profile admits providers by name and outranks every config of the user's, so a credential
 // alone never makes a provider appear. A set `*_API_KEY` environment variable that only denied providers declare is
@@ -33,7 +34,7 @@ import { applyCorLocalDefaults } from "./cor-local-env.js"
 import { applyZaiAuthDefaults } from "./zai-auth-env.js"
 import { withStandalone } from "./standalone-args.js"
 import { cliCommand } from "./cli-command.js"
-import { PROJECT_PLUGINS, applyPluginPolicy } from "./plugin-policy.js"
+import { PLUGIN_DIRS, PROJECT_PLUGINS, SLOTS, applyPluginPolicy } from "./plugin-policy.js"
 import {
   hiddenConnections,
   hiddenNotice,
@@ -219,20 +220,39 @@ const dir = path.resolve(here, "..", "profile")
 const argv = process.argv.slice(2)
 // Read before `load`: the flags the launcher was started with are the caller's decision, a `.env` is not (keepOff).
 const given = process.env.OPENCODE_FLAGS ?? ""
-// Pinned before `load`, for the same reason: opting into project-local plugins is the caller's decision (plugin-policy.js).
+// Pinned before `load`, for the same reason: opting into project-local plugins, and the plugin directories the
+// caller allows, are the caller's decision (plugin-policy.js).
 const projectPlugins = process.env[PROJECT_PLUGINS] === "1"
+const pluginDirs = process.env[PLUGIN_DIRS] ?? ""
+// Pinned before `load` and restored after it, for the same reason: these four decide which profile runs and which
+// plugins it loads. A `.env` of the launch directory is a file the model's tools can write (opencode#411).
+const PINNED = [
+  "OPENCODE_CONFIG_DIR",
+  "OPENCODE_CONFIG",
+  "OPENCODE_CONFIG_CONTENT",
+  "OPENCODE_GUARDRAILS_EXTRA_PLUGINS",
+]
+const pinned = Object.fromEntries(PINNED.map((key) => [key, process.env[key]]))
 // Pinned before `load`, for the same reason: the guardrail plugin keeps its integrity records under
 // XDG_STATE_HOME (profile/src/guardrail-integrity.ts), and a `.env` must not move them into the project.
 // The XDG default is what every reader of the variable falls back to anyway.
 process.env.XDG_STATE_HOME ||= path.join(os.homedir(), ".local", "state")
 load(process.cwd())
+for (const [key, value] of Object.entries(pinned)) {
+  if (value === undefined) delete process.env[key]
+  else process.env[key] = value
+}
 process.env.OPENCODE_CONFIG_DIR ||= dir
 keepGlobalConfig()
 keepGhConfig()
 applyCorLocalDefaults()
 applyZaiAuthDefaults()
 extraPlugins()
-applyPluginPolicy(process.env, process.env.OPENCODE_CONFIG_DIR, projectPlugins)
+const allowedPlugins = applyPluginPolicy(process.env, process.env.OPENCODE_CONFIG_DIR, { projectPlugins, dirs: pluginDirs })
+if (allowedPlugins.length > SLOTS)
+  console.error(
+    `opencode-guardrails: ${allowedPlugins.length - SLOTS} of the allowed plugin directories do not fit the ${SLOTS} allow slots and are not allowed (plugin-policy.js); name fewer in ${PLUGIN_DIRS}`,
+  )
 keepApiLocal()
 keepPathsLocal()
 const hidden = warnHidden(argv, process.env)
