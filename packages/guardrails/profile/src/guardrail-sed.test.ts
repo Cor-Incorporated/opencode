@@ -368,6 +368,16 @@ describe("the read shape reads a script as sed does (review of #408)", () => {
     read(`sed -n ':x; p' ${RT}/state.json`)
     read(`sed -n 'b end; p; : end' ${RT}/state.json`)
     read(`sed -n '$!b end; p; : end' ${RT}/state.json`)
+    // measured: GNU sed takes a form feed or a vertical tab as a label character, so `:x\f;w x` runs w (it wrote
+    // the canary); BSD takes the rest of the line as the label. The judge reads the label up to `;` and then judges w.
+    for (const cmd of [
+      `sed -n ":x\fw x" ${RT}/state.json`,
+      `sed -n ":x\f;w x" ${RT}/state.json`,
+      `sed -n "b x\fw x" ${RT}/state.json`,
+      `sed -n ":x\v;w x" ${RT}/state.json`,
+    ])
+      refused(cmd)
+    read(`sed -n ":x\f; p" ${RT}/state.json`)
   })
 
   test("a line over 1000 bytes is not a read: BSD sed cuts it into two command lines", () => {
