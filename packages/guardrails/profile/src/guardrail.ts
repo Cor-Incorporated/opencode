@@ -208,9 +208,7 @@ async function guardrailServer(input: GuardrailInput, opts?: Record<string, unkn
           git_freshness_checked: false,
           review_state: "",
           review_glm_state: "",
-          review_codex_state: "",
           review_glm_at: "",
-          review_codex_at: "",
           active_tasks: {},
           active_task_count: 0,
           llm_call_count: 0,
@@ -255,22 +253,6 @@ async function guardrailServer(input: GuardrailInput, opts?: Record<string, unkn
         } catch {}
         try {
           await worktreeBootstrapHandlers.onSessionCreated()
-        } catch {}
-        try {
-          const settingsPath = path.join(process.env.HOME || "~", ".claude", "settings.json")
-          const settings = JSON.parse(
-            await Bun.file(settingsPath)
-              .text()
-              .catch(() => "{}"),
-          )
-          const mcpServers = settings.mcpServers ?? settings.mcp_servers ?? {}
-          ctx.hasCodexMcp = Object.keys(mcpServers).some(
-            (item) => /^codex$/i.test(item) || /^mcp[_-]codex$/i.test(item),
-          )
-          if (!ctx.hasCodexMcp) {
-            await ctx.mark({ review_codex_state: "done", review_codex_at: "auto:no-codex-mcp" })
-            await ctx.seen("codex_mcp.not_configured", { auto_satisfied: true })
-          }
         } catch {}
       }
       if (event.type === "permission.asked") {
@@ -620,8 +602,9 @@ async function guardrailServer(input: GuardrailInput, opts?: Record<string, unkn
             "1. Run relevant tests (bun test / pytest / go test)\n" +
             "2. Create a PR with proper branch naming\n" +
             "3. Run /review and address CRITICAL/HIGH findings (max 3 cycles)\n" +
-            "4. Run /ship to merge\n" +
-            "5. Create follow-up issues for out-of-scope problems\n" +
+            "4. Run /second-read and answer its questions with measurements\n" +
+            "5. Run /ship to merge\n" +
+            "6. Create follow-up issues for out-of-scope problems\n" +
             "Do NOT stop until the pipeline completes or a hard blocker is hit."
         }
       }
@@ -758,7 +741,7 @@ async function guardrailServer(input: GuardrailInput, opts?: Record<string, unkn
         "[DELEGATION] ADR-004 rules: " +
           "2+ independent tasks → Agent Team (TeamCreate, max 5). " +
           "1 large autonomous task → Codex CLI (route C). " +
-          "Review → code-reviewer + Codex CLI (route A). " +
+          "Review → /review, then the second read on GLM-5.4 (/second-read). " +
           "Limits: sub-agents 5-7, Bash 3-4, Codex CLI 1, total 7. " +
           "Include delegation assignments in plans. Do not self-implement everything.",
       )

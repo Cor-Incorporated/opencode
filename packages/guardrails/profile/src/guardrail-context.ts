@@ -64,7 +64,6 @@ export type GuardrailContext = {
   log: string
   state: string
   allow: Record<string, Set<string>>
-  hasCodexMcp: boolean
   maxParallelTasks: number
   maxSessionCost: number
   agentModelTier: Record<string, "high" | "standard" | "low">
@@ -217,7 +216,6 @@ export async function createContext(input: GuardrailInput, opts?: Record<string,
       reviewed: false,
       factchecked: false,
       review_glm_state: "",
-      review_codex_state: "",
       edit_count_since_check: 1,
       edits_since_review: 1,
       task_pause_until: new Date(now.getTime() + TASK_STALE_MS).toISOString(),
@@ -384,11 +382,11 @@ export async function createContext(input: GuardrailInput, opts?: Record<string,
 
   function reviewLine(data: Record<string, unknown>) {
     const glm = str(data.review_glm_state) === "done" ? "done" : "pending"
-    const codex = str(data.review_codex_state) === "done" ? "done" : "pending"
+    // the second read is not a state field: the implementing session records it as a PR comment (/second-read)
     const staleSuffix = stale(data, "edits_since_review")
       ? ` (stale: ${num(data.edits_since_review)} edit(s) since last review)`
       : ""
-    return `GLM: ${glm}, Codex: ${codex}${staleSuffix}`
+    return `GLM: ${glm}${staleSuffix}`
   }
 
   function compact(data: Record<string, unknown>) {
@@ -495,7 +493,6 @@ export async function createContext(input: GuardrailInput, opts?: Record<string,
     log,
     state,
     allow,
-    hasCodexMcp: false as boolean,
     maxParallelTasks,
     maxSessionCost,
     agentModelTier,

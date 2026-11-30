@@ -191,7 +191,8 @@ authoritative wording remains the payload-managed contract above.
 | `/test-honesty` | Treat skipped tests as incomplete verification; report passed/failed/skipped (L–O). |
 | `/investigate` | Systematic debugging with root cause analysis — spawns an exploration subagent. |
 | `/test` | Run the TDD workflow: RED, GREEN, IMPROVE, then verify coverage. |
-| `/delegate` | Route work to parallel subagents or Codex CLI based on task shape. |
+| `/second-read` | Run the second-opinion read on GLM-5.4 and record it as a PR comment. |
+| `/delegate` | Delegate work to parallel team workers. |
 | `/provider-eval` | Dedicated evaluation workflow for comparing configured providers. |
 
 ## Agents

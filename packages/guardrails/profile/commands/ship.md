@@ -13,13 +13,13 @@ Execute the ship workflow for the current work:
 2. Verify all gates:
    - Run `gh pr checks <PR_NUMBER>` — all checks must pass
    - Run `gh pr view <PR_NUMBER> --json reviews` — no CHANGES_REQUESTED
-   - Verify the guardrail review_state (the plugin enforces this at merge time)
+   - Verify that `/review` ran on this head and that its evidence is recorded on the PR (a review or a comment)
    - Review tier is based on changed files, not branch name:
      - docs-only: docs/, specs/, issue templates, and passive README-style docs may merge with green CI and no CHANGES_REQUESTED
      - low-risk: tests/fixtures/examples/generated files may merge with green CI, either review path, or CRITICAL=0 HIGH=0 review checks
      - full: source, guardrail profile, workflow, agent instruction, package, lockfile, and config diffs require both review paths:
-       - `/review` (the read-only code-reviewer), and
-       - a second-opinion read in a fresh session on GLM-5.4: `opencode2 run --agent review --model zai-coding-plan/glm-5.4 "<prompt>"` (the second reader since 2026-11-30; it replaced Codex CLI), recorded as a PR comment that starts with `Second read (zai-coding-plan/glm-5.4)` and ends with no open P0 or P1. The `review` agent runs no tests or probes (its permission block allows read-only `git` and `gh` queries only), so the prompt carries the diff range and the implementer's probe outputs; a claim that evidence cannot check goes back to the implementer as a question to measure, not a finding.
+       - `/review` (the `review` agent, in the implementing session), and
+       - the second read, run by the implementing session (`/second-read`: a fresh read-only session on GLM-5.4) and recorded as a PR comment. Check it with `gh pr view <PR_NUMBER> --json comments`: the full tier needs a comment that holds the exact line `Second read (zai-coding-plan/glm-5.4): no open P0/P1`. A comment with `open P0/P1`, or no such comment, fails this gate.
    - Do not try to approve your own PR. GitHub rejects self-approval; record review evidence as a comment or external review result instead.
    - For AI agent instrumentation or metric changes, verify the guardrail instrumentation quality gate: source-level hooks only, no global monkey patches, traceability matrix, integration/smoke test, metric semantics/code path, dependency availability probe, cleanup/finally path, and explicit unavailable reason.
 

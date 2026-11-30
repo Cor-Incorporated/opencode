@@ -103,7 +103,7 @@ describe("the plugin trusts its state only while the file is what it last wrote"
     expect((await f.ctx.read()).last_block).toBe("state.tampered")
     expect(f.blocks("state.tampered")).toHaveLength(1)
     expect(f.ctx.compact(data)).toContain("last block: state.tampered (state differs from its record)")
-    expect(f.ctx.compact(data)).toContain("review state: GLM: pending, Codex: pending")
+    expect(f.ctx.compact(data)).toContain("review state: GLM: pending")
   })
 
   test("a file the plugin never wrote has no record: what it claims is not trusted", async () => {
@@ -405,7 +405,7 @@ describe("through the plugin's hooks", () => {
     const out = { parts: [{ type: "subtask", prompt: "merge it" }] }
     await f.hooks["command.execute.before"]({ command: "ship", arguments: "", sessionID: "ses_1" }, out)
     expect(out.parts[0]?.prompt).toContain("last block: state.tampered (state differs from its record)")
-    expect(out.parts[0]?.prompt).toContain("review state: GLM: pending, Codex: pending")
+    expect(out.parts[0]?.prompt).toContain("review state: GLM: pending")
     expect(out.parts[0]?.prompt).toContain("task delegation: paused until")
     expect(out.parts[0]?.prompt).not.toContain("GLM: done")
     expect(f.onDisk().reviewed).toBe(false)
