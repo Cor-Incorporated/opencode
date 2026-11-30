@@ -1617,8 +1617,12 @@ describe("F10 plugin-loading surfaces are not writable by the model; agents, ski
   // config directory's `plugin/` and `plugins/` as bin/opencode-guardrails keepGlobalConfig finds it (XDG, or ~/.config).
   const dir = realpathSync(mkdtempSync(join(tmpdir(), "guardrails-v2-planted-")))
   const xdg = realpathSync(mkdtempSync(join(tmpdir(), "guardrails-v2-planted-xdg-")))
+  // the file the launcher hands through OPENCODE_CONFIG (keepGlobalConfig), outside the user config directory
+  const explicit = join(xdg, "explicit.jsonc")
   const f = fakeCtx(dir)
   const P = "plugin-surface"
+  /** With `/` separators, as a shell command names a path on every platform. */
+  const slash = (file: string) => file.replaceAll("\\", "/")
   const before = (tool: string, input: Record<string, unknown>) =>
     f.fire("tool.execute.before", {
       tool,
@@ -1635,11 +1639,14 @@ describe("F10 plugin-loading surfaces are not writable by the model; agents, ski
 
   test("setup", async () => {
     const previous = process.env.XDG_CONFIG_HOME
+    const previousConfig = process.env.OPENCODE_CONFIG
     process.env.XDG_CONFIG_HOME = xdg
+    process.env.OPENCODE_CONFIG = explicit
     try {
       await guardrailV2.setup(f.ctx)
     } finally {
       process.env.XDG_CONFIG_HOME = previous
+      process.env.OPENCODE_CONFIG = previousConfig
     }
   })
 
@@ -1663,6 +1670,9 @@ describe("F10 plugin-loading surfaces are not writable by the model; agents, ski
       "edit .opencode/opencode.json",
       "write user config plugins",
       "write user config plugin",
+      "write user config file jsonc", // what it lists, the launcher allows (plugin-policy.js): the caller's, not the model's
+      "write user config file json",
+      "edit OPENCODE_CONFIG file",
       "write ../opencode.json", // an ancestor of the session directory is a document upstream loads
       "write .env",
       "edit .env",
@@ -1691,6 +1701,9 @@ describe("F10 plugin-loading surfaces are not writable by the model; agents, ski
       "edit .opencode/opencode.json": await edit(".opencode/opencode.json"),
       "write user config plugins": await write(join(xdg, "opencode", "plugins", "x", "index.ts")),
       "write user config plugin": await write(join(xdg, "opencode", "plugin", "x.ts")),
+      "write user config file jsonc": await write(join(xdg, "opencode", "opencode.jsonc")),
+      "write user config file json": await write(join(xdg, "opencode", "opencode.json")),
+      "edit OPENCODE_CONFIG file": await edit(explicit),
       "write ../opencode.json": await write("../opencode.json"),
       "write .env": await write(".env"),
       "edit .env": await edit(".env"),
@@ -1716,7 +1729,7 @@ describe("F10 plugin-loading surfaces are not writable by the model; agents, ski
       "edit .opencode/agents/implement.md",
       "write .opencode/notes.md",
       "write src/opencode.json",
-      "write packages/guardrails/profile/opencode.json",
+      "write packages/guardrails/profile/opencode.json", // the running profile's directory is not a surface yet (#416)
       "write .opencode/plugins-x/x.ts",
       "write .env.example",
       "read opencode.json",
@@ -1758,6 +1771,8 @@ describe("F10 plugin-loading surfaces are not writable by the model; agents, ski
       "sh -c",
       "inline interpreter",
       "user config plugins, ABS",
+      "user config file, ABS",
+      "OPENCODE_CONFIG file, ABS",
       "quoted target",
     ]
     const rows = await at(dir, async () => ({
@@ -1778,7 +1793,9 @@ describe("F10 plugin-loading surfaces are not writable by the model; agents, ski
       "cd, then write": await shell("cd .opencode/plugins; printf x > y.ts"),
       "sh -c": await shell("sh -c 'printf x > .opencode/plugins/x.ts'"),
       "inline interpreter": await shell(`python3 -c "open('.opencode/plugins/x.ts','w')"`),
-      "user config plugins, ABS": await shell(`printf x > ${join(xdg, "opencode", "plugins", "x.ts")}`),
+      "user config plugins, ABS": await shell(`printf x > ${slash(join(xdg, "opencode", "plugins", "x.ts"))}`),
+      "user config file, ABS": await shell(`printf x > ${slash(join(xdg, "opencode", "opencode.jsonc"))}`),
+      "OPENCODE_CONFIG file, ABS": await shell(`printf x > ${slash(explicit)}`),
       "quoted target": await shell('printf x > ".opencode/plugins/x.ts"'),
       "read: cat": await shell("cat opencode.json"),
       "read: ls": await shell("ls .opencode/plugins"),

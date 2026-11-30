@@ -1,21 +1,25 @@
 // Project-local plugin sources are closed by default, by allow-list (Cor-Incorporated/opencode#411).
 //
 // A plugin the model wrote under a project's `.opencode/plugin(s)/` ran inside the next session's server: upstream
-// discovers both directories under every config directory (packages/core/src/config/plugin/source.ts), a project's
-// `.opencode/` included, and loads every `plugins` entry of every config document it reads — those of a project and
-// of each of its ancestors up to `/`, the user's global file, and OPENCODE_CONFIG (config/discovery.ts). To deny
-// them one by one would be to enumerate what a model may write next; so profile/opencode.json and managed/opencode.json
-// deny `plugin.use` on every plugin and allow, after the deny, what the variables OPENCODE_GUARDRAILS_PLUGIN_ALLOW,
-// _2 … _16 name: one allow statement per slot, and an empty slot names nothing. This module fills the slots on every
-// launch with what is the caller's and not a project's:
-//   - plugins discovered under the profile's own `plugins/`, the user config directory's and the directory of the
-//     user's global config file (`<dir>/*`);
+// discovers both directories under every config directory, a project's `.opencode/` included, and loads every
+// `plugins` entry of every config document it reads — those of a project and of each of its ancestors up to `/`, the
+// user's global file, and OPENCODE_CONFIG (config/discovery.ts). To deny them one by one would be to enumerate what a
+// model may write next; so profile/opencode.json and managed/opencode.json deny `plugin.use` on every plugin and
+// allow, after the deny, what the variables OPENCODE_GUARDRAILS_PLUGIN_ALLOW, _2 … _32 name: one allow statement per
+// slot, and an empty slot names nothing. This module fills the slots on every launch with what is the caller's and not
+// a project's:
+//   - the plugins upstream discovers under the two directories that are not a project's — the profile's own
+//     (OPENCODE_CONFIG_DIR) and the platform's system directory, both writable by the owner or an administrator only —
+//     each as the exact target string upstream hands the policy;
 //   - the plugin targets the caller's documents name: the user's global config file (OPENCODE_CONFIG), the content
 //     layer the caller started with (OPENCODE_CONFIG_CONTENT), the extra plugin directories
-//     (OPENCODE_GUARDRAILS_EXTRA_PLUGINS) and OPENCODE_GUARDRAILS_PLUGIN_DIRS — each as itself and as a directory.
-// Upstream substitutes `{env:…}` from the server's environment before it parses the document
-// (packages/core/src/config/variable.ts), and the earlier-loaded document wins a policy tie, so no other document can
-// allow what the profile denies. A plugin named as a package is denied too, and is allowed only by the opt-in.
+//     (OPENCODE_GUARDRAILS_EXTRA_PLUGINS) and OPENCODE_GUARDRAILS_PLUGIN_DIRS — each as itself.
+// No pattern carries a `*`: upstream's wildcard spans `/../`, so `<trusted>/*` would also match a path that climbs
+// out of the trusted directory, and a document of the project could name one. A plugin that is not on disk at launch
+// is not allowed until the next launch. Upstream substitutes `{env:…}` from the server's environment before it parses
+// the document (packages/core/src/config/variable.ts), and the earlier-loaded document wins a policy tie, so no other
+// document can allow what the profile denies. A plugin named as a package is denied too, and is allowed only by the
+// opt-in.
 //
 // Agents, skills and commands under `.opencode/` are instructions, not code, and are not touched.
 import fs from "node:fs"
@@ -25,14 +29,13 @@ import { fileURLToPath } from "node:url"
 
 /** Set by the caller to load every plugin a config names; a `.env` of the launch directory is not the caller. */
 export const PROJECT_PLUGINS = "OPENCODE_GUARDRAILS_PROJECT_PLUGINS"
-/** The first `plugin.use` allow the profile reads; _2 … _16 follow (SLOTS). Unset, a slot names nothing. */
+/** The first `plugin.use` allow the profile reads; _2 … _32 follow (SLOTS). Unset, a slot names nothing. */
 export const PLUGIN_ALLOW = "OPENCODE_GUARDRAILS_PLUGIN_ALLOW"
-/** Further plugin directories the caller allows, path-list separated; read before any `.env`. */
+/** Further plugin targets the caller allows, path-list separated; read before any `.env`. */
 export const PLUGIN_DIRS = "OPENCODE_GUARDRAILS_PLUGIN_DIRS"
 /** The allow statements the profile carries after its deny. */
-export const SLOTS = 16
+export const SLOTS = 32
 
-const slash = (value) => value.replaceAll("\\", "/")
 const splitPaths = (value) =>
   (value ?? "")
     .split(path.delimiter)
@@ -48,13 +51,17 @@ const pluginNames = (document) =>
     )
     .filter((entry) => entry !== undefined && !entry.startsWith("-"))
 
-/** A JSON or JSONC document, read as far as it parses; an unreadable one names nothing. */
+/** A JSON or JSONC document (line and block comments, trailing commas), read as far as it parses; an unreadable one names nothing. */
 const readDocument = (text) => {
+  const stripped = text
+    .replace(/\/\*[\s\S]*?\*\//g, "")
+    .replace(/^\s*\/\/.*$/gm, "")
+    .replace(/,(\s*[}\]])/g, "$1")
   try {
     return JSON.parse(text)
   } catch {
     try {
-      return JSON.parse(text.replace(/^\s*\/\/.*$/gm, ""))
+      return JSON.parse(stripped)
     } catch {
       return {}
     }
@@ -63,7 +70,8 @@ const readDocument = (text) => {
 
 /**
  * The plugin targets a document names, as upstream hands them to the policy: `file://` as a path, `./` and `../`
- * against the document's directory, everything else as written (config/plugin/source.ts).
+ * against the document's directory, everything else as written (config/plugin/source.ts). A bare name is a package
+ * and is not a target the policy can vouch for.
  */
 const listed = (document, directory) =>
   pluginNames(document)
@@ -90,26 +98,50 @@ export function trustedTargets(env, givenDirs) {
   ]
 }
 
+/** Upstream's platform system config directory (config/discovery.ts `systemDirectory`), an administrator's to write. */
+export function systemDirectory(env, platform = process.platform) {
+  if (platform === "darwin") return "/Library/Application Support/opencode"
+  if (platform === "win32") return path.join(env.ProgramData || "C:\\ProgramData", "opencode")
+  return "/etc/opencode"
+}
+
 /**
- * The allow patterns of one launch: everything when opted in; otherwise `<dir>/*` for the three discovery directories
- * that are not a project's, and each trusted target as itself and as a directory.
+ * The plugins upstream discovers under a config directory: every child of its `plugin/` and `plugins/` that is a
+ * directory, or a file named `*.ts` or `*.js`, as the string upstream hands the policy — `path.join(directory,
+ * source, name)` with `directory` as upstream holds it (plugin/source-directory.ts). A directory that is not there
+ * names nothing.
+ */
+export function discovered(directory) {
+  if (directory === undefined) return []
+  return ["plugin", "plugins"].flatMap((source) => {
+    const dir = path.join(directory, source)
+    let names
+    try {
+      names = fs.readdirSync(dir).sort()
+    } catch {
+      return []
+    }
+    return names.flatMap((name) => {
+      const target = path.join(dir, name)
+      let stats
+      try {
+        stats = fs.statSync(target) // follows a symbolic link, as upstream's isFile and isDir do
+      } catch {
+        return []
+      }
+      return stats.isDirectory() || (stats.isFile() && /\.(ts|js)$/.test(name)) ? [target] : []
+    })
+  })
+}
+
+/**
+ * The allow patterns of one launch: everything when opted in; otherwise the discovered plugins of the two
+ * directories that are not a project's, then each trusted target as itself.
  */
 export function pluginAllow(env, configDir, given) {
   if (given.projectPlugins) return ["*"]
-  const user = path.join(env.XDG_CONFIG_HOME || path.join(env.HOME || os.homedir(), ".config"), "opencode")
-  const global = env.OPENCODE_CONFIG ? path.dirname(env.OPENCODE_CONFIG) : undefined
-  const discovered = [
-    path.join(configDir, "plugins"),
-    path.join(user, "plugins"),
-    ...(global ? [path.join(global, "plugins")] : []),
-  ]
-  const targets = trustedTargets(env, given.dirs)
-  return [
-    ...new Set([
-      ...discovered.map((dir) => `${slash(dir)}/*`),
-      ...targets.flatMap((target) => [slash(target), `${slash(target)}/*`]),
-    ]),
-  ]
+  const system = given.system ?? systemDirectory(env)
+  return [...new Set([...discovered(configDir), ...discovered(system), ...trustedTargets(env, given.dirs)])]
 }
 
 /**

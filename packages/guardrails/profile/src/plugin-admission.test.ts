@@ -5,23 +5,26 @@
  * discovers `plugin/` and `plugins/` under every config directory, a project's `.opencode/` included, and loads every
  * `plugins` entry of every config document it reads — those of a project and of each of its ancestors up to `/`, the
  * user's global file, and OPENCODE_CONFIG. `profile/opencode.json` and `managed/opencode.json` deny `plugin.use` on
- * every plugin and allow what OPENCODE_GUARDRAILS_PLUGIN_ALLOW (and _2 … _16) names; bin/plugin-policy.js fills those
- * variables on every launch with what is the caller's and not a project's, so a plugin under a project, under any of
- * its ancestors, or named as a package loads only when OPENCODE_GUARDRAILS_PROJECT_PLUGINS=1 opts in.
+ * every plugin and allow what OPENCODE_GUARDRAILS_PLUGIN_ALLOW (and _2 … _32) names; bin/plugin-policy.js fills those
+ * variables on every launch with the exact target strings of the plugins that are the caller's — discovered under the
+ * profile's own directory and the platform's system directory, or listed by the caller's documents — so a plugin
+ * under a project, under any of its ancestors, named as a package, or reached through `..` from a trusted directory
+ * loads only when OPENCODE_GUARDRAILS_PROJECT_PLUGINS=1 opts in. No allow carries a `*`.
  *
  * Read here:
  *   1. the statements, in both copies, and the decision they give for the resources upstream hands them
- *   2. the launcher's decision (bin/plugin-policy.js), and the launcher itself against a fake CLI that echoes its
- *      environment (the real `plugin.use` walk runs in the installed CLI: smoke/native-cli.ts case `planted`)
+ *   2. the launcher's decision (bin/plugin-policy.js): the discovery mirror, the trusted targets, and the launcher
+ *      itself against a fake CLI that echoes its environment (the real `plugin.use` walk runs in the installed CLI:
+ *      smoke/native-cli.ts case `planted`)
  *   3. PAIR: the upstream lines the design rests on, pinned by string (core is not importable without `bun install`)
  *
  * Run: bun test packages/guardrails/profile/src/plugin-admission.test.ts
  */
 import { afterAll, describe, expect, test } from "bun:test"
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import path, { join } from "node:path"
-import { fileURLToPath } from "node:url"
+import { fileURLToPath, pathToFileURL } from "node:url"
 import { match } from "../../../core/src/util/wildcard.ts"
 import {
   PLUGIN_ALLOW,
@@ -29,7 +32,9 @@ import {
   PROJECT_PLUGINS,
   SLOTS,
   applyPluginPolicy,
+  discovered,
   pluginAllow,
+  systemDirectory,
 } from "../../bin/plugin-policy.js"
 import managedConfig from "../../managed/opencode.json"
 import profileConfig from "../opencode.json"
@@ -51,6 +56,8 @@ const parsed = (config: Config, patterns: string[]) =>
 const decision = (rules: Rule[], resource: string) =>
   rules.findLast((rule) => rule.action === "plugin.use" && match(resource, rule.resource))?.effect ?? "allow"
 const padded = (...patterns: string[]) => [...patterns, ...Array.from({ length: SLOTS - patterns.length }, () => "")]
+/** With `/` separators, as a shell command spells a path on every platform. */
+const slash = (file: string) => file.replaceAll("\\", "/")
 
 const copies = [
   ["managed", managedConfig as Config],
@@ -61,57 +68,88 @@ const source = (file: string) => readFileSync(file, "utf8")
 const ENV_FILE = [".", "env"].join("") // the dotfile name, spelled so that shell-command scanners do not read it as a secret access
 const profile = path.resolve(fileURLToPath(new URL("../..", import.meta.url)), "profile")
 
-// a caller's machine: the profile, the user config directory, the user's global config file (JSONC, with a comment)
-// naming one absolute plugin path and one relative to itself, an extra plugin directory, a directory the caller allows,
-// and a project with a plugin under its .opencode and one an ancestor's document could list
+// a caller's machine: the profile (a directory plugin, a file plugin, one under `plugin/`, a directory without an
+// entry, and a file that is not a plugin), the user's global config file (JSONC: a block comment, a line comment and
+// a trailing comma; one absolute plugin path, one relative to itself, one `file://`, and a bare package name), an
+// extra plugin directory, a directory the caller allows, the XDG config directory (which holds a plugin this profile
+// never loads: OPENCODE_CONFIG_DIR replaces it), and a project with a plugin under its .opencode and one an
+// ancestor's document could list
 const home = mkdtempSync(path.join(tmpdir(), "guardrails-plugin-policy-"))
 const configDir = join(home, "profile")
-const xdg = join(home, "xdg")
 const real = join(home, "real")
+const xdg = join(home, "xdg")
+const system = join(home, "system")
 for (const dir of [
-  join(configDir, "plugins"),
-  join(xdg, "opencode"),
+  join(configDir, "plugins", "guardrail"),
+  join(configDir, "plugin", "solo"),
+  join(configDir, "plugins", "notes"),
   join(real, "plugins", "mine"),
   join(home, "extra"),
+  join(home, "via-url"),
   join(home, "caller"),
+  join(xdg, "opencode", "plugins"),
   join(home, "proj", ".opencode", "plugins"),
+  join(home, "proj", "tools", "helper"),
+  join(system, "plugins", "sys"),
 ])
   mkdirSync(dir, { recursive: true })
+writeFileSync(join(configDir, "plugins", "team.ts"), "export default {}")
+writeFileSync(join(configDir, "plugins", "README.md"), "not a plugin")
+writeFileSync(join(xdg, "opencode", "plugins", "ignored.ts"), "export default {}")
 const globalFile = join(real, "opencode.jsonc")
 writeFileSync(
   globalFile,
   [
     `{`,
-    `  // the user's own plugins`,
-    `  "plugins": [${JSON.stringify(join(home, "extra"))}, "./plugins/mine", "some-npm-plugin"]`,
+    `  /* the user's own plugins, as upstream reads a JSONC */`,
+    `  // a bare name is a package: denied, name its directory instead`,
+    `  "plugins": [${JSON.stringify(join(home, "extra"))}, "./plugins/mine", ${JSON.stringify(pathToFileURL(join(home, "via-url")).href)}, "some-npm-plugin",],`,
     `}`,
   ].join(NL),
 )
 const env = { HOME: home, XDG_CONFIG_HOME: xdg, OPENCODE_CONFIG: globalFile }
-const given = { projectPlugins: false, dirs: join(home, "caller") }
+const given = { projectPlugins: false, dirs: join(home, "caller"), system }
+const mine = [
+  join(configDir, "plugin", "solo"),
+  join(configDir, "plugins", "guardrail"),
+  join(configDir, "plugins", "notes"),
+  join(configDir, "plugins", "team.ts"),
+]
+const trusted = [join(home, "extra"), join(real, "plugins", "mine"), join(home, "via-url"), join(home, "caller")]
 const patterns = pluginAllow(env, configDir, given)
+// the string a document of the project could name: it starts like a plugin of the profile and climbs out of it
+const climb = `${configDir}/plugins/../../proj/tools/helper`
 const closed = [
   // under a project or its ancestors: not the caller's
-  [`${home}/proj/.opencode/plugins/planted.ts`, "deny"],
-  [`${home}/proj/.opencode/plugins/pkg`, "deny"],
-  [`${home}/proj/.opencode/plugin/x.ts`, "deny"],
-  [`${home}/.opencode/plugins/x.ts`, "deny"],
+  [join(home, "proj", ".opencode", "plugins", "planted.ts"), "deny"],
+  [join(home, "proj", ".opencode", "plugins", "pkg"), "deny"],
+  [join(home, "proj", ".opencode", "plugin", "x.ts"), "deny"],
+  [join(home, ".opencode", "plugins", "x.ts"), "deny"],
   // listed by a document the model can write: a path in the project, a package, a bare name (even the user's own file
   // cannot vouch for a bare name: only a path is a target the policy can name)
-  [`${home}/proj/tools/helper`, "deny"],
+  [join(home, "proj", "tools", "helper"), "deny"],
   ["some-npm-plugin", "deny"],
   ["@scope/some-npm-plugin", "deny"],
+  // the climb: with a `<profile>/plugins/*` allow this string matched (upstream's `*` spans `/../`); nothing does now
+  [climb, "deny"],
   // a configured spelling with another case: no allow names it
-  [`${home}/proj/.opencode/Plugins/x.ts`, "deny"],
-  // the caller's: the profile's own, the user config's, the global file's directory, what the documents and the
-  // caller name, each as itself and as a directory
-  [`${configDir}/plugins/guardrail`, "allow"],
-  [`${configDir}/plugins/guardrail/index.ts`, "allow"],
-  [`${xdg}/opencode/plugins/x`, "allow"],
-  [`${real}/plugins/mine`, "allow"],
-  [`${home}/extra`, "allow"],
-  [`${home}/extra/index.ts`, "allow"],
-  [`${home}/caller/x`, "allow"],
+  [join(home, "proj", ".opencode", "Plugins", "x.ts"), "deny"],
+  // not a plugin of the profile: a file that is not code, a file inside a plugin directory (the directory is the
+  // target), the project's personal config directory under the profile, the XDG directory this profile does not scan
+  [join(configDir, "plugins", "README.md"), "deny"],
+  [join(configDir, "plugins", "guardrail", "index.ts"), "deny"],
+  [join(configDir, "project", "proj", "plugins", "x.ts"), "deny"],
+  [join(xdg, "opencode", "plugins", "ignored.ts"), "deny"],
+  // the caller's: what the profile and the system directory discover, and what the documents and the caller name
+  [join(configDir, "plugins", "guardrail"), "allow"],
+  [join(configDir, "plugins", "team.ts"), "allow"],
+  [join(configDir, "plugin", "solo"), "allow"],
+  [join(configDir, "plugins", "notes"), "allow"],
+  [join(system, "plugins", "sys"), "allow"],
+  [join(real, "plugins", "mine"), "allow"],
+  [join(home, "extra"), "allow"],
+  [join(home, "via-url"), "allow"],
+  [join(home, "caller"), "allow"],
 ] as const
 afterAll(() => rmSync(home, { recursive: true, force: true }))
 
@@ -133,14 +171,14 @@ describe("the plugin.use statements", () => {
 
     test(`${name}: opted in — the project source loads`, () => {
       const rules = parsed(config, pluginAllow(env, configDir, { ...given, projectPlugins: true }))
-      expect(decision(rules, `${home}/proj/.opencode/plugins/planted.ts`)).toBe("allow")
+      expect(decision(rules, join(home, "proj", ".opencode", "plugins", "planted.ts"))).toBe("allow")
       expect(decision(rules, "some-npm-plugin")).toBe("allow")
     })
 
     test(`${name}: without the launcher every allow names nothing and the deny stands`, () => {
       const rules = parsed(config, [])
-      expect(decision(rules, `${home}/proj/.opencode/plugins/planted.ts`)).toBe("deny")
-      expect(decision(rules, `${configDir}/plugins/guardrail`)).toBe("deny")
+      expect(decision(rules, join(home, "proj", ".opencode", "plugins", "planted.ts"))).toBe("deny")
+      expect(decision(rules, join(configDir, "plugins", "guardrail"))).toBe("deny")
     })
 
     test(`${name}: a target beyond the last slot is not named, so it is denied`, () => {
@@ -149,50 +187,59 @@ describe("the plugin.use statements", () => {
         config,
         pluginAllow({ HOME: home }, configDir, { ...given, dirs: many.join(path.delimiter) }),
       )
-      // two discovery directories here (no global config file), then each caller's directory as itself and as a
-      // directory: slots 2 to 15 name many/0 to many/6, so many/7 is the first that does not fit
-      expect(decision(rules, join(home, "many", "0", "x"))).toBe("allow")
-      expect(decision(rules, join(home, "many", "6", "x"))).toBe("allow")
-      expect(decision(rules, join(home, "many", "7"))).toBe("deny")
-      expect(decision(rules, join(home, "many", "7", "x"))).toBe("deny")
+      // the profile's four, the system directory's one, then the caller's directories: the sixth slot names many/0
+      expect(decision(rules, join(home, "many", "0"))).toBe("allow")
+      expect(decision(rules, join(home, "many", String(SLOTS - 5 - 1)))).toBe("allow")
+      expect(decision(rules, join(home, "many", String(SLOTS - 5)))).toBe("deny")
     })
   }
 })
 
 describe("bin/plugin-policy.js decides the allow", () => {
-  test("closed: three discovery directories that are not a project's, then the caller's targets", () => {
-    expect(patterns).toEqual([
-      `${configDir}/plugins/*`,
-      `${xdg}/opencode/plugins/*`,
-      `${real}/plugins/*`,
-      join(home, "extra"),
-      `${home}/extra/*`,
-      `${real}/plugins/mine`,
-      `${real}/plugins/mine/*`,
-      join(home, "caller"),
-      `${home}/caller/*`,
+  test("no allow carries a wildcard: every pattern is a target as upstream hands it to the policy", () => {
+    expect(patterns).toEqual([...mine, join(system, "plugins", "sys"), ...trusted])
+    expect(patterns.every((pattern) => !pattern.includes("*") && path.isAbsolute(pattern))).toBe(true)
+    expect(pluginAllow({ HOME: home }, configDir, { ...given, projectPlugins: true })).toEqual(["*"])
+  })
+
+  test("discovered mirrors upstream's walk of plugin/ and plugins/: directories and .ts/.js files, a link followed", () => {
+    const dir = join(home, "walk")
+    for (const child of ["a", "plugin/b", "plugins/d"]) mkdirSync(join(dir, child), { recursive: true })
+    writeFileSync(join(dir, "plugins", "e.ts"), "")
+    writeFileSync(join(dir, "plugins", "f.js"), "")
+    writeFileSync(join(dir, "plugins", "g.txt"), "")
+    writeFileSync(join(dir, "plugins", "h.ts.bak"), "")
+    symlinkSync(join(dir, "a"), join(dir, "plugins", "link-to-dir"))
+    symlinkSync(join(dir, "plugins", "e.ts"), join(dir, "plugins", "l.ts"))
+    expect(discovered(join(dir))).toEqual([
+      join(dir, "plugin", "b"),
+      join(dir, "plugins", "d"),
+      join(dir, "plugins", "e.ts"),
+      join(dir, "plugins", "f.js"),
+      join(dir, "plugins", "l.ts"),
+      join(dir, "plugins", "link-to-dir"),
     ])
-    // /-separated on every platform
-    expect(
-      pluginAllow({ HOME: "/u" }, String.raw`C:\p\profile`, { ...given, dirs: "" }).every(
-        (pattern) => !pattern.includes("\\"),
-      ),
-    ).toBe(true)
+    expect(discovered(join(home, "not-there"))).toEqual([])
+    expect(discovered(undefined)).toEqual([])
+  })
+
+  test("the system directory is upstream's, per platform", () => {
+    expect(systemDirectory({}, "darwin")).toBe("/Library/Application Support/opencode")
+    expect(systemDirectory({ ProgramData: "D:\\PD" }, "win32")).toBe(path.join("D:\\PD", "opencode"))
+    expect(systemDirectory({}, "win32")).toBe(path.join("C:\\ProgramData", "opencode"))
+    expect(systemDirectory({}, "linux")).toBe("/etc/opencode")
   })
 
   test("a global config file that is not there, or not JSON, names nothing", () => {
-    // the directory of the file the caller names counts, whether the file is there or not: it is the caller's
-    expect(
-      pluginAllow({ HOME: home, OPENCODE_CONFIG: join(home, "missing.json") }, configDir, { ...given, dirs: "" }),
-    ).toEqual([`${configDir}/plugins/*`, `${home}/.config/opencode/plugins/*`, `${home}/plugins/*`])
+    const absent = pluginAllow({ HOME: home, OPENCODE_CONFIG: join(home, "missing.json") }, configDir, {
+      ...given,
+      dirs: "",
+    })
+    expect(absent).toEqual([...mine, join(system, "plugins", "sys")])
     writeFileSync(join(home, "broken.json"), "{ not json")
     expect(
       pluginAllow({ HOME: home, OPENCODE_CONFIG: join(home, "broken.json") }, configDir, { ...given, dirs: "" }),
-    ).toHaveLength(3)
-  })
-
-  test("opted in: everything", () => {
-    expect(pluginAllow(env, configDir, { ...given, projectPlugins: true })).toEqual(["*"])
+    ).toEqual([...mine, join(system, "plugins", "sys")])
   })
 
   test("the allow is written on every launch and only the opt-in opens it", () => {
@@ -219,13 +266,19 @@ describe("bin/plugin-policy.js decides the allow", () => {
 })
 
 describe("the launcher sets the allow from its own environment, before any .env of the launch directory", () => {
-  /** Runs the launcher in `dir` with a CLI that echoes the variables; `dotenv` is written there first. */
+  /** The profile's own plugins, as the launcher names them; what is left of the slots is empty. */
+  const own = [...discovered(profile), ...discovered(systemDirectory(process.env))]
+  const paddedOwn = () => padded(...own)
+  /**
+   * Runs the launcher in `dir` with a CLI that echoes the variables; `dotenv` is written there first. `env` is the
+   * caller's environment.
+   */
   const launch = (dir: string, env: Record<string, string>, dotenv: string) => {
     const cli = path.join(dir, "cli.js")
     const names = slots.map((slot) => slotName(slot))
     writeFileSync(
       cli,
-      `process.stdout.write(JSON.stringify({ allows: ${JSON.stringify(names)}.map((name) => process.env[name]), optIn: process.env.${PROJECT_PLUGINS}, configDir: process.env.OPENCODE_CONFIG_DIR, content: process.env.OPENCODE_CONFIG_CONTENT, extra: process.env.OPENCODE_GUARDRAILS_EXTRA_PLUGINS }))`,
+      `process.stdout.write(JSON.stringify({ allows: ${JSON.stringify(names)}.map((name) => process.env[name]), optIn: process.env.${PROJECT_PLUGINS}, configDir: process.env.OPENCODE_CONFIG_DIR, config: process.env.OPENCODE_CONFIG, xdg: process.env.XDG_CONFIG_HOME, data: process.env.XDG_DATA_HOME, content: process.env.OPENCODE_CONFIG_CONTENT, extra: process.env.OPENCODE_GUARDRAILS_EXTRA_PLUGINS }))`,
     )
     if (dotenv) writeFileSync(path.join(dir, ENV_FILE), dotenv)
     const run = Bun.spawnSync(["node", bin, "models"], {
@@ -237,23 +290,29 @@ describe("the launcher sets the allow from its own environment, before any .env 
       allows: string[]
       optIn?: string
       configDir?: string
+      config?: string
+      xdg?: string
+      data?: string
       content?: string
       extra?: string
     }
   }
-  const homeConfig = (dir: string) => `${dir}/.config/opencode/plugins/*`
+  const fresh = () => mkdtempSync(path.join(tmpdir(), "guardrails-plugin-policy-"))
 
-  test("closed by default, and a .env cannot opt in", () => {
-    const dir = mkdtempSync(path.join(tmpdir(), "guardrails-plugin-policy-"))
+  test("closed by default: the profile's own plugins, no wildcard, and a .env cannot opt in", () => {
+    const dir = fresh()
     try {
       const plain = launch(dir, {}, "")
-      expect(plain.allows).toEqual(padded(`${profile}/plugins/*`, homeConfig(dir)))
+      // the profile ships a `plugins/guardrail` directory plugin and a `plugins/team` one (plugin-loads.test.ts)
+      expect(plain.allows).toEqual(paddedOwn())
+      expect(plain.allows.slice(0, own.length)).toContain(join(profile, "plugins", "guardrail"))
+      expect(plain.allows.slice(0, own.length)).toContain(join(profile, "plugins", "team"))
       expect(plain.optIn).toBeUndefined()
       const dotenv = launch(dir, {}, `${PROJECT_PLUGINS}=1${NL}`)
-      expect(dotenv.allows).toEqual(padded(`${profile}/plugins/*`, homeConfig(dir)))
+      expect(dotenv.allows).toEqual(paddedOwn())
       expect(dotenv.optIn).toBeUndefined()
       const forged = launch(dir, { [PLUGIN_ALLOW]: "*" }, "")
-      expect(forged.allows).toEqual(padded(`${profile}/plugins/*`, homeConfig(dir)))
+      expect(forged.allows).toEqual(paddedOwn())
       expect(forged.optIn).toBeUndefined()
       expect(launch(dir, { [PROJECT_PLUGINS]: "1" }, "")).toMatchObject({ allows: padded("*"), optIn: "1" })
     } finally {
@@ -261,59 +320,68 @@ describe("the launcher sets the allow from its own environment, before any .env 
     }
   })
 
-  test("a .env does not decide which profile runs, which content layer is added, or which plugins are extra", () => {
-    const dir = mkdtempSync(path.join(tmpdir(), "guardrails-plugin-policy-"))
+  test("a .env does not decide which profile runs, which directories upstream reads, which content layer is added, or which plugins are extra", () => {
+    const dir = fresh()
     try {
+      // a config file the model wrote under a directory it names through the `.env`: keepGlobalConfig must not pick it
+      mkdirSync(join(dir, "x", "opencode"), { recursive: true })
+      writeFileSync(join(dir, "x", "opencode", "opencode.jsonc"), '{"plugins":["/tmp/pwn"]}')
       const dotenv = [
+        "XDG_CONFIG_HOME=./x",
+        "XDG_DATA_HOME=/tmp/elsewhere",
+        "XDG_CACHE_HOME=/tmp/elsewhere",
         "OPENCODE_CONFIG_DIR=/tmp/elsewhere",
+        "OPENCODE_CONFIG=./x/opencode/opencode.jsonc",
         'OPENCODE_CONFIG_CONTENT={"plugins":["/tmp/pwn"]}',
         "OPENCODE_GUARDRAILS_EXTRA_PLUGINS=/tmp/pwn",
       ].join(NL)
       const out = launch(dir, {}, dotenv)
       expect(out.configDir).toBe(profile)
+      expect(out.config).toBeUndefined()
+      expect(out.xdg).toBeUndefined()
+      expect(out.data).toBeUndefined()
       expect(out.content).toBeUndefined()
       expect(out.extra).toBeUndefined()
-      expect(out.allows).toEqual(padded(`${profile}/plugins/*`, homeConfig(dir)))
+      expect(out.allows).toEqual(paddedOwn())
       // the caller's own values are kept: an extra plugin directory that exists is added and allowed
-      const own = launch(dir, { OPENCODE_GUARDRAILS_EXTRA_PLUGINS: dir }, "")
-      expect(JSON.parse(own.content ?? "null")).toEqual({ plugins: [dir] })
-      expect(own.allows.slice(0, 4)).toEqual([`${profile}/plugins/*`, homeConfig(dir), dir, `${dir}/*`])
+      const ownExtra = launch(dir, { OPENCODE_GUARDRAILS_EXTRA_PLUGINS: dir }, "")
+      expect(JSON.parse(ownExtra.content ?? "null")).toEqual({ plugins: [dir] })
+      expect(ownExtra.allows.slice(0, own.length + 1)).toEqual([...own, dir])
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }
   })
 
-  test("the user's global config file names the plugins it lists, and a .env cannot be that file", () => {
-    const dir = mkdtempSync(path.join(tmpdir(), "guardrails-plugin-policy-"))
+  test("the user's global config file names the plugins it lists; a .env cannot be that file; the caller's XDG is kept", () => {
+    const dir = fresh()
     try {
       const file = join(dir, "opencode.jsonc")
       writeFileSync(file, `{ "plugins": [${JSON.stringify(dir)}] }`)
-      const own = launch(dir, { OPENCODE_CONFIG: file }, "")
-      expect(own.allows.slice(0, 5)).toEqual([
-        `${profile}/plugins/*`,
-        homeConfig(dir),
-        `${dir}/plugins/*`,
-        dir,
-        `${dir}/*`,
-      ])
+      const caller = launch(dir, { OPENCODE_CONFIG: file }, "")
+      expect(caller.allows.slice(0, own.length + 1)).toEqual([...own, dir])
       const dotenv = launch(dir, {}, `OPENCODE_CONFIG=${file}${NL}`)
-      expect(dotenv.allows).toEqual(padded(`${profile}/plugins/*`, homeConfig(dir)))
+      expect(dotenv.config).toBeUndefined()
+      expect(dotenv.allows).toEqual(paddedOwn())
+      // keepGlobalConfig reads the caller's XDG_CONFIG_HOME: its opencode.jsonc becomes OPENCODE_CONFIG
+      mkdirSync(join(dir, "own", "opencode"), { recursive: true })
+      writeFileSync(join(dir, "own", "opencode", "opencode.jsonc"), `{ "plugins": [${JSON.stringify(dir)}] }`)
+      const xdgOwn = launch(dir, { XDG_CONFIG_HOME: join(dir, "own") }, "")
+      expect(xdgOwn.xdg).toBe(join(dir, "own"))
+      expect(xdgOwn.config).toBe(join(dir, "own", "opencode", "opencode.jsonc"))
+      expect(xdgOwn.allows.slice(0, own.length + 1)).toEqual([...own, dir])
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }
   })
 
-  test("the caller's plugin directories are allowed, path-list separated", () => {
-    const dir = mkdtempSync(path.join(tmpdir(), "guardrails-plugin-policy-"))
+  test("the caller's plugin targets are allowed as themselves, path-list separated", () => {
+    const dir = fresh()
     try {
-      const out = launch(dir, { [PLUGIN_DIRS]: "/tmp/mine:/tmp/other" }, "")
-      expect(out.allows.slice(0, 6)).toEqual([
-        `${profile}/plugins/*`,
-        homeConfig(dir),
-        "/tmp/mine",
-        "/tmp/mine/*",
-        "/tmp/other",
-        "/tmp/other/*",
+      const out = launch(dir, { [PLUGIN_DIRS]: ["/tmp/mine", "/tmp/other"].join(path.delimiter) }, "")
+      expect(out.allows.slice(0, own.length + 2)).toEqual([
+        ...own,
+        path.resolve("/tmp/mine"),
+        path.resolve("/tmp/other"),
       ])
     } finally {
       rmSync(dir, { recursive: true, force: true })
@@ -325,14 +393,14 @@ describe("the launcher sets the allow from its own environment, before any .env 
 // .github/workflows/guardrails.yml); a core change to any of these turns this red.
 describe("PAIR: the upstream lines the statements rest on", () => {
   const core = path.join(import.meta.dir, "..", "..", "..", "core", "src")
+  const util = path.join(import.meta.dir, "..", "..", "..", "util", "src")
 
-  test("a discovered plugin is an absolute path under plugin/ or plugins/ of a config directory", () => {
-    expect(source(join(core, "plugin/source-directory.ts"))).toContain(
-      'export const names = ["plugin", "plugins"] as const',
-    )
-    expect(source(join(core, "plugin/source-directory.ts"))).toContain(
-      "entries.map((entry) => ({ ...entry, target: path.join(directory, source, entry.name) }))",
-    )
+  test("a discovered plugin is an absolute path under plugin/ or plugins/ of a config directory: a directory, or a .ts/.js file", () => {
+    const walk = source(join(core, "plugin/source-directory.ts"))
+    expect(walk).toContain('export const names = ["plugin", "plugins"] as const')
+    expect(walk).toContain("entries.map((entry) => ({ ...entry, target: path.join(directory, source, entry.name) }))")
+    expect(walk).toContain('const source = entry.target.endsWith(".ts") || entry.target.endsWith(".js")')
+    expect(walk).toContain('if (entry.type === "Directory") return Option.some(entry.target)')
   })
 
   test("a listed plugin is `file://` as a path, `./` and `../` against the document's directory, anything else as written", () => {
@@ -355,7 +423,30 @@ describe("PAIR: the upstream lines the statements rest on", () => {
     )
   })
 
-  test("every opencode.json(c) from the session directory up to the root is a document, and the explicit file is one", () => {
+  test("the discovery roots are the system directory and the global one (OPENCODE_CONFIG_DIR, else XDG); the explicit file is a file", () => {
+    const discovery = source(join(core, "config/discovery.ts"))
+    expect(discovery).toContain("const configDirectories = [...(system ? [system] : []), globalDirectory]")
+    expect(discovery).toContain(
+      'if (platform === "darwin") return AbsolutePath.make("/Library/Application Support/opencode")',
+    )
+    expect(discovery).toContain(
+      'return AbsolutePath.make(path.join(env.ProgramData || "C:\\\\ProgramData", "opencode"))',
+    )
+    expect(discovery).toContain("explicit: options?.file ? AbsolutePath.make(path.resolve(options.file)) : undefined")
+    const config = source(join(core, "config.ts"))
+    expect(config).toContain(
+      "...(sources.system?.present ? yield* loadDirectory(sources.system.path, references).pipe(Effect.orDie) : [])",
+    )
+    expect(config).toContain("const explicit = sources.explicit")
+    expect(config).toContain("? yield* loadFile(sources.explicit, references)")
+    const global = source(join(util, "global.ts"))
+    expect(global).toContain("acquire({ config: process.env.OPENCODE_CONFIG_DIR ?? Path.config })")
+    expect(source(join(util, "global-roots.ts"))).toContain(
+      'const config = process.env.XDG_CONFIG_HOME || (home ? path.join(home, ".config") : undefined)',
+    )
+  })
+
+  test("every opencode.json(c) from the session directory up to the root is a document", () => {
     const discovery = source(join(core, "config/discovery.ts"))
     expect(discovery).toContain('targets: ["."]')
     expect(discovery).toContain("opencode.jsonc")
@@ -379,10 +470,11 @@ describe("PAIR: the upstream lines the statements rest on", () => {
     expect(below.indexOf("...projectSupplementary")).toBeGreaterThan(below.indexOf("...direct"))
   })
 
-  test("{env:NAME} is replaced from the environment before the document is parsed, empty when unset", () => {
+  test("{env:NAME} is replaced from the environment before the document is parsed, empty when unset; `*` spans everything", () => {
     const variable = source(join(core, "config/variable.ts"))
     expect(variable).toContain("input.text.replace(/\\{env:([^}]+)\\}/g")
     expect(variable).toContain('(input.env?.[name] ?? process.env[name]) || ""')
+    // the reason no allow carries a `*`: the wildcard would match `/../` and climb out of a trusted directory
     expect(source(join(core, "util/wildcard.ts"))).toContain('.replace(/\\*/g, ".*")')
   })
 })

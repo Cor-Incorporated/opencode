@@ -358,6 +358,10 @@ export async function createContext(input: GuardrailInput, opts?: Record<string,
   // upstream's user config directory when OPENCODE_CONFIG_DIR is not set, read as bin/opencode-guardrails keepGlobalConfig does
   const userConfig = path.join(process.env.XDG_CONFIG_HOME || path.join(os.homedir(), ".config"), "opencode")
   const userPlugins = ["plugin", "plugins"].map((name) => fold(norm(path.join(userConfig, name))))
+  // the user's global config file, and the one the caller hands through OPENCODE_CONFIG: what they list, the launcher
+  // allows (bin/plugin-policy.js trustedTargets), so they are the caller's to write and not the model's
+  const userConfigFiles = ["opencode.json", "opencode.jsonc"].map((name) => fold(norm(path.join(userConfig, name))))
+  const explicitConfig = process.env.OPENCODE_CONFIG ? fold(norm(process.env.OPENCODE_CONFIG)) : undefined
   // opencode.json(c) at the session directory, the project root, and every directory above them: upstream loads each
   // of them, and a `plugins` entry of any of them names a plugin target
   const configDocuments = [input.directory, input.worktree].flatMap((root) => {
@@ -371,10 +375,11 @@ export async function createContext(input: GuardrailInput, opts?: Record<string,
   /**
    * The plugin-loading surface a write would reach (opencode#411), as the reason it is refused; the second layer
    * behind the profile's `plugin.use` allow-list. Upstream loads `plugin/` and `plugins/` under every config directory,
-   * a project's `.opencode/` included, and reads `opencode.json(c)` from the project, its `.opencode/` and each of its
-   * ancestors: a plugin written or listed there is a target the next session's server is handed. Agents, skills and
-   * commands are instructions and stay writable. packages/guardrails/profile/opencode.json is this profile's own and
-   * lies under none of these roots.
+   * a project's `.opencode/` included, and reads `opencode.json(c)` from the project, its `.opencode/`, each of its
+   * ancestors and the user's global config file: a plugin written or listed there is a target the next session's
+   * server is handed, and what the user's file lists is allowed (bin/plugin-policy.js). Agents, skills and commands
+   * are instructions and stay writable. packages/guardrails/profile/opencode.json is this profile's own and lies under
+   * none of these roots (opencode#416).
    */
   function planted(file: string) {
     const abs = fold(norm(file))
@@ -382,6 +387,7 @@ export async function createContext(input: GuardrailInput, opts?: Record<string,
     if (/(^|\/)\.opencode\/opencode\.jsonc?$/i.test(abs)) return plantedReason
     if (configDocuments.includes(abs)) return plantedReason
     if (userPlugins.some((dir) => abs === dir || abs.startsWith(dir + "/"))) return plantedReason
+    if (userConfigFiles.includes(abs) || abs === explicitConfig) return plantedReason
     return undefined
   }
 
