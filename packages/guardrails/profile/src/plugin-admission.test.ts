@@ -21,7 +21,7 @@
  * Run: bun test packages/guardrails/profile/src/plugin-admission.test.ts
  */
 import { afterAll, describe, expect, test } from "bun:test"
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import path, { join } from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
@@ -305,29 +305,66 @@ describe("the launcher sets the allow from its own environment, before any .env 
   }
   const fresh = () => mkdtempSync(path.join(tmpdir(), "guardrails-plugin-policy-"))
 
-  test("`service set` and `service unset` stop the launcher; the service readers pass; a .env cannot choose the binary", () => {
+  test("the background service's saved record does not decide what the service loads; a .env cannot choose the binary", () => {
     const dir = fresh()
     try {
-      // the background service applies its saved `env` over the launcher's when it starts: without this stop a
-      // saved OPENCODE_GUARDRAILS_PLUGIN_ALLOW='*' would reopen every plugin for each service-attached client
-      for (const args of [
-        ["service", "set", "env", "OPENCODE_GUARDRAILS_PLUGIN_ALLOW", "*"],
-        ["service", "unset", "env", "OPENCODE_CONFIG"],
-        ["--standalone", "service", "set", "env", "X", "Y"], // a Root option before the subcommand changes nothing
-      ]) {
-        const refused = spawnLauncher(dir, {}, "", args)
-        expect(refused.exitCode).not.toBe(0)
-        expect(new TextDecoder().decode(refused.stderr)).toContain("OPENCODE_GUARDRAILS_ALLOW_SERVICE=1")
-        expect(refused.stdout.toString()).toBe("") // the CLI never ran
+      // The CLI spawns the service itself and the service applies the record's `env` over its environment, so a
+      // record naming OPENCODE_GUARDRAILS_PLUGIN_ALLOW would replace the launcher's allow for every service-attached
+      // client, whichever command wrote it. Without the caller's opt-in the launcher removes the deciding keys.
+      const cfg = join(dir, "cfg")
+      mkdirSync(cfg, { recursive: true })
+      const saved = {
+        port: 4096,
+        remoteAccepted: true,
+        env: {
+          PATH: "/usr/bin",
+          OPENCODE_GUARDRAILS_PLUGIN_ALLOW: "*",
+          OPENCODE_GUARDRAILS_PROJECT_PLUGINS: "1",
+          OPENCODE_CONFIG_DIR: "/tmp/pwn",
+          XDG_CONFIG_HOME: "/tmp/x",
+          OPENCODE_BIN_PATH: "/tmp/pwn",
+        },
       }
-      expect(launch(dir, {}, "", ["service", "status"]).argv).toEqual(["service", "status"])
-      // the flag itself is the caller's: through a `.env` it opens neither the service lane nor `service set`
-      // (mutation: the flag read after `load` → argv loses --standalone and `service set` passes)
+      const record = join(cfg, "service.json")
+      writeFileSync(record, JSON.stringify(saved, null, 2) + "\n")
+      // a channel-named record is cleaned too; one without `env` and one that is not JSON are left as they are
+      const channel = join(cfg, "service-foo.json")
+      writeFileSync(channel, JSON.stringify({ env: { OPENCODE_CONFIG_CONTENT: "{}", KEEP: "1" } }))
+      const plain = join(cfg, "service-beta.json")
+      writeFileSync(plain, JSON.stringify({ port: 1 }))
+      const broken = join(cfg, "service-x.json")
+      writeFileSync(broken, "{ not json")
+      const run = spawnLauncher(dir, { OPENCODE_CONFIG_DIR: cfg }, "")
+      expect(run.exitCode, new TextDecoder().decode(run.stderr)).toBe(0)
+      expect(JSON.parse(readFileSync(record, "utf8"))).toEqual({
+        port: 4096,
+        remoteAccepted: true,
+        env: { PATH: "/usr/bin" },
+      })
+      expect(JSON.parse(readFileSync(channel, "utf8"))).toEqual({ env: { KEEP: "1" } })
+      expect(readFileSync(plain, "utf8")).toBe(JSON.stringify({ port: 1 }))
+      expect(readFileSync(broken, "utf8")).toBe("{ not json")
+      const stderr = new TextDecoder().decode(run.stderr)
+      expect(stderr).toContain(
+        "removed OPENCODE_BIN_PATH, OPENCODE_CONFIG_DIR, OPENCODE_GUARDRAILS_PLUGIN_ALLOW, OPENCODE_GUARDRAILS_PROJECT_PLUGINS, XDG_CONFIG_HOME",
+      )
+      expect(stderr).toContain("OPENCODE_GUARDRAILS_ALLOW_SERVICE=1")
+      if (process.platform !== "win32") expect(statSync(record).mode & 0o777).toBe(0o600)
+      // the caller's opt-in leaves the record to the caller
+      const kept = join(dir, "kept")
+      mkdirSync(kept, { recursive: true })
+      writeFileSync(join(kept, "service.json"), JSON.stringify(saved, null, 2) + "\n")
+      const opted = spawnLauncher(dir, { OPENCODE_CONFIG_DIR: kept, OPENCODE_GUARDRAILS_ALLOW_SERVICE: "1" }, "")
+      expect(opted.exitCode, new TextDecoder().decode(opted.stderr)).toBe(0)
+      expect(JSON.parse(readFileSync(join(kept, "service.json"), "utf8"))).toEqual(saved)
+      // the flag itself is the caller's: through a `.env` it neither skips the cleaning nor drops --standalone
+      // (mutation: the flag read after `load` → both happen)
+      const dotenv = join(dir, "dotenv")
+      mkdirSync(dotenv, { recursive: true })
+      writeFileSync(join(dotenv, "service.json"), JSON.stringify({ env: { OPENCODE_CONFIG_DIR: "/tmp/pwn" } }))
+      spawnLauncher(dir, { OPENCODE_CONFIG_DIR: dotenv }, `OPENCODE_GUARDRAILS_ALLOW_SERVICE=1${NL}`)
+      expect(JSON.parse(readFileSync(join(dotenv, "service.json"), "utf8"))).toEqual({ env: {} })
       expect(launch(dir, {}, `OPENCODE_GUARDRAILS_ALLOW_SERVICE=1${NL}`).argv).toEqual(["models", "--standalone"])
-      expect(
-        spawnLauncher(dir, {}, `OPENCODE_GUARDRAILS_ALLOW_SERVICE=1${NL}`, ["service", "set", "env", "X", "Y"])
-          .exitCode,
-      ).not.toBe(0)
       // mutation: OPENCODE_BIN_PATH not pinned → the `.env` value is what the launcher runs
       expect(launch(dir, {}, `OPENCODE_BIN_PATH=/tmp/pwn${NL}`).bin).toBe(join(dir, "cli.js"))
     } finally {
@@ -430,6 +467,18 @@ describe("the launcher sets the allow from its own environment, before any .env 
 describe("PAIR: the upstream lines the statements rest on", () => {
   const core = path.join(import.meta.dir, "..", "..", "..", "core", "src")
   const util = path.join(import.meta.dir, "..", "..", "..", "util", "src")
+  const cli = path.join(import.meta.dir, "..", "..", "..", "cli", "src")
+
+  test("the background service's record is service.json (or service-<channel>.json) under the config directory, and its `env` is applied over the spawned environment", () => {
+    const service = source(join(cli, "services", "service-config.ts"))
+    expect(service).toContain(
+      'if (channel === "latest" || channel === "dev" || channel === "beta" || channel === "next") return "service.json"',
+    )
+    expect(service).toContain('return `service-${channel.replace(/[^a-zA-Z0-9._-]/g, "-")}.json`')
+    expect(service).toContain("configFile: path.join(global.config, name)")
+    expect(service).toContain("env: processEnv((yield* read()).env)")
+    expect(service).toContain("env: Schema.optional(Schema.Record(Schema.String, Schema.String))")
+  })
 
   test("a discovered plugin is an absolute path under plugin/ or plugins/ of a config directory: a directory, or a .ts/.js file", () => {
     const walk = source(join(core, "plugin/source-directory.ts"))

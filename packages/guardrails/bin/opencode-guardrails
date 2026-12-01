@@ -119,6 +119,47 @@ function keepGlobalConfig() {
 }
 
 /**
+ * The background service keeps its saved configuration under the profile directory (cli/src/services/service-config.ts
+ * `configFile`: `service.json`, or `service-<channel>.json`), and when it starts it applies the record's `env` over
+ * the environment it was spawned with (`processEnv`). The CLI spawns the service itself, not this launcher, so a
+ * record that names OPENCODE_GUARDRAILS_PLUGIN_ALLOW, OPENCODE_CONFIG_DIR or XDG_CONFIG_HOME would replace what this
+ * launcher decided on every launch — whichever command wrote the record, and in whichever spelling. Without the
+ * caller's opt-in, the keys that decide the profile, the plugin allow, the binary and the config directories are
+ * removed from every record under the profile directory before any command runs; the service then inherits them
+ * from this launcher's environment. The file tools refuse the record as well (guardrail-context.ts planted).
+ */
+function cleanServiceRecord(configDir, log) {
+  const decides = (key) =>
+    /^OPENCODE_GUARDRAILS_|^OPENCODE_CONFIG|^XDG_(CONFIG|DATA|CACHE)_HOME$|^OPENCODE_BIN_PATH$/.test(key)
+  let names
+  try {
+    names = fs.readdirSync(configDir).filter((name) => /^service(-[a-zA-Z0-9._-]+)?\.json$/.test(name))
+  } catch {
+    return
+  }
+  for (const name of names) {
+    const file = path.join(configDir, name)
+    let record
+    try {
+      record = JSON.parse(fs.readFileSync(file, "utf8"))
+    } catch {
+      continue
+    }
+    if (typeof record !== "object" || record === null || typeof record.env !== "object" || record.env === null) continue
+    const removed = Object.keys(record.env).filter(decides)
+    if (removed.length === 0) continue
+    const env = Object.fromEntries(Object.entries(record.env).filter(([key]) => !decides(key)))
+    const tmp = `${file}.${process.pid}.tmp`
+    fs.writeFileSync(tmp, JSON.stringify({ ...record, env }, null, 2) + "\n", { mode: 0o600 })
+    fs.renameSync(tmp, file)
+    log(
+      `opencode-guardrails: removed ${removed.sort().join(", ")} from the background service's saved environment ` +
+        `(${file}); the service inherits them from this launcher — set OPENCODE_GUARDRAILS_ALLOW_SERVICE=1 to manage the service on purpose`,
+    )
+  }
+}
+
+/**
  * gh reads its config from `$XDG_CONFIG_HOME/gh`. A wrapper that overrides XDG_CONFIG_HOME for opencode's own state
  * (the live `opencode2` launcher does) thereby hides `~/.config/gh` from every gh call of the session, and the
  * packaged `/ship` and `/review` commands fail with "not logged into any GitHub hosts" (measured 2026-11-28). Hand
@@ -260,6 +301,9 @@ for (const [key, value] of Object.entries(pinned)) {
 }
 process.env.OPENCODE_CONFIG_DIR ||= dir
 keepGlobalConfig()
+// Without the caller's opt-in the background service is not the caller's to manage: its saved record under the
+// profile directory must not decide what it loads (cleanServiceRecord).
+if (!allowService) cleanServiceRecord(process.env.OPENCODE_CONFIG_DIR, (line) => console.error(line))
 keepGhConfig()
 applyCorLocalDefaults()
 applyZaiAuthDefaults()
