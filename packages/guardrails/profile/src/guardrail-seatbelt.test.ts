@@ -29,6 +29,7 @@ import {
   rmSync,
   statSync,
   symlinkSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs"
 import { tmpdir } from "node:os"
@@ -191,12 +192,16 @@ describe("S2 wrapper: two lines that become the real shell, re-placed before eve
     const f = ON(fixture())
     const seatbelt = f.seatbelt
     const wrapper = seatbelt.wrap("/bin/zsh")!
-    const first = statSync(wrapper).ino
+    // a re-place writes a new file (mtime now); an early return leaves the mtime where it was put. (Bun on Windows
+    // does not report a stable ino, so the inode number cannot stand for "the same file" there.)
+    const past = new Date("2020-01-01T00:00:00Z")
+    utimesSync(wrapper, past, past)
     expect(seatbelt.wrap("/bin/zsh")).toBe(wrapper)
-    expect(statSync(wrapper).ino).toBe(first)
+    expect(statSync(wrapper).mtimeMs).toBe(past.getTime())
     writeFileSync(wrapper, "#!/bin/sh\necho tampered\n")
     seatbelt.wrap("/bin/zsh")
     expect(readFileSync(wrapper, "utf8")).toBe(wrapperText(process.execPath, seatbelt.profile!, "/bin/zsh"))
+    expect(statSync(wrapper).mtimeMs).toBeGreaterThan(past.getTime())
   })
 
   // Windows reports neither the exec bit nor a link count for a file the way POSIX does (chmod is a no-op there)
