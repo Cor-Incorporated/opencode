@@ -98,12 +98,18 @@ type Result = {
 
 type Failure = {
   readonly error: SessionError.Error
+  /**
+   * The provider stopped the summary below the output the request asked for: its own window ran out, not the summary.
+   * `input` is the prompt it reports, `output` what it generated before stopping.
+   */
+  readonly cut?: { readonly input: number; readonly output: number }
 }
 
 type Prepared = Effect.Success<ReturnType<SessionModelRequest.Interface["compaction"]>>
 
 type Streamed = {
   readonly text: string
+  readonly tokens?: SessionUsage.Recorded
 }
 
 /** A summary run off the critical path: it covers only `messages`, streams no deltas, and bills into `usage`. */
@@ -125,7 +131,10 @@ type Precomputed = {
 }
 
 const NOTHING_TO_COMPACT: Failure = { error: { type: "compaction.unavailable", message: "Nothing to compact yet" } }
-/** After each "too long" rejection, the next attempt aims at this share of the first rejected request's size. */
+/**
+ * After each "too long" rejection, or each reply a slot server cut at its window, the next attempt aims at this share
+ * of the first rejected request's size.
+ */
 const SHRINK_STEPS = [0.85, 0.7, 0.5, 0.35]
 /**
  * The most the measured count may correct the character estimate for text density. Ordinary text runs about
@@ -650,7 +659,8 @@ export const layer = Layer.effect(
      * rejection is about bytes, which inline media almost always accounts for, so one on the unchanged request resends
      * it as text, which carries no media, without counting; one on text counts as "too long". Other provider errors
      * resend the same request under the session's retry policy. A `Failure` from `send` is a reply that cannot be
-     * used, and is never retried.
+     * used, and is never retried; the one exception is a reply a slot server cut at its window, which counts as a
+     * rejection.
      */
     const deliver = Effect.fnUntraced(function* (
       trigger: Trigger,
@@ -682,7 +692,7 @@ export const layer = Layer.effect(
       // unit the provider counts by the ratio it reported for this request, between that margin and the densest text.
       // Without a measurement the character estimate is all there is; the provider then rejects a request that does
       // not fit and the shrink steps take over.
-      const ratio =
+      let ratio =
         shrink.measured === undefined
           ? 1
           : Math.min(
@@ -703,7 +713,7 @@ export const layer = Layer.effect(
           ? shrink.history.messages.find((message) => message.id === previous.id)
           : undefined
       const checkpointSize = checkpoint ? estimateMessage(checkpoint) : 0
-      const measuredEstimateHistory =
+      const measuredEstimateHistory = () =>
         Math.ceil(Math.max(0, estimateRequest(shrink.history) - checkpointSize) * ratio) + checkpointSize
 
       while (true) {
@@ -712,7 +722,7 @@ export const layer = Layer.effect(
           ? undefined
           : (measured ? total(measured) : measuredEstimate(prepared.request)) <= fit
             ? prepared.request
-            : measuredEstimateHistory <= target
+            : measuredEstimateHistory() <= target
               ? shrink.history
               : undefined
         const request =
@@ -737,7 +747,29 @@ export const layer = Layer.effect(
         const attempt = yield* Effect.result(send(request, size))
         if (Result.isSuccess(attempt)) return attempt.success
         const cause = attempt.failure
-        if (!(cause instanceof AIError)) return yield* Effect.fail(cause)
+        if (!(cause instanceof AIError)) {
+          if (cause.cut === undefined) return yield* Effect.fail(cause)
+          // A slot server does not reject a prompt that leaves too little room: it fills its window and stops below
+          // the output the request asked for (measured 2026-12-01: a 126856-token prompt in a 131072-token slot
+          // ended `length` at 4216 tokens of a 16384-token request, after a model switch left no measured count and
+          // a Japanese transcript ran the character estimate 2.8 times low). The prompt it reports is the size to
+          // shrink from, and it corrects the character estimate as a measured count would. The request that was cut
+          // does not go out unchanged again.
+          const step = SHRINK_STEPS[rejections]
+          if (step === undefined) return yield* Effect.fail<Failure>(cause)
+          // A slot that cut the reply filled its window: that total is the size to shrink from, whatever an earlier
+          // rejection estimated, and every later cut of the same slot reports the same one.
+          rejected = cause.cut.input + cause.cut.output
+          ratio = Math.min(
+            MAX_ESTIMATE_RATIO,
+            Math.max(1 + SessionModelRequest.ESTIMATE_ERROR, cause.cut.input / Math.max(1, estimateRequest(request))),
+          )
+          asText = true
+          target = Math.floor(rejected * step)
+          fit = target
+          rejections++
+          continue
+        }
         const error = toSessionError(cause)
         const tooLarge = cause.reason._tag === "InvalidRequest" && cause.reason.classification === "payload-too-large"
 
@@ -874,9 +906,8 @@ export const layer = Layer.effect(
             }
 
             if (LLMEvent.is.stepFinish(event)) {
-              return spend(sessionID, SessionUsage.record(event.usage, context.model.cost), background?.usage).pipe(
-                Effect.as(streamed),
-              )
+              const recorded = SessionUsage.record(event.usage, context.model.cost)
+              return spend(sessionID, recorded, background?.usage).pipe(Effect.as({ ...streamed, tokens: recorded }))
             }
 
             if (!LLMEvent.is.finish(event)) return Effect.succeed(streamed)
@@ -894,11 +925,40 @@ export const layer = Layer.effect(
                 return Effect.fail(
                   new AIError({ reason: new UnknownProviderError({ message: "Compaction generation failed" }) }),
                 )
-              case "length":
+              case "length": {
+                // A reply that used all the output it asked for is a summary that is too long, which shrinking the
+                // transcript cannot fix. One that stopped short was cut by the provider's own window: a slot server
+                // fills its window instead of rejecting the prompt, so the estimate undersold it exactly as a
+                // rejection would, and `deliver` shrinks from the prompt the provider reports. The window as the
+                // catalog reports it is what was filled, within a little slack; a reply that stopped short of it was
+                // cut by something else, a provider's own output cap, which shrinking cannot fix either. A reply
+                // without usage reports nothing, so it fills no window and is not a cut. A model whose window the
+                // catalog does not report has no gate: every short `length` is then a cut, bounded by the steps.
+                const tokens = streamed.tokens?.tokens
+                const generated = tokens === undefined ? undefined : tokens.output + tokens.reasoning
+                const window = inputWindow(context.model.limit)
+                const filled = tokens === undefined ? 0 : promptTokens(tokens) + (generated ?? 0)
+                const near = window <= 0 || filled >= window - Math.max(1024, Math.floor(window * 0.02))
+                if (
+                  tokens !== undefined &&
+                  generated !== undefined &&
+                  request.maxTokens !== undefined &&
+                  generated < request.maxTokens &&
+                  near
+                )
+                  return Effect.fail<Failure>({
+                    error: {
+                      type: "compaction.failed",
+                      message: "Compaction summary was cut by the provider's window",
+                    },
+                    // The prompt counts the summary prompt too, a percent or two of the request: conservative.
+                    cut: { input: promptTokens(tokens), output: generated },
+                  })
                 return unusable({
                   type: "compaction.failed",
                   message: "Compaction summary reached the output token limit",
                 })
+              }
               case "content-filter":
                 return unusable(contentFilterError("Compaction summary was blocked by the provider", event.reason))
               default:
