@@ -42,6 +42,7 @@ import {
   createSeatbelt,
   KERNEL_REFUSAL,
   realish,
+  sbplString,
   SEATBELT_FLAG,
   SEATBELT_NOTE,
   seatbeltEnabled,
@@ -72,7 +73,7 @@ function fixture() {
   const ctx = { runtimes, input: { client: {} as never, directory: project, worktree: project } }
   const env: Record<string, string | undefined> = { XDG_STATE_HOME: state }
   const make = (overrides: Partial<typeof ctx> = {}, given: Partial<{ platform: string; sandboxExec: string }> = {}) =>
-    createSeatbelt({ ...ctx, ...overrides }, { env, platform: "darwin", sandboxExec: "/usr/bin/true", ...given })
+    createSeatbelt({ ...ctx, ...overrides }, { env, platform: "darwin", sandboxExec: process.execPath, ...given })
   const seatbelt = make()
   const profile = () =>
     readFileSync(path.join(seatbelt.dir!, "zsh"), "utf8").split(" -p '")[1]!.split("' '/bin/zsh'")[0]!
@@ -111,8 +112,11 @@ describe("S1 gate: the shell is swapped only when the seatbelt is on, and it fai
 
   test("on, on another platform: every command fails closed, in words that name the flag and the binary", () => {
     const f = ON(fixture())
+    // the "existing" binary is bun itself, so the row reads on every platform
     expect(() => f.make({}, { platform: "linux" }).wrap("/bin/zsh")).toThrow(
-      new RegExp(`${SEATBELT_FLAG}=1 but /usr/bin/true is missing; unset the flag to run without the sandbox`),
+      new RegExp(
+        `${SEATBELT_FLAG}=1 but ${escapeRegExp(process.execPath)} is missing; unset the flag to run without the sandbox`,
+      ),
     )
     expect(existsSync(path.join(f.state, "opencode"))).toBe(false)
   })
@@ -131,7 +135,7 @@ describe("S1 gate: the shell is swapped only when the seatbelt is on, and it fai
     const seatbelt = createSeatbelt(f.ctx, {
       env: { XDG_STATE_HOME: path.join(f.base, "not-a-dir", "state"), [SEATBELT_FLAG]: "1" },
       platform: "darwin",
-      sandboxExec: "/usr/bin/true",
+      sandboxExec: process.execPath,
     })
     expect(() => seatbelt.wrap("/bin/zsh")).toThrow(
       new RegExp(
@@ -156,7 +160,7 @@ describe("S2 wrapper: two lines that become the real shell, re-placed before eve
       const wrapper = seatbelt.wrap(shell)!
       expect(path.basename(wrapper)).toBe(path.basename(shell))
       expect(path.dirname(wrapper)).toBe(seatbelt.dir)
-      expect(readFileSync(wrapper, "utf8")).toBe(wrapperText("/usr/bin/true", seatbelt.profile!, shell))
+      expect(readFileSync(wrapper, "utf8")).toBe(wrapperText(process.execPath, seatbelt.profile!, shell))
     }
   })
 
@@ -183,7 +187,7 @@ describe("S2 wrapper: two lines that become the real shell, re-placed before eve
     },
   )
 
-  test("re-placed when its bytes, its mode or its link count changed; left alone otherwise", () => {
+  test("re-placed when its bytes changed; left alone otherwise", () => {
     const f = ON(fixture())
     const seatbelt = f.seatbelt
     const wrapper = seatbelt.wrap("/bin/zsh")!
@@ -192,7 +196,14 @@ describe("S2 wrapper: two lines that become the real shell, re-placed before eve
     expect(statSync(wrapper).ino).toBe(first)
     writeFileSync(wrapper, "#!/bin/sh\necho tampered\n")
     seatbelt.wrap("/bin/zsh")
-    expect(readFileSync(wrapper, "utf8")).toBe(wrapperText("/usr/bin/true", seatbelt.profile!, "/bin/zsh"))
+    expect(readFileSync(wrapper, "utf8")).toBe(wrapperText(process.execPath, seatbelt.profile!, "/bin/zsh"))
+  })
+
+  // Windows reports neither the exec bit nor a link count for a file the way POSIX does (chmod is a no-op there)
+  test.skipIf(process.platform === "win32")("re-placed when its mode or its link count changed", () => {
+    const f = ON(fixture())
+    const seatbelt = f.seatbelt
+    const wrapper = seatbelt.wrap("/bin/zsh")!
     chmodSync(wrapper, 0o644)
     seatbelt.wrap("/bin/zsh")
     expect(statSync(wrapper).mode & 0o111).toBe(0o111)
@@ -227,8 +238,10 @@ describe("S3 profile: allow default, deny the enforced set", () => {
     f.seatbelt.wrap("/bin/zsh")
     const p = f.profile()
     expect(p.startsWith("(version 1)\n(allow default)\n(deny file-write*\n")).toBe(true)
-    for (const runtime of f.runtimes) expect(p).toContain(`  (subpath "${realish(runtime)}")\n`)
-    expect(p).toContain(`  (subpath "${path.join(realish(f.state), "opencode", "guardrails", "seatbelt")}")\n`)
+    for (const runtime of f.runtimes) expect(p).toContain(`  (subpath "${sbplString(realish(runtime))}")\n`)
+    expect(p).toContain(
+      `  (subpath "${sbplString(path.join(realish(f.state), "opencode", "guardrails", "seatbelt"))}")\n`,
+    )
   })
 
   test("the Location-wide rules: every runtime, the plugin surfaces, .env and its exemptions", () => {
@@ -260,10 +273,11 @@ describe("S3 profile: allow default, deny the enforced set", () => {
         ...ancestorsOf(f.project),
         ...ancestorsOf(f.runtimes[1]!),
       ]),
-    ]
+    ].map(sbplString)
     expect(new Set(literals)).toEqual(new Set(expected))
     expect(literals).toHaveLength(expected.length)
-    expect(literals).not.toContain("/")
+    // the root of the disk is never an entry (it cannot be renamed anyway)
+    expect(literals).not.toContain(sbplString(path.parse(realish(f.project)).root))
   })
 
   test("the IPC and re-exec deny list, and the sandbox-exec binary unreadable from inside", () => {
@@ -303,10 +317,10 @@ describe("S3 profile: allow default, deny the enforced set", () => {
     seatbelt.wrap("/bin/zsh")
     const p = readFileSync(path.join(seatbelt.dir!, "zsh"), "utf8").split(" -p '")[1]!.split("' '/bin/zsh'")[0]!
     const literals = [...p.matchAll(/^  \(literal "(.+)"\)$/gm)].map((match) => match[1])
-    expect(literals).toContain(realish(sub))
-    expect(literals).toContain(realish(f.project))
-    expect(literals).not.toContain("/")
-    expect(literals).not.toContain(path.join(realish(sub), ".opencode", "guardrails"))
+    expect(literals).toContain(sbplString(realish(sub)))
+    expect(literals).toContain(sbplString(realish(f.project)))
+    expect(literals).not.toContain(sbplString(path.parse(realish(f.project)).root))
+    expect(literals).not.toContain(sbplString(path.join(realish(sub), ".opencode", "guardrails")))
   })
 
   test.skipIf(process.platform === "win32")("a path spelled through a symlink is written as where it points", () => {
@@ -326,9 +340,9 @@ describe("S3 profile: allow default, deny the enforced set", () => {
     ON(f)
     seatbelt.wrap("/bin/zsh")
     const p = readFileSync(path.join(seatbelt.dir!, "zsh"), "utf8").split(" -p '")[1]!.split("' '/bin/zsh'")[0]!
-    expect(p).toContain(`(subpath "${realpathSync.native(f.project)}/.opencode/guardrails")`)
-    expect(p).toContain(`(literal "${realpathSync.native(f.project)}")`)
-    expect(p).not.toContain(link.replaceAll("\\", "/"))
+    expect(p).toContain(`(subpath "${sbplString(realpathSync.native(f.project))}/.opencode/guardrails")`)
+    expect(p).toContain(`(literal "${sbplString(realpathSync.native(f.project))}")`)
+    expect(p).not.toContain(sbplString(link.replaceAll("\\", "/")))
   })
 })
 
@@ -532,4 +546,7 @@ function ancestorsOf(file: string) {
   for (let current = realish(file); current !== path.parse(current).root; current = path.dirname(current))
     out.push(current)
   return out
+}
+function escapeRegExp(text: string) {
+  return text.replaceAll(/[.*+?^${}()|[\]\\]/g, "\\$&")
 }

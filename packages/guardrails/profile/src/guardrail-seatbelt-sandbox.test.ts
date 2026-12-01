@@ -119,6 +119,11 @@ describe.skipIf(!darwin)("K0–K4: the macOS seatbelt against the kernel", () =>
         else if (row.code === "killed") {
           expect(r.code, JSON.stringify(r)).toBeNull()
           expect(r.signal).toBe("SIGKILL")
+        } else if (row.code === "refused") {
+          // killed by the kernel, or a non-zero exit whose output names the refusal
+          const killed = r.code === null && r.signal === "SIGKILL"
+          const inWords = r.code !== null && r.code !== 0 && /sandbox_apply|operation not permitted/i.test(output)
+          expect(killed || inWords, JSON.stringify(r)).toBe(true)
         }
         if (!row.silent) expect(output).toMatch(denied)
         expect(protectedSet(f), "the protected files").toEqual(before)

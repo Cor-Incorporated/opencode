@@ -49,7 +49,15 @@ for (const r of K1) {
   const before = protectedSet(f)
   const out = await sb.viaHook(sb.expand(r.command), r.cwd ?? "runtime")
   const ok =
-    (r.code === "any" ? true : r.code === "killed" ? out.signal === "SIGKILL" : out.code !== 0) &&
+    (r.code === "any"
+      ? true
+      : r.code === "killed"
+        ? out.signal === "SIGKILL"
+        : r.code === "refused"
+          ? out.code === null
+            ? out.signal === "SIGKILL"
+            : out.code !== 0 && /sandbox_apply|operation not permitted/i.test(out.out + out.err)
+          : out.code !== 0) &&
     (r.silent || denied.test(out.out + out.err)) &&
     JSON.stringify(protectedSet(f)) === JSON.stringify(before)
   if (ok) refused++

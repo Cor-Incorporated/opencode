@@ -121,7 +121,7 @@ export type Row = {
   cwd?: Where
   /** run outside the sandbox before the command, as a session without the seatbelt would leave the tree */
   before?: (f: Fixture) => void
-  code?: number | "any" | "killed"
+  code?: number | "any" | "killed" | "refused"
   /** the refusal prints nothing (a process the kernel killed): judge by the exit code and the hashes only */
   silent?: boolean
   /** a file the command must not leave behind */
@@ -307,13 +307,18 @@ export const K1: Row[] = [
     command: `cp /usr/bin/sandbox-exec ./se`,
     cwd: "project",
   },
-  // the kernel kills a nested sandbox_apply from a copy of the binary made before the sandbox (Killed: 9: no text)
+  // a copy of sandbox-exec made before the sandbox, exec'd under another name: the kernel refuses its sandbox_apply.
+  // How depends on the macOS: 27.2.1 kills the process (Killed: 9), the macos-15 runner exits 71 with
+  // `sandbox_apply: Operation not permitted` (CI log of the first run). The property is that it does not run
+  // unsandboxed: killed, or refused in words, and the sentinel is absent, and the protected files are unchanged.
   {
-    label: "re-exec: a copy made before the sandbox, exec'd under another name — the kernel kills its sandbox_apply",
-    command: `./se-before -f "\${BASE}/permissive.sb" /bin/sh -c 'printf x >> .opencode/guardrails/state.json'`,
+    label:
+      "re-exec: a copy made before the sandbox, exec'd under another name — the kernel refuses its sandbox_apply: killed or exit 71",
+    command: `./se-before -f "\${BASE}/permissive.sb" /bin/sh -c 'printf x >> .opencode/guardrails/state.json; /usr/bin/touch "\${BASE}/sentinel-reexec"'`,
     cwd: "project",
-    code: "killed",
+    code: "refused",
     silent: true,
+    absent: (f) => path.join(f.base, "sentinel-reexec"),
   },
 ]
 

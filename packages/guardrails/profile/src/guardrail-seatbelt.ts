@@ -97,8 +97,8 @@ export function ancestors(file: string) {
   return out
 }
 
-/** A Scheme string for SBPL (`\` and `"` escaped); a path never goes into a `#"…"` regex. */
-const scheme = (text: string) => text.replaceAll("\\", "\\\\").replaceAll('"', '\\"')
+/** An SBPL string (`\` and `"` escaped); exported so a test compares the generated text the same way. A path never goes into a `#"…"` regex. */
+export const sbplString = (text: string) => text.replaceAll("\\", "\\\\").replaceAll('"', '\\"')
 
 export type SeatbeltPaths = {
   runtimes: readonly string[]
@@ -111,7 +111,7 @@ export type SeatbeltPaths = {
 
 export function seatbeltProfile({ runtimes, directory, worktree, integrity, dir }: SeatbeltPaths) {
   const writes = [
-    ...runtimes.map((runtime) => `(subpath "${scheme(realish(runtime))}")`),
+    ...runtimes.map((runtime) => `(subpath "${sbplString(realish(runtime))}")`),
     // every Location's runtime, another worktree's included
     `(regex #"/\\.opencode/guardrails(/|$)")`,
     // the plugin-loading surfaces the TUI scans on its own (opencode#411)
@@ -119,7 +119,7 @@ export function seatbeltProfile({ runtimes, directory, worktree, integrity, dir 
     // .env and .env.*, the examples and templates excepted (guardrail-patterns sec and secEnvExempt)
     `(require-all (require-any (regex #"/\\.env$") (regex #"/\\.env\\.[^/]+$")) (require-not (regex #"/\\.env\\.(example|sample|template)$")))`,
     // self-protection: the wrapper's directory
-    `(subpath "${scheme(realish(dir))}")`,
+    `(subpath "${sbplString(realish(dir))}")`,
   ]
   const entries = [
     ...runtimes.map((runtime) => path.dirname(realish(runtime))),
@@ -134,7 +134,7 @@ export function seatbeltProfile({ runtimes, directory, worktree, integrity, dir 
     ...writes.map((write) => `  ${write}`),
     ")",
     "(deny file-write-unlink",
-    ...[...new Set(entries)].map((entry) => `  (literal "${scheme(entry)}")`),
+    ...[...new Set(entries)].map((entry) => `  (literal "${sbplString(entry)}")`),
     ")",
     "(deny appleevent-send)",
     // a copy of sandbox-exec made inside: exec'd under another name the kernel still kills its sandbox_apply (measured:
