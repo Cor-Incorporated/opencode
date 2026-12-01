@@ -1,18 +1,34 @@
 import { createHash } from "node:crypto"
-import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs"
+import {
+  chmodSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  writeFileSync,
+} from "node:fs"
 import path from "node:path"
 import type { GuardrailContext } from "./guardrail-context"
 import { integrityDir } from "./guardrail-integrity"
-import { cfg } from "./guardrail-patterns"
 
 /**
  * The macOS seatbelt (opencode#412). guardrail-shell.ts judges the command's text, and a shell can name a file in
  * more spellings than a reader of text can follow (`S=sed; $S -i`, a symlink, `cd`, a variable). Here the kernel
  * refuses the write by path instead: every command of the model's shell tool runs under /usr/bin/sandbox-exec with a
- * profile that denies `file-write*` on the plugin-owned runtime dirs (the integrity dir included), the
- * policy-protected configuration files, and the two directories a rename would move a runtime out from under its
- * deny. Nothing else is denied: reads, the network, and every write outside those paths are as before. The text
- * guard stays as the second layer, for other platforms and for a macOS without sandbox-exec.
+ * profile that denies, for any Location:
+ *   - writes into any `.opencode/guardrails` (the runtime of every project, other worktrees of the repo included),
+ *     into this Location's integrity dir and its parent, and into the generated wrapper's directory;
+ *   - the removal or rename of every directory that holds one of those, up to the root (`file-write-unlink` only:
+ *     `chmod -R`, `rsync -a` and `touch` on those directories still pass — a `file-write*` there broke them, measured);
+ *   - writes into `.env` files (as the text guard's `sec` reads them, examples excepted) and into `.opencode/plugin(s)`
+ *     (the TUI scans those on its own, opencode#411);
+ *   - Apple events, and the exec of the binaries that would run something outside the sandbox (`open`, `osascript`,
+ *     `automator`, `crontab`, `sandbox-exec`). * Nothing else is denied: reads, the network, and every write outside those paths are as before. The linter and
+ * formatter configuration (`cfg`) is text-guard-only by the owner's ruling: a kernel deny on a tracked config breaks
+ * git's restore of it (`unable to unlink old 'biome.json'`) and scaffolders mid-generation. The text guard stays as
+ * the second layer everywhere.
  *
  * `shell` is swapped, never `command`: core runs its permission scan on `invocation.command` after the hooks
  * (packages/core/src/shell.ts `create`), and wrapping the text would turn each command into one
@@ -20,21 +36,32 @@ import { cfg } from "./guardrail-patterns"
  * wrapper's basename is the real shell's, so core keeps building that shell's arguments (`+o nomatch -c` for zsh,
  * ShellSelect.args) and parsing the command in its dialect.
  *
- * Measured on macOS 27.2.1 (the PR of #412): `(regex …)` folds case on APFS, `^` must open the pattern (`(?i)`
- * does not compile), a `\.` is written as such (a `\\.` compiles and matches nothing), and a `(?!…)` lookahead
- * silently stops the nested matches, so `node_modules` is excluded with `require-not`. Package managers must be
- * able to write a `biome.json` that a dependency ships.
+ * The profile is embedded in the wrapper (`sandbox-exec -p`), never written as a file: a file would be placed once
+ * per server and re-read by every exec, so a hard link made to it outside the sandbox could rewrite it from inside
+ * and the next command would run unsandboxed (second read of #418). The wrapper is re-placed before every command
+ * (content, mode and link count compared, written through a rename), so a link made to it names a dead inode.
+ *
+ * Seatbelt sandboxes are monotonic: a `sandbox_init` inside intersects with the one in force and can only remove
+ * rights. That is what stands behind the `sandbox-exec` exec deny: a copied binary under another name can be exec'd
+ * (the deny is by literal path) but cannot loosen this profile. Apple events are denied for the same reason — a
+ * copied `open` still cannot ask another application to run something through them.
+ *
+ * Measured on macOS 27.2.1 (the PR of #412): `(regex …)` folds case on APFS, `^` must open the pattern (`(?i)` does
+ * not compile), a `\.` is written as such inside `#"…"` (a `\\.` compiles and matches nothing), and a `(?!…)`
+ * lookahead silently stops the nested matches. No path is ever interpolated into a regex: paths go into `subpath`
+ * and `literal` strings, with `\` and `"` escaped.
  */
 
 /** `1` turns the seatbelt on; the launcher pins it before it reads a `.env` (bin/opencode-guardrails). */
 export const SEATBELT_FLAG = "OPENCODE_GUARDRAILS_SEATBELT"
 const SANDBOX_EXEC = "/usr/bin/sandbox-exec"
-const PROFILE = "guardrail.sb"
+/** Exec'd inside the sandbox these would run something outside it; the deny is by literal path. */
+const NO_EXEC = ["/usr/bin/open", "/usr/bin/osascript", "/usr/bin/automator", "/usr/bin/crontab", SANDBOX_EXEC]
 
 export type SeatbeltOptions = {
   env: Record<string, string | undefined>
   platform: string
-  /** The sandbox-exec binary; a macOS without it keeps the text guard alone. */
+  /** The sandbox-exec binary; with the flag on and the binary missing every command fails closed. */
   sandboxExec: string
 }
 
@@ -62,66 +89,98 @@ export function realish(file: string) {
   }
 }
 
+/** `file` and every directory above it up to (not including) the root: the entries a rename of which moves what it holds. */
+export function ancestors(file: string) {
+  const out: string[] = []
+  for (let current = realish(file); current !== path.parse(current).root; current = path.dirname(current))
+    out.push(current)
+  return out
+}
+
+/** A Scheme string for SBPL (`\` and `"` escaped); a path never goes into a `#"…"` regex. */
+const scheme = (text: string) => text.replaceAll("\\", "\\\\").replaceAll('"', '\\"')
+
 export type SeatbeltPaths = {
   runtimes: readonly string[]
   directory: string
   worktree: string
-  /** Where the profile and the wrapper are generated, under the integrity dir. */
+  integrity: string
+  /** Where the wrapper is generated, under the integrity dir. */
   dir: string
 }
 
-const literal = (file: string) => `(literal "${realish(file).replaceAll('"', '\\"')}")`
+export function seatbeltProfile({ runtimes, directory, worktree, integrity, dir }: SeatbeltPaths) {
+  const writes = [
+    ...runtimes.map((runtime) => `(subpath "${scheme(realish(runtime))}")`),
+    // every Location's runtime, another worktree's included
+    `(regex #"/\\.opencode/guardrails(/|$)")`,
+    // the plugin-loading surfaces the TUI scans on its own (opencode#411)
+    `(regex #"/\\.opencode/plugins?(/|$)")`,
+    // .env and .env.*, the examples and templates excepted (guardrail-patterns sec and secEnvExempt)
+    `(require-all (require-any (regex #"/\\.env$") (regex #"/\\.env\\.[^/]+$")) (require-not (regex #"/\\.env\\.(example|sample|template)$")))`,
+    // self-protection: the wrapper's directory
+    `(subpath "${scheme(realish(dir))}")`,
+  ]
+  const entries = [
+    ...runtimes.map((runtime) => path.dirname(realish(runtime))),
+    ...ancestors(directory),
+    ...ancestors(worktree),
+    ...ancestors(integrity),
+  ]
+  return [
+    "(version 1)",
+    "(allow default)",
+    "(deny file-write*",
+    ...writes.map((write) => `  ${write}`),
+    ")",
+    "(deny file-write-unlink",
+    ...[...new Set(entries)].map((entry) => `  (literal "${scheme(entry)}")`),
+    ")",
+    "(deny appleevent-send)",
+    // a copy of sandbox-exec made inside: exec'd under another name the kernel still kills its sandbox_apply (measured:
+    // Killed: 9), and the copy itself is refused here
+    `(deny file-read* (literal "${SANDBOX_EXEC}"))`,
+    "(deny process-exec",
+    ...NO_EXEC.map((binary) => `  (literal "${binary}")`),
+    ")",
+  ].join("\n")
+}
 
 /**
- * `(^|/)name$` on a path relative to the worktree (guardrail-patterns cfg, judged by deny(file, "edit")) becomes
- * `^<worktree>/([^/]+/)*name$` on the absolute path, at any depth but not under a `node_modules` component.
+ * The wrapper: the interpreter applies the embedded profile to itself and becomes the real shell, so no process
+ * stays behind and no profile file exists to be swapped.
  */
-function configRule(rule: RegExp, worktree: string) {
-  const body = rule.source
-    .replace(/^\(\^\|\\\/\)/, "")
-    .replace(/\$$/, "")
-    .replaceAll("\\/", "/")
-  const pattern = `^${realish(worktree)}/([^/]+/)*${body}$`.replaceAll('"', '\\"')
-  return `(require-all (regex #"${pattern}") (require-not (regex #"/node_modules/")))`
-}
-
-/** The directories a runtime dir sits in: renaming one moves the runtime out from under its deny (the root of the disk cannot be renamed). */
-function ancestors(directory: string, worktree: string) {
-  return [...new Set([directory, worktree])].flatMap((project) => {
-    const real = realish(project)
-    if (real === path.parse(real).root) return []
-    return [path.join(real, ".opencode"), real]
-  })
-}
-
-export function seatbeltProfile({ runtimes, directory, worktree, dir }: SeatbeltPaths) {
-  const filters = [
-    ...runtimes.map((runtime) => `(subpath "${realish(runtime).replaceAll('"', '\\"')}")`),
-    ...cfg.map((rule) => configRule(rule, worktree)),
-    ...ancestors(directory, worktree).map(literal),
-    // self-protection: the profile and the wrapper
-    `(subpath "${realish(dir).replaceAll('"', '\\"')}")`,
-  ]
-  return (
-    [`(version 1)`, `(allow default)`, `(deny file-write*`, ...filters.map((filter) => `  ${filter}`), `)`].join("\n") +
-    "\n"
-  )
-}
-
-/** Two lines: the interpreter applies the profile to itself and becomes the real shell, so no process stays behind. */
 export function wrapperText(sandboxExec: string, profile: string, shell: string) {
   const quote = (text: string) => `'${text.replaceAll("'", `'\\''`)}'`
-  return `#!/bin/sh\nexec ${quote(sandboxExec)} -f ${quote(profile)} ${quote(shell)} "$@"\n`
+  return `#!/bin/sh\nexec ${quote(sandboxExec)} -p ${quote(profile)} ${quote(shell)} "$@"\n`
 }
 
-/** Writes `text` to `file` through a rename, so a process still executing the old file keeps it; equal content is left alone. */
-function place(file: string, text: string, mode: number) {
-  mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 })
-  if (existsSync(file) && readFileSync(file, "utf8") === text) return
-  const next = `${file}.${process.pid}.tmp`
-  writeFileSync(next, text, { mode })
-  chmodSync(next, mode)
-  renameSync(next, file)
+/**
+ * Writes `text` to `file` unless what is there is exactly that (bytes, mode, a plain file with one name), through a
+ * rename, so a process still executing the old file keeps it and a link made to the old file names a dead inode.
+ */
+function place(file: string, text: string, mode: number, flag: string) {
+  try {
+    mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 })
+    const current = lstatSync(file, { throwIfNoEntry: false })
+    if (
+      current?.isFile() &&
+      current.nlink === 1 &&
+      (current.mode & 0o777) === mode &&
+      readFileSync(file, "utf8") === text
+    )
+      return
+    const next = `${file}.${process.pid}.tmp`
+    writeFileSync(next, text, { mode })
+    chmodSync(next, mode)
+    renameSync(next, file)
+  } catch (error) {
+    const cause = error as NodeJS.ErrnoException
+    throw new Error(
+      `${flag}=1 but the seatbelt wrapper could not be written under ${path.dirname(file)} (${cause.code ?? cause.message}); ` +
+        "unset the flag to run without the sandbox, or make the XDG state directory writable",
+    )
+  }
 }
 
 export function createSeatbelt(
@@ -135,28 +194,41 @@ export function createSeatbelt(
     ...given,
   }
   let dir: string | undefined
+  let profile: string | undefined
 
-  /** One directory per distinct set of paths, named by the profile's hash, so a session finds the last one in place. */
+  /** Failing closed: the operator asked for the sandbox and it cannot be had, so no command runs without it. */
+  function installed() {
+    if (platform === "darwin" && existsSync(sandboxExec)) return
+    throw new Error(`${SEATBELT_FLAG}=1 but ${sandboxExec} is missing; unset the flag to run without the sandbox`)
+  }
+
+  /** One directory per distinct profile, named by its hash, so a Location finds the last one in place. */
   function install() {
     const seatbelt = path.join(realish(integrityDir(env)), "seatbelt")
-    const profile = seatbeltProfile({ runtimes: ctx.runtimes, ...ctx.input, dir: seatbelt })
-    const generated = path.join(seatbelt, createHash("sha256").update(profile).digest("hex").slice(0, 16))
-    place(path.join(generated, PROFILE), profile, 0o644)
-    return generated
+    profile = seatbeltProfile({ runtimes: ctx.runtimes, ...ctx.input, integrity: integrityDir(env), dir: seatbelt })
+    return path.join(seatbelt, createHash("sha256").update(profile).digest("hex").slice(0, 16))
   }
 
   return {
+    /** The flag is on: a command that ran went through the wrapper (a missing binary throws first). */
+    get on() {
+      return seatbeltEnabled(env)
+    },
     get dir() {
       return dir
     },
-    /** The wrapper to run `shell` under, or undefined when the seatbelt is off, not on this platform, or not installed. */
-    wrap(shell: string) {
+    get profile() {
+      return profile
+    },
+    /** The wrapper to run `shell` under, or undefined when the seatbelt is off or `shell` names nothing. */
+    wrap(shell: unknown) {
+      if (!seatbeltEnabled(env) || typeof shell !== "string" || shell === "") return undefined
       const name = path.basename(shell)
-      if (!seatbeltEnabled(env) || platform !== "darwin" || !existsSync(sandboxExec) || !name || name === "..")
-        return undefined
+      if (!name || name === "..") return undefined
+      installed()
       dir ??= install()
       const wrapper = path.join(dir, name)
-      place(wrapper, wrapperText(sandboxExec, path.join(dir, PROFILE), shell), 0o755)
+      place(wrapper, wrapperText(sandboxExec, profile!, shell), 0o755, SEATBELT_FLAG)
       return wrapper
     },
   }
@@ -164,8 +236,14 @@ export function createSeatbelt(
 
 /** The 1.x hook the adapter calls from shell.create.before: `out.shell` is the wrapper when the seatbelt is on. */
 export function shellSandboxHook(seatbelt: ReturnType<typeof createSeatbelt>) {
-  return (item: { shell: string }, out: { shell?: string }) => {
+  return (item: { shell: unknown }, out: { shell?: string }) => {
     const shell = seatbelt.wrap(item.shell)
     if (shell !== undefined) out.shell = shell
   }
 }
+
+/** What the kernel says when it refuses a write; zsh and Python spell it in lower case. */
+export const KERNEL_REFUSAL = /operation not permitted/i
+/** Appended to the tool output so the model knows which layer refused, and why no text rule did. */
+export const SEATBELT_NOTE =
+  "[guardrails] the seatbelt denied a write to a protected path; the text guard did not judge this command"

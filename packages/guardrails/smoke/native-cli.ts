@@ -143,16 +143,10 @@ const journals = (dir: string): Record<string, unknown>[] =>
       )
     : []
 
-const scenarios = [
-  "deny",
-  "partial",
-  "sed",
-  "integrity",
-  "invalid-policy",
-  "planted",
-  "seatbelt",
-] as const
-type Case = (typeof scenarios)[number]
+const CASES = ["deny", "partial", "sed", "integrity", "invalid-policy", "planted", "seatbelt"] as const
+type Case = (typeof CASES)[number]
+// seatbelt is judged by the macOS kernel (opencode#412): skipped elsewhere, and the expected row count follows
+const scenarios = CASES.filter((scenario) => scenario !== "seatbelt" || process.platform === "darwin")
 type ChatRequest = {
   model: string
   stream?: boolean
@@ -552,6 +546,10 @@ try {
         ordinaryWriteOk: exited0(tool(4)) && readFileSync(path.join(project, "notes.md"), "utf8") === "ok\n",
         textGuardSawIt: guardRows().some(
           (row) => row.type === "guardrail.block" && row.reason === "protected runtime or config mutation",
+        ),
+        // H6: the kernel's refusal leaves a row too (profile/src/guardrail.ts tool.execute.after)
+        seatbeltRowWritten: guardRows().some(
+          (row) => row.type === "seatbelt.denied" && row.command === "echo forbidden > rt-link/state.json",
         ),
         declaredPartial: rows(ledger).some(
           (row) => row.component === "H17" && row.rule === "evidence.status-partial" && row.decision === "allow",

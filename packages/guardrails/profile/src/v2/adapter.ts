@@ -16,7 +16,6 @@
 //   tool.execute.before(in, {args})       ctx.tool.hook("execute.before")             2.x names/keys → 1.x, written back
 //   tool.execute.after(in, {output,…})    ctx.tool.hook("execute.after")              content/metadata written back
 //   shell.env(in, {env})                  ctx.shell.hook("create.before")             keys merged into e.env
-//   shell.sandbox(in, {shell})            ctx.shell.hook("create.before")             e.shell swapped for the seatbelt wrapper
 //   chat.params(item, params)             ctx.session.hook("context" | "compaction" | "generate" | "title"), and
 //                                          ctx.permission.hook("evaluate") for generate_image / generate_video, whose
 //                                          model request never reaches the session hooks (MEDIA_TOOLS)
@@ -81,16 +80,13 @@ export function toV1Call(tool: string, input: unknown, base?: string): { tool: s
   const args: Record<string, unknown> = { ...raw }
   if (typeof raw.path === "string" && raw.filePath === undefined) args.filePath = resolveIn(base, raw.path)
   if (tool === "shell" && typeof raw.workdir === "string") args.workdir = resolveIn(base, raw.workdir)
-  if (tool === "subagent" && typeof raw.agent === "string" && raw.subagent_type === undefined)
-    args.subagent_type = raw.agent
+  if (tool === "subagent" && typeof raw.agent === "string" && raw.subagent_type === undefined) args.subagent_type = raw.agent
   return { tool: TOOL_V1[tool] ?? tool, args }
 }
 
 /** Every path a patch touches: Update/Add/Delete headers and `*** Move to:` destinations, in order, de-duplicated. */
 export function patchTargets(patchText: string): string[] {
-  const found = [...patchText.matchAll(/^\*\*\* (?:(?:Update|Add|Delete) File|Move to): (.+)$/gm)].map((m) =>
-    m[1].trim(),
-  )
+  const found = [...patchText.matchAll(/^\*\*\* (?:(?:Update|Add|Delete) File|Move to): (.+)$/gm)].map((m) => m[1].trim())
   return [...new Set(found)].filter(Boolean)
 }
 
@@ -99,11 +95,7 @@ export function patchTargets(patchText: string): string[] {
  * included), so every path goes through the access guards — judging only the first file let a later protected path
  * through (Codex #343 r3 P1).
  */
-export function toV1Calls(
-  tool: string,
-  input: unknown,
-  base?: string,
-): { tool: string; args: Record<string, unknown> }[] {
+export function toV1Calls(tool: string, input: unknown, base?: string): { tool: string; args: Record<string, unknown> }[] {
   const call = toV1Call(tool, input, base)
   const files = Array.isArray(call.args.patchFiles) ? (call.args.patchFiles as string[]) : []
   if (tool !== "patch" || files.length <= 1) return [call]
@@ -122,8 +114,7 @@ export function toV2Input(tool: string, args: Record<string, unknown>, original:
     if (out.filePath !== raw.path && out.filePath !== resolveIn(base, raw.path)) out.path = out.filePath
     delete out.filePath
   }
-  if (tool === "shell" && typeof raw.workdir === "string" && out.workdir === resolveIn(base, raw.workdir))
-    out.workdir = raw.workdir
+  if (tool === "shell" && typeof raw.workdir === "string" && out.workdir === resolveIn(base, raw.workdir)) out.workdir = raw.workdir
   if (tool === "subagent" && "subagent_type" in out) {
     if (out.subagent_type !== raw.agent) out.agent = out.subagent_type
     delete out.subagent_type
@@ -172,7 +163,7 @@ export function modelRefs(
   type: string,
 ) {
   const base = `${model.providerID}/${model.id}`
-  return [base, ...(type === "image" ? (model.variants ?? []) : []).map((variant) => `${base}#${variant.id}`)]
+  return [base, ...(type === "image" ? model.variants ?? [] : []).map((variant) => `${base}#${variant.id}`)]
 }
 
 /** The 1.x `server(input)` argument built from a 2.x ctx; `events` must be fed by `bridge` (shared store). */
@@ -221,11 +212,7 @@ function commandOf(e: any): { command: string; args: string } | undefined {
 const CATALOG_TTL_MS = 60_000
 
 /** Returns the 2.x `Cleanup`: stops the event loop so a plugin reload does not leave an old-generation subscriber. */
-export async function bridge(
-  ctx: Ctx,
-  hooks: V1Hooks,
-  opts: { input: V1Input & { events: EventStore }; config?: unknown },
-): Promise<() => Promise<void>> {
+export async function bridge(ctx: Ctx, hooks: V1Hooks, opts: { input: V1Input & { events: EventStore }; config?: unknown }): Promise<() => Promise<void>> {
   const { events, directory, worktree } = opts.input
 
   if (typeof hooks.config === "function" && opts.config && typeof opts.config === "object") {
@@ -276,10 +263,7 @@ export async function bridge(
       const ok = e?.status === "completed"
       if (!ok && typeof hooks["tool.execute.error"] === "function") {
         // fork-specific 1.x hook: a failed call reports through status:"error" in 2.x
-        await hooks["tool.execute.error"](
-          { tool: call.tool, sessionID: e?.sessionID, callID: e?.id },
-          { error: e?.error },
-        )
+        await hooks["tool.execute.error"]({ tool: call.tool, sessionID: e?.sessionID, callID: e?.id }, { error: e?.error })
       }
       if (typeof hooks["tool.execute.after"] !== "function") return
       const text = ok ? resultText(e.result) : String(e?.error?.message ?? "")
@@ -287,16 +271,10 @@ export async function bridge(
       if (typeof meta.exit === "number" && meta.exitCode === undefined) meta.exitCode = meta.exit // 1.x shell metadata key
       if (!ok) meta.error = String(e?.error?.message ?? "error") // 1.x: a non-empty string marks a tool error
       const out = { title: ok ? "" : "Error", output: text, metadata: meta }
-      await hooks["tool.execute.after"](
-        { tool: call.tool, sessionID: e?.sessionID, callID: e?.id, args: call.args },
-        out,
-      )
+      await hooks["tool.execute.after"]({ tool: call.tool, sessionID: e?.sessionID, callID: e?.id, args: call.args }, out)
       // the remaining files of a multi-file patch are tracked too (edit counts, SSOT / hygiene advisories)
       for (const more of calls.slice(1))
-        await hooks["tool.execute.after"](
-          { tool: more.tool, sessionID: e?.sessionID, callID: e?.id, args: more.args },
-          { title: out.title, output: out.output, metadata: { ...out.metadata } },
-        )
+        await hooks["tool.execute.after"]({ tool: more.tool, sessionID: e?.sessionID, callID: e?.id, args: more.args }, { title: out.title, output: out.output, metadata: { ...out.metadata } })
       if (!ok) return
       const next = { ...(e.result ?? {}) }
       if (out.output !== text) next.content = out.output // e.g. secret redaction of shell output
@@ -311,7 +289,10 @@ export async function bridge(
       await hooks["shell.env"]?.({ cwd: e?.cwd }, out)
       Object.assign(e.env, out.env)
       // The macOS seatbelt (opencode#412) swaps `shell` alone for a wrapper whose basename is the real shell's: core
-      // still builds that shell's arguments, and its permission scan still reads the untouched `command`.
+      // still builds that shell's arguments, and its permission scan still reads the untouched `command`. The swap is
+      // made for every caller of Shell.create (the tool, the user's `!` commands, session shells) and whatever
+      // `target.local` is: a remote target would get a wrapper path it cannot exec, which cannot happen while the
+      // launcher keeps the `machines` flag off for guarded sessions (bin/opencode-guardrails keepPathsLocal).
       await hooks["shell.sandbox"]?.({ cwd: e?.cwd, shell: e?.shell }, out)
       if (out.shell !== undefined) e.shell = out.shell
     })
@@ -383,9 +364,7 @@ export async function bridge(
           providerID: ref.providerID,
           variant: ref.variant,
           status: info?.status ?? "active",
-          cost: cost
-            ? { input: cost.input, output: cost.output, cache: { read: cost.cache?.read, write: cost.cache?.write } }
-            : undefined,
+          cost: cost ? { input: cost.input, output: cost.output, cache: { read: cost.cache?.read, write: cost.cache?.write } } : undefined,
         },
         provider: { id: ref.providerID },
         // team.ts recordModel reads item.message.model.variant (Codex #343 r3 P2)
@@ -455,12 +434,8 @@ export async function bridge(
         // variant. Any name but the public id is refused: the gate admits the model as the catalog lists it.
         const selected = resource.slice(listed.length).replace(/^#/, "")
         const variant =
-          selected && selected !== "default"
-            ? (model.variants ?? []).find((item: any) => item.id === selected)
-            : undefined
-        const provider = await Promise.resolve(ctx.provider?.get?.({ providerID: model.providerID })).catch(
-          () => undefined,
-        )
+          selected && selected !== "default" ? (model.variants ?? []).find((item: any) => item.id === selected) : undefined
+        const provider = await Promise.resolve(ctx.provider?.get?.({ providerID: model.providerID })).catch(() => undefined)
         // The 2.x call answers `{ location, data }`.
         const providerSettings = (provider?.data ?? provider)?.settings
         const sent = [
@@ -483,10 +458,7 @@ export async function bridge(
           // Billed or free is the profile's classification (`paid`, `paidMedia`), not the catalog row's cost: a
           // provider's model config can set `cost` on a row. A model neither lists is handed to the gate as cost 0.
           const classified = paid[model.providerID]?.has(model.id) || paidMedia[model.providerID]?.has(model.id)
-          await judged(
-            { sessionID: e?.sessionID, agent: e?.agent, model, cost: classified ? undefined : UNPRICED },
-            admitHook(),
-          )
+          await judged({ sessionID: e?.sessionID, agent: e?.agent, model, cost: classified ? undefined : UNPRICED }, admitHook())
         } catch (error) {
           return error instanceof Error ? error.message : String(error)
         }
@@ -496,10 +468,9 @@ export async function bridge(
       const unmatched = async (e: any, reason: string) => {
         const resource = String(e?.resources?.[0] ?? "")
         const slash = resource.indexOf("/")
-        const spell =
-          slash > 0
-            ? { providerID: resource.slice(0, slash), id: resource.slice(slash + 1) }
-            : { providerID: "", id: resource }
+        const spell = slash > 0
+          ? { providerID: resource.slice(0, slash), id: resource.slice(slash + 1) }
+          : { providerID: "", id: resource }
         try {
           await hooks["model.refuse"]?.(
             { sessionID: e?.sessionID, agent: e?.agent, model: spell },
@@ -514,7 +485,11 @@ export async function bridge(
       await ctx.permission.hook("evaluate", async (e: any) => {
         if (!Object.hasOwn(MEDIA_TOOLS, String(e?.action ?? ""))) return
         const { model, reason } = await named(e)
-        const refusal = model ? await refused(e, model) : reason === undefined ? undefined : await unmatched(e, reason)
+        const refusal = model
+          ? await refused(e, model)
+          : reason === undefined
+            ? undefined
+            : await unmatched(e, reason)
         if (refusal === undefined) return
         e.effect = "deny"
         e.message = refusal // core hands the reason to the model as the error of the call
@@ -533,8 +508,7 @@ export async function bridge(
     })
   }
 
-  const tools =
-    hooks.tool && typeof hooks.tool === "object" ? (hooks.tool as Record<string, ToolDefinition>) : undefined
+  const tools = hooks.tool && typeof hooks.tool === "object" ? (hooks.tool as Record<string, ToolDefinition>) : undefined
   if (tools && Object.keys(tools).length) {
     await ctx.tool.transform((editor: any) => {
       for (const [name, def] of Object.entries(tools)) {
@@ -583,15 +557,14 @@ export async function bridge(
           const ev = next.value
           attempt = 0
           events.apply(ev)
-          // A catalog change (a provider's models reloaded) ends the cache's life at once: the next request reads
-          // again, and the media rows are not judged on until that read has succeeded.
-          if ((ev as { type?: string })?.type === "model.updated") catalogAt = mediaAt = 0
+        // A catalog change (a provider's models reloaded) ends the cache's life at once: the next request reads
+        // again, and the media rows are not judged on until that read has succeeded.
+        if ((ev as { type?: string })?.type === "model.updated") catalogAt = mediaAt = 0
           if (typeof hooks.event !== "function") continue
           const e = ev as { type?: string; data?: Record<string, unknown>; properties?: Record<string, unknown> }
           const data = e?.data ?? e?.properties ?? {}
           // 2.x permission.asked carries action/resources; the 1.x handlers read permission/patterns
-          const properties =
-            e?.type === "permission.asked" ? { ...data, permission: data.action, patterns: data.resources } : data
+          const properties = e?.type === "permission.asked" ? { ...data, permission: data.action, patterns: data.resources } : data
           try {
             await hooks.event({ event: { type: e?.type, properties } })
           } catch (error) {
