@@ -127,7 +127,10 @@ function keepGlobalConfig() {
 function keepGhConfig() {
   if (process.env.GH_CONFIG_DIR || !process.env.XDG_CONFIG_HOME) return
   const real = path.join(os.homedir(), ".config", "gh")
-  if (!fs.existsSync(path.join(process.env.XDG_CONFIG_HOME, "gh", "hosts.yml")) && fs.existsSync(path.join(real, "hosts.yml")))
+  if (
+    !fs.existsSync(path.join(process.env.XDG_CONFIG_HOME, "gh", "hosts.yml")) &&
+    fs.existsSync(path.join(real, "hosts.yml"))
+  )
     process.env.GH_CONFIG_DIR = real
 }
 
@@ -144,12 +147,17 @@ function extraPlugins() {
     try {
       current = JSON.parse(process.env.OPENCODE_CONFIG_CONTENT)
     } catch (error) {
-      console.error(`opencode-guardrails: OPENCODE_CONFIG_CONTENT is not JSON (${error.message}); extra plugins not added`)
+      console.error(
+        `opencode-guardrails: OPENCODE_CONFIG_CONTENT is not JSON (${error.message}); extra plugins not added`,
+      )
       return
     }
   }
   const plugins = Array.isArray(current.plugins) ? current.plugins : []
-  process.env.OPENCODE_CONFIG_CONTENT = JSON.stringify({ ...current, plugins: [...plugins, ...dirs.filter((d) => !plugins.includes(d))] })
+  process.env.OPENCODE_CONFIG_CONTENT = JSON.stringify({
+    ...current,
+    plugins: [...plugins, ...dirs.filter((d) => !plugins.includes(d))],
+  })
 }
 
 /**
@@ -224,6 +232,9 @@ const given = process.env.OPENCODE_FLAGS ?? ""
 // caller allows, are the caller's decision (plugin-policy.js).
 const projectPlugins = process.env[PROJECT_PLUGINS] === "1"
 const pluginDirs = process.env[PLUGIN_DIRS] ?? ""
+// Read before `load`, for the same reason: running on the background service instead of a private server is the
+// caller's decision (standalone-args.js withStandalone; the `service set` / `unset` stop rests on it).
+const allowService = process.env.OPENCODE_GUARDRAILS_ALLOW_SERVICE === "1"
 // Pinned before `load` and restored after it, for the same reason: these decide which profile runs, which config
 // directories and files upstream reads, which plugins it loads, and which binary runs. A `.env` of the launch
 // directory is a file the model's tools can write (opencode#411).
@@ -253,7 +264,10 @@ keepGhConfig()
 applyCorLocalDefaults()
 applyZaiAuthDefaults()
 extraPlugins()
-const allowedPlugins = applyPluginPolicy(process.env, process.env.OPENCODE_CONFIG_DIR, { projectPlugins, dirs: pluginDirs })
+const allowedPlugins = applyPluginPolicy(process.env, process.env.OPENCODE_CONFIG_DIR, {
+  projectPlugins,
+  dirs: pluginDirs,
+})
 if (allowedPlugins.length > SLOTS)
   console.error(
     `opencode-guardrails: ${allowedPlugins.length - SLOTS} of the allowed plugins do not fit the ${SLOTS} allow slots and are not allowed (plugin-policy.js); name fewer in ${PLUGIN_DIRS}`,
@@ -269,9 +283,7 @@ if (/\.cjs$/i.test(target)) delete childEnv.OPENCODE_BIN_PATH
 
 const [command, ...args] = cliCommand(
   target,
-  process.env.OPENCODE_GUARDRAILS_ALLOW_SERVICE === "1"
-    ? argv
-    : withStandalone(argv, { binary: target, env: childEnv }),
+  allowService ? argv : withStandalone(argv, { binary: target, env: childEnv }),
 )
 // `run` reads a non-TTY stdin to EOF before it starts, so a socket nobody closes would hang it (bin/run-stdin.js)
 const input = await runInput(argv).catch((error) =>

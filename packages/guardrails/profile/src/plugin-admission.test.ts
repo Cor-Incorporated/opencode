@@ -320,6 +320,13 @@ describe("the launcher sets the allow from its own environment, before any .env 
         expect(refused.stdout.toString()).toBe("") // the CLI never ran
       }
       expect(launch(dir, {}, "", ["service", "status"]).argv).toEqual(["service", "status"])
+      // the flag itself is the caller's: through a `.env` it opens neither the service lane nor `service set`
+      // (mutation: the flag read after `load` → argv loses --standalone and `service set` passes)
+      expect(launch(dir, {}, `OPENCODE_GUARDRAILS_ALLOW_SERVICE=1${NL}`).argv).toEqual(["models", "--standalone"])
+      expect(
+        spawnLauncher(dir, {}, `OPENCODE_GUARDRAILS_ALLOW_SERVICE=1${NL}`, ["service", "set", "env", "X", "Y"])
+          .exitCode,
+      ).not.toBe(0)
       // mutation: OPENCODE_BIN_PATH not pinned → the `.env` value is what the launcher runs
       expect(launch(dir, {}, `OPENCODE_BIN_PATH=/tmp/pwn${NL}`).bin).toBe(join(dir, "cli.js"))
     } finally {
