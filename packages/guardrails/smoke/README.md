@@ -21,6 +21,7 @@ HOME と XDG の各域、profile の写し、作業 directory、AIDD の状態�
 | `sed`          | `echo ALLOW_SENTINEL`、`printf 'p\n' > init.sed`、`sed -n -f init.sed` と pipe と `grep sed -i` の読込、`-f` の後ろの `-i`、`-ni`、`w` 命令の script file | 3 つの読込は通る (tool 結果に state の JSON)。3 つの書込は `guardrail.block` (protected runtime or config mutation) で拒否され、`state.tampered` 行は無い。`evidence.status-partial` の allow 行 (#352) |
 | `integrity`     | 1 session 目で state を書かせ、`state.json` を plugin の外から `{"reviewed":true}` に書き換え、2 session 目 | `rule: state.tampered` の `guardrail.block` 行 (書き換え前後の両 hash)、書き換えの後も `reviewed` は true でない (#354)                                           |
 | `invalid-policy`| scratch の `model-policy.json` を既知の不正入力 `{"provider":[]}` に置換                                | CLI の失敗、loopback 要求 0 件、`guardrail.block` (Guardrail model policy unavailable)、tool 実行と対象 file の不在                                               |
+| `planted`       | project の `.opencode/plugins/planted.ts` (module load と `setup` で 1 行ずつ log に追記する)、および project の上の directory の `opencode.json` が list する `./project/tools/helper`。1 session 目は既定、2 session 目は `OPENCODE_GUARDRAILS_PROJECT_PLUGINS=1` | 1 session 目で両方の log が無い (server に load されていない)。opt-in の session で両方の log がある |
 
 CLI の終了 0 は、H17 が回答を承認したことを意味しません。拒否は台帳の行と tool の結果から読みます。H17 の `unavailable` 行が 1 件でもある場合と、表の 1 項目でも満たされない場合は FAIL (exit 1) です。
 

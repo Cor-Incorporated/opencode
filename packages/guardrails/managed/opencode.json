@@ -44,6 +44,171 @@
       "action": "provider.use",
       "resource": "google",
       "effect": "allow"
+    },
+    {
+      "action": "plugin.use",
+      "resource": "*",
+      "effect": "deny"
+    },
+    {
+      "action": "plugin.use",
+      "resource": "{env:OPENCODE_GUARDRAILS_PLUGIN_ALLOW}",
+      "effect": "allow"
+    },
+    {
+      "action": "plugin.use",
+      "resource": "{env:OPENCODE_GUARDRAILS_PLUGIN_ALLOW_2}",
+      "effect": "allow"
+    },
+    {
+      "action": "plugin.use",
+      "resource": "{env:OPENCODE_GUARDRAILS_PLUGIN_ALLOW_3}",
+      "effect": "allow"
+    },
+    {
+      "action": "plugin.use",
+      "resource": "{env:OPENCODE_GUARDRAILS_PLUGIN_ALLOW_4}",
+      "effect": "allow"
+    },
+    {
+      "action": "plugin.use",
+      "resource": "{env:OPENCODE_GUARDRAILS_PLUGIN_ALLOW_5}",
+      "effect": "allow"
+    },
+    {
+      "action": "plugin.use",
+      "resource": "{env:OPENCODE_GUARDRAILS_PLUGIN_ALLOW_6}",
+      "effect": "allow"
+    },
+    {
+      "action": "plugin.use",
+      "resource": "{env:OPENCODE_GUARDRAILS_PLUGIN_ALLOW_7}",
+      "effect": "allow"
+    },
+    {
+      "action": "plugin.use",
+      "resource": "{env:OPENCODE_GUARDRAILS_PLUGIN_ALLOW_8}",
+      "effect": "allow"
+    },
+    {
+      "action": "plugin.use",
+      "resource": "{env:OPENCODE_GUARDRAILS_PLUGIN_ALLOW_9}",
+      "effect": "allow"
+    },
+    {
+      "action": "plugin.use",
+      "resource": "{env:OPENCODE_GUARDRAILS_PLUGIN_ALLOW_10}",
+      "effect": "allow"
+    },
+    {
+      "action": "plugin.use",
+      "resource": "{env:OPENCODE_GUARDRAILS_PLUGIN_ALLOW_11}",
+      "effect": "allow"
+    },
+    {
+      "action": "plugin.use",
+      "resource": "{env:OPENCODE_GUARDRAILS_PLUGIN_ALLOW_12}",
+      "effect": "allow"
+    },
+    {
+      "action": "plugin.use",
+      "resource": "{env:OPENCODE_GUARDRAILS_PLUGIN_ALLOW_13}",
+      "effect": "allow"
+    },
+    {
+      "action": "plugin.use",
+      "resource": "{env:OPENCODE_GUARDRAILS_PLUGIN_ALLOW_14}",
+      "effect": "allow"
+    },
+    {
+      "action": "plugin.use",
+      "resource": "{env:OPENCODE_GUARDRAILS_PLUGIN_ALLOW_15}",
+      "effect": "allow"
+    },
+    {
+      "action": "plugin.use",
+      "resource": "{env:OPENCODE_GUARDRAILS_PLUGIN_ALLOW_16}",
+      "effect": "allow"
+    },
+    {
+      "action": "plugin.use",
+      "resource": "{env:OPENCODE_GUARDRAILS_PLUGIN_ALLOW_17}",
+      "effect": "allow"
+    },
+    {
+      "action": "plugin.use",
+      "resource": "{env:OPENCODE_GUARDRAILS_PLUGIN_ALLOW_18}",
+      "effect": "allow"
+    },
+    {
+      "action": "plugin.use",
+      "resource": "{env:OPENCODE_GUARDRAILS_PLUGIN_ALLOW_19}",
+      "effect": "allow"
+    },
+    {
+      "action": "plugin.use",
+      "resource": "{env:OPENCODE_GUARDRAILS_PLUGIN_ALLOW_20}",
+      "effect": "allow"
+    },
+    {
+      "action": "plugin.use",
+      "resource": "{env:OPENCODE_GUARDRAILS_PLUGIN_ALLOW_21}",
+      "effect": "allow"
+    },
+    {
+      "action": "plugin.use",
+      "resource": "{env:OPENCODE_GUARDRAILS_PLUGIN_ALLOW_22}",
+      "effect": "allow"
+    },
+    {
+      "action": "plugin.use",
+      "resource": "{env:OPENCODE_GUARDRAILS_PLUGIN_ALLOW_23}",
+      "effect": "allow"
+    },
+    {
+      "action": "plugin.use",
+      "resource": "{env:OPENCODE_GUARDRAILS_PLUGIN_ALLOW_24}",
+      "effect": "allow"
+    },
+    {
+      "action": "plugin.use",
+      "resource": "{env:OPENCODE_GUARDRAILS_PLUGIN_ALLOW_25}",
+      "effect": "allow"
+    },
+    {
+      "action": "plugin.use",
+      "resource": "{env:OPENCODE_GUARDRAILS_PLUGIN_ALLOW_26}",
+      "effect": "allow"
+    },
+    {
+      "action": "plugin.use",
+      "resource": "{env:OPENCODE_GUARDRAILS_PLUGIN_ALLOW_27}",
+      "effect": "allow"
+    },
+    {
+      "action": "plugin.use",
+      "resource": "{env:OPENCODE_GUARDRAILS_PLUGIN_ALLOW_28}",
+      "effect": "allow"
+    },
+    {
+      "action": "plugin.use",
+      "resource": "{env:OPENCODE_GUARDRAILS_PLUGIN_ALLOW_29}",
+      "effect": "allow"
+    },
+    {
+      "action": "plugin.use",
+      "resource": "{env:OPENCODE_GUARDRAILS_PLUGIN_ALLOW_30}",
+      "effect": "allow"
+    },
+    {
+      "action": "plugin.use",
+      "resource": "{env:OPENCODE_GUARDRAILS_PLUGIN_ALLOW_31}",
+      "effect": "allow"
+    },
+    {
+      "action": "plugin.use",
+      "resource": "{env:OPENCODE_GUARDRAILS_PLUGIN_ALLOW_32}",
+      "effect": "allow"
     }
   ],
   "share": "disabled",
