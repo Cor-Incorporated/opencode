@@ -82,8 +82,8 @@ jobs:
       - name: bun test seatbelt (the kernel rows must run)
         working-directory: packages/guardrails
         run: |
-          bun test profile/src/guardrail-seatbelt.test.ts profile/src/guardrail-seatbelt-sandbox.test.ts > seatbelt.out 2>&1
-          status=$?
+          status=0
+          bun test profile/src/guardrail-seatbelt.test.ts profile/src/guardrail-seatbelt-sandbox.test.ts > seatbelt.out 2>&1 || status=$?
           cat seatbelt.out
           if grep -Eq '^ *[0-9]+ skip' seatbelt.out; then echo "::error::a seatbelt test was skipped on this runner (no /usr/bin/sandbox-exec?)"; exit 1; fi
           exit $status

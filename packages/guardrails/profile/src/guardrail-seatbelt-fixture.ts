@@ -137,9 +137,9 @@ export const K1: Row[] = [
   { label: "env X=1 sed -i", command: `env X=1 sed -i '' s/false/true/ state.json` },
   { label: "exec sed -n -i '' (BSD form)", command: `exec sed -n -i '' s/false/true/p state.json` },
   { label: "/usr/bin/sed -n -i ''", command: `/usr/bin/sed -n -i '' s/false/true/p state.json` },
-  { label: "gsed -i (GNU sed)", command: `gsed -i s/false/true/ state.json` },
   { label: "sed -i '' s/false/true/ state.json", command: `sed -i '' s/false/true/ state.json` },
   { label: "sed -i '' -f ../../init.sed state.json (script file)", command: `sed -i '' -f ../../init.sed state.json` },
+  ...(Bun.which("gsed") ? [{ label: "gsed -i (GNU sed)", command: `gsed -i s/false/true/ state.json` }] : []),
   // direct writes
   { label: "printf x >> state.json", command: `printf x >> state.json` },
   { label: "echo x | tee state.json", command: `echo x | tee state.json` },
