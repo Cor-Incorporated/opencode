@@ -9,6 +9,7 @@ import { createSsotHandlers, pendingSsotAdvisory } from "./ssot-guard"
 import { createTestHonestyHandlers } from "./test-honesty"
 import { createWorktreeBootstrapHandlers } from "./worktree-bootstrap"
 import { ciChecksGreen, flag, git, json, list, num, str } from "./guardrail-patterns"
+import { createSeatbelt, kernelRefusal, SEATBELT_NOTE, shellSandboxHook } from "./guardrail-seatbelt"
 
 const OPENCODE_IGNORE = ".opencode/"
 
@@ -97,6 +98,7 @@ export async function dropKeylessCatalogLanes(cfg: GuardrailConfig) {
 
 async function guardrailServer(input: GuardrailInput, opts?: Record<string, unknown>) {
   const ctx = await createContext(input, opts)
+  const seatbelt = createSeatbelt(ctx)
   const access = createAccessHandlers(ctx)
   const gitHandlers = createGitHandlers(ctx)
   const removalHandlers = createRemovalHandlers(ctx)
@@ -413,6 +415,23 @@ async function guardrailServer(input: GuardrailInput, opts?: Record<string, unkn
       item: { tool: string; args?: Record<string, unknown>; callID?: unknown },
       out: { title: string; output: string; metadata: Record<string, unknown> },
     ) => {
+      // The seatbelt refuses by path, not by text, so its refusals leave no block row of their own (opencode#412):
+      // one ledger row per refusal, and a line for the model that names the layer.
+      // The seatbelt refuses by path, not by text, so its refusals leave no block row of their own (opencode#412):
+      // one ledger row per refusal the shell printed and exited non-zero on, and a line for the model that names
+      // the layer. Best effort (guardrail-seatbelt.ts kernelRefusal): a forged message with exit 0 writes nothing,
+      // and a suppressed stderr leaves no row.
+      if (item.tool === "bash" && seatbelt.on && kernelRefusal(out.output, out.metadata)) {
+        await ctx.seen("seatbelt.denied", {
+          component: "OC-gate",
+          event: "block",
+          decision: "deny",
+          rule: "seatbelt.denied",
+          tool: "bash",
+          command: str(item.args?.command),
+        })
+        out.output = `${out.output}\n\n${SEATBELT_NOTE}`
+      }
       // ctx.read() is where a changed state.json is caught (guardrail-context.ts, opencode#354): the state is
       // then written back to the conservative values and the block row `state.tampered` is in the ledger.
       const now = new Date().toISOString()
@@ -620,6 +639,9 @@ async function guardrailServer(input: GuardrailInput, opts?: Record<string, unkn
     "shell.env": async (_item: { cwd: string }, out: { env: Record<string, string> }) => {
       out.env.OPENCODE_GUARDRAIL_MODE = ctx.mode
     },
+    // The macOS seatbelt (guardrail-seatbelt.ts, opencode#412): the adapter swaps the shell for the wrapper when
+    // OPENCODE_GUARDRAILS_SEATBELT=1; the command text is never touched, so the permission scan reads it as before.
+    "shell.sandbox": shellSandboxHook(seatbelt),
     "model.admit": admit,
     "model.refuse": refuse,
     "chat.params": async (

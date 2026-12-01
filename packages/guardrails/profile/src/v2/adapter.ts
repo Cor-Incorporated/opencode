@@ -283,11 +283,18 @@ export async function bridge(ctx: Ctx, hooks: V1Hooks, opts: { input: V1Input & 
     })
   }
 
-  if (typeof hooks["shell.env"] === "function") {
+  if (typeof hooks["shell.env"] === "function" || typeof hooks["shell.sandbox"] === "function") {
     await ctx.shell.hook("create.before", async (e: any) => {
-      const out = { env: {} as Record<string, string> }
-      await hooks["shell.env"]({ cwd: e?.cwd }, out)
+      const out = { env: {} as Record<string, string>, shell: undefined as string | undefined }
+      await hooks["shell.env"]?.({ cwd: e?.cwd }, out)
       Object.assign(e.env, out.env)
+      // The macOS seatbelt (opencode#412) swaps `shell` alone for a wrapper whose basename is the real shell's: core
+      // still builds that shell's arguments, and its permission scan still reads the untouched `command`. The swap is
+      // made for every caller of Shell.create (the tool, the user's `!` commands, session shells) and whatever
+      // `target.local` is: a remote target would get a wrapper path it cannot exec, which cannot happen while the
+      // launcher keeps the `machines` flag off for guarded sessions (bin/opencode-guardrails keepPathsLocal).
+      await hooks["shell.sandbox"]?.({ cwd: e?.cwd, shell: e?.shell }, out)
+      if (out.shell !== undefined) e.shell = out.shell
     })
   }
 

@@ -64,3 +64,26 @@ jobs:
       - name: bun test notary
         working-directory: packages/guardrails
         run: bun test notary
+
+  # The macOS seatbelt (opencode#412) can only be judged by the kernel: guardrail-seatbelt-sandbox.test.ts `skipIf`s
+  # on other platforms and on a macOS without /usr/bin/sandbox-exec, so the `test` job on Linux runs the portable file
+  # only. Both files import bun:test and node:* alone (checked by copying them to a directory without node_modules and
+  # running them): no workspace install. The job fails when the kernel file was skipped, so a runner without
+  # sandbox-exec cannot pass it vacuously.
+  seatbelt:
+    name: seatbelt (macos)
+    runs-on: macos-15
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: package.json
+      - name: bun test seatbelt (the kernel rows must run)
+        working-directory: packages/guardrails
+        run: |
+          status=0
+          bun test profile/src/guardrail-seatbelt.test.ts profile/src/guardrail-seatbelt-sandbox.test.ts > seatbelt.out 2>&1 || status=$?
+          cat seatbelt.out
+          if grep -Eq '^ *[0-9]+ skip' seatbelt.out; then echo "::error::a seatbelt test was skipped on this runner (no /usr/bin/sandbox-exec?)"; exit 1; fi
+          exit $status

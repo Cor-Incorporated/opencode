@@ -311,6 +311,10 @@ const pinned = Object.fromEntries(PINNED.map((key) => [key, process.env[key]]))
 // XDG_STATE_HOME (profile/src/guardrail-integrity.ts), and a `.env` must not move them into the project.
 // The XDG default is what every reader of the variable falls back to anyway.
 process.env.XDG_STATE_HOME ||= path.join(os.homedir(), ".local", "state")
+// Pinned before `load` as well: whether the model's shell runs under the macOS seatbelt
+// (profile/src/guardrail-seatbelt.ts) is the operator's decision, and the session can write the launch `.env`.
+// The plugin reads `1` as on; anything else is off.
+process.env.OPENCODE_GUARDRAILS_SEATBELT ||= "0"
 load(process.cwd())
 for (const [key, value] of Object.entries(pinned)) {
   if (value === undefined) delete process.env[key]

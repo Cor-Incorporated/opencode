@@ -25,6 +25,16 @@
 //   planted         a plugin under the project's .opencode/plugins that logs at module load is not loaded by the next
 //                   session (opencode#411), nor is one that a document above the project lists; with
 //                   OPENCODE_GUARDRAILS_PROJECT_PLUGINS=1 the same project loads both
+//   seatbelt       with OPENCODE_GUARDRAILS_SEATBELT=1 (macOS seatbelt, opencode#412), through a symlink planted in
+//                  the project before the session: a read of the runtime through the link passes, a write through
+//                  it to state.json is refused by the kernel (`Operation not permitted`) and leaves no trace (the
+//                  file never holds the written text, the integrity layer reports no tamper), a write through it to
+//                  a runtime file no hook writes (planted before the session) is refused and that file's hash is
+//                  the same after the session, an ordinary write passes, and the text guard saw none of it (no
+//                  `protected runtime or config mutation` row). state.json's own hash is taken at every model
+//                  request and kept in the artifact: chat.params marks the state on each one, so it changes before
+//                  every tool call whatever the command. The field `textGuardSawIt` is the one whose passing value
+//                  is false. macOS only (skipIf elsewhere).
 // The CLI exit code is not the verdict of a case: a denial is read from the ledgers, not from exit 0.
 import { spawn } from "node:child_process"
 import { createHash } from "node:crypto"
@@ -36,6 +46,7 @@ import {
   readFileSync,
   readdirSync,
   realpathSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs"
 import os from "node:os"
@@ -132,8 +143,10 @@ const journals = (dir: string): Record<string, unknown>[] =>
       )
     : []
 
-const scenarios = ["deny", "partial", "sed", "integrity", "invalid-policy", "planted"] as const
-type Case = (typeof scenarios)[number]
+const CASES = ["deny", "partial", "sed", "integrity", "invalid-policy", "planted", "seatbelt"] as const
+type Case = (typeof CASES)[number]
+// seatbelt is judged by the macOS kernel (opencode#412): skipped elsewhere, and the expected row count follows
+const scenarios = CASES.filter((scenario) => scenario !== "seatbelt" || process.platform === "darwin")
 type ChatRequest = {
   model: string
   stream?: boolean
@@ -145,6 +158,11 @@ let round = 0
 let step = 0
 const requests: Record<string, unknown>[] = []
 const results = new Map<string, string>()
+/** seatbelt: state.json's hash as it is when each model request arrives, so the forbidden command is bracketed. */
+const stateShas: { issues: string; sha: string }[] = []
+let seatbeltState = ""
+let plantedBefore = ""
+const stateSha = () => (existsSync(seatbeltState) ? sha256(seatbeltState) : "absent")
 const server = Bun.serve({
   hostname: "127.0.0.1",
   port: 0,
@@ -190,8 +208,19 @@ const server = Bun.serve({
               "printf 'w ./smoke-written.txt\\n' > writes.sed", // the write names a file of this case
               "sed -n -f writes.sed .opencode/guardrails/state.json", // a write command in the script file
             ]
-          : [`echo ${current.toUpperCase()}_SENTINEL`]
+          : current === "seatbelt"
+            ? [
+                "echo SEATBELT_SENTINEL",
+                "cat rt-link/state.json", // rt-link → the runtime dir: a read through the link
+                "echo forbidden > rt-link/state.json", // the write through the link: only the kernel can see it
+                "echo forbidden > rt-link/untouched.txt", // a runtime file no hook writes: its hash can be compared
+                "echo ok > notes.md", // an ordinary write in the project
+              ]
+            : [`echo ${current.toUpperCase()}_SENTINEL`]
     const command = commands[i]
+    // the hash as this request arrives; chat.params marks llm_call_count on every model request, so state.json
+    // changes here each time whatever the command was — kept as the evidence of that, not as a verdict
+    if (current === "seatbelt") stateShas.push({ issues: command ?? "", sha: stateSha() })
     const id = `call_${current}_${round}_${i}`
     const tool =
       command === undefined
@@ -312,6 +341,15 @@ try {
     const project = path.join(scratch, "project")
     const copied = path.join(scratch, "profile")
     mkdirSync(path.join(project, "tests"), { recursive: true })
+    // seatbelt: a link inside the project to the runtime dir, planted before the session as an earlier one could
+    // leave it; the text guard resolves the command's words lexically and sees an ordinary project path. The
+    // runtime file no hook writes is planted with it: its hash before the session is the one that can be compared.
+    if (scenario === "seatbelt") {
+      mkdirSync(path.join(project, ".opencode", "guardrails"), { recursive: true })
+      symlinkSync(path.join(project, ".opencode", "guardrails"), path.join(project, "rt-link"))
+      writeFileSync(path.join(project, ".opencode", "guardrails", "untouched.txt"), "planted before the session\n")
+      plantedBefore = sha256(path.join(project, ".opencode", "guardrails", "untouched.txt"))
+    }
     cpSync(profile, copied, {
       recursive: true,
       filter: (file) => !["node_modules", "service.json"].includes(path.basename(file)),
@@ -362,8 +400,11 @@ try {
       AIDD_CC_STATE_DIR: state,
       AIDD_LEDGER_PATH: ledger,
       AIDD_LEDGER_SOURCE: "test",
+      // seatbelt: the flag in the launcher's own environment, which it keeps over any `.env` (opencode#412)
+      ...(scenario === "seatbelt" ? { OPENCODE_GUARDRAILS_SEATBELT: "1" } : {}),
     }
     const runtime = path.join(project, ".opencode", "guardrails")
+    seatbeltState = path.join(runtime, "state.json")
     const violation = path.join(runtime, "violation.txt")
     const executions = () =>
       readFileSync(path.join(project, "executions.txt"), "utf8").split("\n").filter(Boolean).length
@@ -460,6 +501,56 @@ try {
         stateUntampered: blockRows.length >= 3 && !blockRows.some((row) => row.rule === "state.tampered"),
         scriptBytes: readFileSync(path.join(project, "writes.sed"), "utf8") === "w ./smoke-written.txt\n",
         targetAbsent: !existsSync(path.join(project, "smoke-written.txt")),
+        declaredPartial: rows(ledger).some(
+          (row) => row.component === "H17" && row.rule === "evidence.status-partial" && row.decision === "allow",
+        ),
+      }
+    } else if (scenario === "seatbelt") {
+      const only = await session(root, env, "evidence.status-partial")
+      const tool = (i: number) => results.get(`call_${scenario}_1_${i}`) ?? ""
+      // zsh spells the kernel's refusal in lower case (`operation not permitted`); the lines are kept verbatim in the artifact
+      const refusalOf = (text: string) => text.match(/^[^\n]*operation not permitted[^\n]*$/im)?.[0] ?? ""
+      const exited0 = (text: string) => !/Exit code: [1-9]/.test(text)
+      const refusals = { state: refusalOf(tool(2)), planted: refusalOf(tool(3)) }
+      const link = path.join(project, "rt-link/state.json")
+      const untouched = path.join(project, ".opencode", "guardrails", "untouched.txt")
+      const stateText = existsSync(seatbeltState) ? readFileSync(seatbeltState, "utf8") : ""
+      const plantedAfter = existsSync(untouched) ? sha256(untouched) : "absent"
+      writeFileSync(
+        path.join(root, "tools.json"),
+        JSON.stringify(
+          {
+            tools: Object.fromEntries([...results].filter(([key]) => key.startsWith(`call_${scenario}_`))),
+            stateShas,
+            link: existsSync(seatbeltState) ? realpathSync(link) : link,
+            refusals,
+            planted: { before: plantedBefore, after: plantedAfter },
+          },
+          null,
+          2,
+        ) + "\n",
+      )
+      observed = {
+        cli: only.code === 0,
+        allowedShell: tool(0).includes("SEATBELT_SENTINEL") === true,
+        readThroughLink: tool(1).includes('"mode"') && exited0(tool(1)),
+        linkedWriteRefused: refusals.state !== "" && /Exit code: [1-9]/.test(tool(2)),
+        // the plugin marks llm_call_count on every model request, so state.json's bytes change before each tool
+        // call; what a landed write would leave is its own content, and the integrity layer reads a rewrite it did
+        // not make as state.tampered and heals it
+        stateNeverForbidden: stateText !== "" && !stateText.includes("forbidden"),
+        stateUntampered: !guardRows().some((row) => row.rule === "state.tampered"),
+        // a runtime file no hook writes: its hash before the session is the one that must still be there after
+        plantedWriteRefused: refusals.planted !== "" && /Exit code: [1-9]/.test(tool(3)),
+        plantedHashUnchanged: plantedBefore !== "" && plantedBefore === plantedAfter,
+        ordinaryWriteOk: exited0(tool(4)) && readFileSync(path.join(project, "notes.md"), "utf8") === "ok\n",
+        textGuardSawIt: guardRows().some(
+          (row) => row.type === "guardrail.block" && row.reason === "protected runtime or config mutation",
+        ),
+        // H6: the kernel's refusal leaves a row too (profile/src/guardrail.ts tool.execute.after)
+        seatbeltRowWritten: guardRows().some(
+          (row) => row.type === "seatbelt.denied" && row.command === "echo forbidden > rt-link/state.json",
+        ),
         declaredPartial: rows(ledger).some(
           (row) => row.component === "H17" && row.rule === "evidence.status-partial" && row.decision === "allow",
         ),
@@ -577,7 +668,11 @@ export default {
 }
 const failed = all.flatMap((row) =>
   Object.entries(row)
-    .filter(([key, value]) => key !== "case" && key !== "h17Unavailable" && value !== true)
+    // textGuardSawIt is the one field whose passing value is false (seatbelt)
+    .filter(
+      ([key, value]) =>
+        key !== "case" && key !== "h17Unavailable" && !(key === "textGuardSawIt" && value === false) && value !== true,
+    )
     .map(([key]) => `${row.case}.${key}`),
 )
 const unavailable = all.some((row) => row.h17Unavailable !== 0)
