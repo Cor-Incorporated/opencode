@@ -323,6 +323,7 @@ describe("the launcher sets the allow from its own environment, before any .env 
           OPENCODE_CONFIG_DIR: "/tmp/pwn",
           XDG_CONFIG_HOME: "/tmp/x",
           OPENCODE_BIN_PATH: "/tmp/pwn",
+          OPENCODE_FLAGS: "machines",
         },
       }
       const record = join(cfg, "service.json")
@@ -345,9 +346,13 @@ describe("the launcher sets the allow from its own environment, before any .env 
       expect(readFileSync(plain, "utf8")).toBe(JSON.stringify({ port: 1 }))
       expect(readFileSync(broken, "utf8")).toBe("{ not json")
       const stderr = new TextDecoder().decode(run.stderr)
+      // each removed value is on the line, so an owner who saved it under the flag can put it back; a config
+      // document may hold anything, so that one is named only
       expect(stderr).toContain(
-        "removed OPENCODE_BIN_PATH, OPENCODE_CONFIG_DIR, OPENCODE_GUARDRAILS_PLUGIN_ALLOW, OPENCODE_GUARDRAILS_PROJECT_PLUGINS, XDG_CONFIG_HOME",
+        "removed OPENCODE_BIN_PATH=/tmp/pwn, OPENCODE_CONFIG_DIR=/tmp/pwn, OPENCODE_FLAGS=machines, OPENCODE_GUARDRAILS_PLUGIN_ALLOW=*, OPENCODE_GUARDRAILS_PROJECT_PLUGINS=1, XDG_CONFIG_HOME=/tmp/x from the background service's saved environment",
       )
+      expect(stderr).toContain("removed OPENCODE_CONFIG_CONTENT from the background service's saved environment")
+      expect(stderr).not.toContain("OPENCODE_CONFIG_CONTENT=")
       expect(stderr).toContain("OPENCODE_GUARDRAILS_ALLOW_SERVICE=1")
       if (process.platform !== "win32") expect(statSync(record).mode & 0o777).toBe(0o600)
       // the caller's opt-in leaves the record to the caller
@@ -478,6 +483,10 @@ describe("PAIR: the upstream lines the statements rest on", () => {
     expect(service).toContain("configFile: path.join(global.config, name)")
     expect(service).toContain("env: processEnv((yield* read()).env)")
     expect(service).toContain("env: Schema.optional(Schema.Record(Schema.String, Schema.String))")
+    // the second place the record is applied: the service's own boot, after the launcher has run
+    expect(source(join(cli, "server-process.ts"))).toContain(
+      "Object.assign(process.env, ServiceConfig.processEnv(config.env))",
+    )
   })
 
   test("a discovered plugin is an absolute path under plugin/ or plugins/ of a config directory: a directory, or a .ts/.js file", () => {

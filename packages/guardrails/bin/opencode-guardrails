@@ -121,16 +121,21 @@ function keepGlobalConfig() {
 /**
  * The background service keeps its saved configuration under the profile directory (cli/src/services/service-config.ts
  * `configFile`: `service.json`, or `service-<channel>.json`), and when it starts it applies the record's `env` over
- * the environment it was spawned with (`processEnv`). The CLI spawns the service itself, not this launcher, so a
- * record that names OPENCODE_GUARDRAILS_PLUGIN_ALLOW, OPENCODE_CONFIG_DIR or XDG_CONFIG_HOME would replace what this
- * launcher decided on every launch — whichever command wrote the record, and in whichever spelling. Without the
- * caller's opt-in, the keys that decide the profile, the plugin allow, the binary and the config directories are
- * removed from every record under the profile directory before any command runs; the service then inherits them
- * from this launcher's environment. The file tools refuse the record as well (guardrail-context.ts planted).
+ * the environment it was spawned with (cli/src/server-process.ts `Object.assign(process.env, processEnv(config.env))`).
+ * The CLI spawns the service itself, not this launcher, so a record that names OPENCODE_GUARDRAILS_PLUGIN_ALLOW,
+ * OPENCODE_CONFIG_DIR, OPENCODE_FLAGS or XDG_CONFIG_HOME would replace what this launcher decided on every launch —
+ * whichever command wrote the record, and in whichever spelling. Without the caller's opt-in, the keys that decide
+ * the profile, the plugin allow, the binary, the flags and the config directories are removed from every record
+ * under the profile directory before any command runs; the service then inherits them from this launcher's
+ * environment. The line on stderr carries each removed value (OPENCODE_CONFIG_CONTENT excepted: a config document
+ * may hold anything), so an owner who saved a key under the flag and launched without it can put it back. The file
+ * tools refuse `service.json` as well (guardrail-context.ts planted).
  */
 function cleanServiceRecord(configDir, log) {
   const decides = (key) =>
-    /^OPENCODE_GUARDRAILS_|^OPENCODE_CONFIG|^XDG_(CONFIG|DATA|CACHE)_HOME$|^OPENCODE_BIN_PATH$/.test(key)
+    /^OPENCODE_GUARDRAILS_|^OPENCODE_CONFIG|^XDG_(CONFIG|DATA|CACHE)_HOME$|^OPENCODE_BIN_PATH$|^OPENCODE_FLAGS$/.test(
+      key,
+    )
   let names
   try {
     names = fs.readdirSync(configDir).filter((name) => /^service(-[a-zA-Z0-9._-]+)?\.json$/.test(name))
@@ -149,11 +154,23 @@ function cleanServiceRecord(configDir, log) {
     const removed = Object.keys(record.env).filter(decides)
     if (removed.length === 0) continue
     const env = Object.fromEntries(Object.entries(record.env).filter(([key]) => !decides(key)))
+    const shown = removed
+      .sort()
+      .map((key) => (key === "OPENCODE_CONFIG_CONTENT" ? key : `${key}=${record.env[key]}`))
+      .join(", ")
     const tmp = `${file}.${process.pid}.tmp`
-    fs.writeFileSync(tmp, JSON.stringify({ ...record, env }, null, 2) + "\n", { mode: 0o600 })
-    fs.renameSync(tmp, file)
+    try {
+      fs.writeFileSync(tmp, JSON.stringify({ ...record, env }, null, 2) + "\n", { mode: 0o600 })
+      fs.renameSync(tmp, file)
+    } catch (error) {
+      fail(
+        `opencode-guardrails: could not remove ${shown} from the background service's saved environment (${file}: ` +
+          `${error.code ?? error.message}); the service would start with it — ` +
+          "set OPENCODE_GUARDRAILS_ALLOW_SERVICE=1 to manage the service on purpose",
+      )
+    }
     log(
-      `opencode-guardrails: removed ${removed.sort().join(", ")} from the background service's saved environment ` +
+      `opencode-guardrails: removed ${shown} from the background service's saved environment ` +
         `(${file}); the service inherits them from this launcher — set OPENCODE_GUARDRAILS_ALLOW_SERVICE=1 to manage the service on purpose`,
     )
   }
