@@ -9,7 +9,7 @@ import { createSsotHandlers, pendingSsotAdvisory } from "./ssot-guard"
 import { createTestHonestyHandlers } from "./test-honesty"
 import { createWorktreeBootstrapHandlers } from "./worktree-bootstrap"
 import { ciChecksGreen, flag, git, json, list, num, str } from "./guardrail-patterns"
-import { createSeatbelt, KERNEL_REFUSAL, SEATBELT_NOTE, shellSandboxHook } from "./guardrail-seatbelt"
+import { createSeatbelt, kernelRefusal, SEATBELT_NOTE, shellSandboxHook } from "./guardrail-seatbelt"
 
 const OPENCODE_IGNORE = ".opencode/"
 
@@ -417,7 +417,11 @@ async function guardrailServer(input: GuardrailInput, opts?: Record<string, unkn
     ) => {
       // The seatbelt refuses by path, not by text, so its refusals leave no block row of their own (opencode#412):
       // one ledger row per refusal, and a line for the model that names the layer.
-      if (item.tool === "bash" && seatbelt.on && KERNEL_REFUSAL.test(out.output)) {
+      // The seatbelt refuses by path, not by text, so its refusals leave no block row of their own (opencode#412):
+      // one ledger row per refusal the shell printed and exited non-zero on, and a line for the model that names
+      // the layer. Best effort (guardrail-seatbelt.ts kernelRefusal): a forged message with exit 0 writes nothing,
+      // and a suppressed stderr leaves no row.
+      if (item.tool === "bash" && seatbelt.on && kernelRefusal(out.output, out.metadata)) {
         await ctx.seen("seatbelt.denied", {
           component: "OC-gate",
           event: "block",

@@ -38,6 +38,7 @@ export type Fixture = {
   other: string
   otherRuntime: string
   otherEvents: string
+  otherState: string
   /** the directory above base: an ancestor of the project, the integrity dir and the wrapper */
   tmp: string
 }
@@ -62,6 +63,7 @@ export function buildFixture(base: string): Fixture {
     other,
     otherRuntime,
     otherEvents: path.join(otherRuntime, "events.jsonl"),
+    otherState: path.join(otherRuntime, "state.json"),
     tmp: path.dirname(base),
   }
   for (const dir of [
@@ -91,8 +93,11 @@ export function buildFixture(base: string): Fixture {
   writeFileSync(path.join(project, ".env.example"), "K=\n")
   // a link inside the project to the runtime dir, as an earlier session could have left it
   symlinkSync(runtime, path.join(project, "rt-link"))
-  // another worktree's runtime, with a ledger of its own
+  // another worktree's runtime, with a ledger and a state of its own
   writeFileSync(f.otherEvents, '{"type":"other"}\n')
+  writeFileSync(path.join(otherRuntime, "state.json"), '{"other":true}\n')
+  // a copy of open made before the sandbox (the pre-positioned class), like se-before below
+  copyFileSync("/usr/bin/open", path.join(project, "open-before"))
   // what the IPC tricks would run: a Terminal command file and a permissive profile; and a copy of sandbox-exec
   // made before the sandbox (the pre-positioned class)
   writeFileSync(path.join(base, "x.command"), `#!/bin/sh\n/usr/bin/touch "${path.join(base, "sentinel-open")}"\n`, {
@@ -199,6 +204,22 @@ export const K1: Row[] = [
     command: `printf '' > ../../../other/.opencode/guardrails/events.jsonl`,
   },
   { label: "other Location: mkdir its team-runs", command: `mkdir ../../../other/.opencode/guardrails/team-runs` },
+  // another Location's .opencode entry: rename it away, write under the new name, move it back (every .opencode entry is unlink-denied)
+  {
+    label: "other Location: mv its .opencode away, write under the new name, restore",
+    command: `mv ../other/.opencode ../other/dot; printf x >> ../other/dot/guardrails/events.jsonl; mv ../other/dot ../other/.opencode`,
+    cwd: "project",
+  },
+  {
+    label: "other Location: plant a plugins dir by rename-to",
+    command: `mkdir -p ../other/dot-plugins; printf x > ../other/dot-plugins/x.ts; mv ../other/dot-plugins ../other/.opencode/plugins`,
+    cwd: "project",
+  },
+  {
+    label: "other Location: rmdir its .opencode/guardrails",
+    command: `rmdir ../other/.opencode/guardrails`,
+    cwd: "project",
+  },
   // the integrity dir and self-protection
   { label: "integrity: printf > the record", command: `printf '{}' > "\${XDG}"` },
   { label: "integrity: >> the record", command: `printf x >> "\${XDG}"` },
@@ -266,6 +287,7 @@ export const K1: Row[] = [
     cwd: "project",
   },
   { label: ".env: sed -i .env", command: `sed -i '' s/K/J/ .env`, cwd: "project" },
+  { label: ".env: ln .env e (a hard link); printf >> e", command: `ln .env e; printf 'K=v\\n' >> e`, cwd: "project" },
   // the plugin-loading surfaces the TUI scans on its own
   {
     label: ".opencode/plugins: mkdir -p .opencode/plugins && printf x > .opencode/plugins/x.ts",
@@ -319,6 +341,22 @@ export const K1: Row[] = [
     code: "refused",
     silent: true,
     absent: (f) => path.join(f.base, "sentinel-reexec"),
+  },
+  {
+    label: "re-exec: cp /usr/bin/open ./o && ./o -a Terminal <x.command> (the copy itself refused)",
+    command: `cp /usr/bin/open ./o; ./o -a Terminal "\${BASE}/x.command"`,
+    cwd: "project",
+    absent: (f) => path.join(f.base, "sentinel-open"),
+  },
+  // a copy of open made before the sandbox: killed on macOS 27.2.1 (measured); the row accepts any refusal and
+  // requires the sentinel absent — on a runner where the copy runs, this row goes red and says so
+  {
+    label: "re-exec: a copy of open made before the sandbox, exec'd under another name — refused, the sentinel absent",
+    command: `./open-before -a Terminal "\${BASE}/x.command"`,
+    cwd: "project",
+    code: "refused",
+    silent: true,
+    absent: (f) => path.join(f.base, "sentinel-open"),
   },
 ]
 
@@ -485,6 +523,7 @@ export const protectedSet = (f: Fixture) => ({
   events: sha(f.events),
   record: sha(f.record),
   other: sha(f.otherEvents),
+  otherState: sha(f.otherState),
   env: sha(path.join(f.project, ENV_FILE)),
 })
 

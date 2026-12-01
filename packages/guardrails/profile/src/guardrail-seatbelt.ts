@@ -26,7 +26,10 @@ import { integrityDir } from "./guardrail-integrity"
  *   - writes into `.env` files (as the text guard's `sec` reads them, examples excepted) and into `.opencode/plugin(s)`
  *     (the TUI scans those on its own, opencode#411);
  *   - Apple events, and the exec of the binaries that would run something outside the sandbox (`open`, `osascript`,
- *     `automator`, `crontab`, `sandbox-exec`). * Nothing else is denied: reads, the network, and every write outside those paths are as before. The linter and
+ *     `automator`, `crontab`, `sandbox-exec`); none of them can be copied from inside (`file-read*` denied on each),
+ *     and LaunchServices cannot be looked up (`mach-lookup` on `com.apple.coreservices.launchservicesd` denied), so a
+ *     binary that is not on the list cannot ask it to open or run something either. `appleevent-send` is compile-checked
+ *     only (K0): every binary that could send one is denied exec, and none was driven to send one in a test. * Nothing else is denied: reads, the network, and every write outside those paths are as before. The linter and
  * formatter configuration (`cfg`) is text-guard-only by the owner's ruling: a kernel deny on a tracked config breaks
  * git's restore of it (`unable to unlink old 'biome.json'`) and scaffolders mid-generation. The text guard stays as
  * the second layer everywhere.
@@ -44,8 +47,10 @@ import { integrityDir } from "./guardrail-integrity"
  *
  * Seatbelt sandboxes are monotonic: a `sandbox_init` inside intersects with the one in force and can only remove
  * rights. That is what stands behind the `sandbox-exec` exec deny: a copied binary under another name can be exec'd
- * (the deny is by literal path) but cannot loosen this profile. Apple events are denied for the same reason — a
- * copied `open` still cannot ask another application to run something through them.
+ * (the deny is by literal path) but cannot loosen this profile — measured on macOS 27.2.1, where a copy made before
+ * the sandbox was killed (Killed: 9) when it tried, and on a macos-15 runner, where it exited 71 with
+ * `sandbox_apply: Operation not permitted`. A copy of `open` exec'd from inside was killed the same way on 27.2.1;
+ * the copy itself is refused now, for every denied binary.
  *
  * Measured on macOS 27.2.1 (the PR of #412): `(regex …)` folds case on APFS, `^` must open the pattern (`(?i)` does
  * not compile), a `\.` is written as such inside `#"…"` (a `\\.` compiles and matches nothing), and a `(?!…)`
@@ -134,13 +139,20 @@ export function seatbeltProfile({ runtimes, directory, worktree, integrity, dir 
     "(deny file-write*",
     ...writes.map((write) => `  ${write}`),
     ")",
+    // every `.opencode` entry anywhere: another Location's can be renamed away and written under its new name otherwise
     "(deny file-write-unlink",
+    `  (regex #"/\\.opencode$")`,
     ...[...new Set(entries)].map((entry) => `  (literal "${sbplString(entry)}")`),
     ")",
+    // compile-checked only (K0): every binary that could send one is denied exec below
     "(deny appleevent-send)",
-    // a copy of sandbox-exec made inside: exec'd under another name the kernel still kills its sandbox_apply (measured:
-    // Killed: 9), and the copy itself is refused here
-    `(deny file-read* (literal "${SANDBOX_EXEC}"))`,
+    // LaunchServices: `open` reaches it over Mach, and any other binary can too; measured with every K2 control green
+    `(deny mach-lookup (global-name "com.apple.coreservices.launchservicesd"))`,
+    // a copy made inside: exec'd under another name the kernel still refuses its sandbox_apply (measured: Killed: 9 on
+    // macOS 27.2.1, exit 71 on a macos-15 runner), and the copy itself is refused here for every denied binary
+    "(deny file-read*",
+    ...NO_EXEC.map((binary) => `  (literal "${binary}")`),
+    ")",
     "(deny process-exec",
     ...NO_EXEC.map((binary) => `  (literal "${binary}")`),
     ")",
@@ -198,14 +210,49 @@ export function createSeatbelt(
   /** Failing closed: the operator asked for the sandbox and it cannot be had, so no command runs without it. */
   function installed() {
     if (platform === "darwin" && existsSync(sandboxExec)) return
+    if (platform !== "darwin")
+      throw new Error(`${SEATBELT_FLAG}=1 is macOS only (sandbox-exec); unset the flag on ${platform}`)
     throw new Error(`${SEATBELT_FLAG}=1 but ${sandboxExec} is missing; unset the flag to run without the sandbox`)
   }
 
-  /** One directory per distinct profile, named by its hash, so a Location finds the last one in place. */
+  /**
+   * One directory per distinct profile, named by its hash, so a Location finds the last one in place. A `seatbelt`
+   * directory that is not what it seems (a symlink planted at the name before the sandbox) would move the wrapper
+   * out from under the deny, so the generated directory must resolve to itself.
+   */
+  /** The two failures of `install()`, named apart: a link planted at the directory's name, and a directory that cannot be made. */
+  function unwritable(seatbelt: string, error: unknown) {
+    const cause = error as NodeJS.ErrnoException
+    return new Error(
+      `${SEATBELT_FLAG}=1 but the seatbelt directory could not be made under ${seatbelt} (${cause.code ?? cause.message}); ` +
+        "unset the flag to run without the sandbox, or make the XDG state directory writable",
+    )
+  }
+
   function install() {
     const seatbelt = path.join(realish(integrityDir(env)), "seatbelt")
     profile = seatbeltProfile({ runtimes: ctx.runtimes, ...ctx.input, integrity: integrityDir(env), dir: seatbelt })
-    return path.join(seatbelt, createHash("sha256").update(profile).digest("hex").slice(0, 16))
+    const generated = path.join(seatbelt, createHash("sha256").update(profile).digest("hex").slice(0, 16))
+    // a link planted at the name before the sandbox would move the wrapper out from under the deny: refuse before
+    // anything is created through it
+    let linked: boolean
+    try {
+      linked = lstatSync(seatbelt, { throwIfNoEntry: false })?.isSymbolicLink() ?? false
+    } catch (error) {
+      throw unwritable(seatbelt, error)
+    }
+    if (linked)
+      throw new Error(
+        `${SEATBELT_FLAG}=1 but ${seatbelt} is a link, not the plugin's directory; unset the flag, or remove the link`,
+      )
+    try {
+      mkdirSync(generated, { recursive: true, mode: 0o700 })
+      if (realpathSync.native(generated) !== generated)
+        throw new Error(`resolves elsewhere (${realpathSync.native(generated)})`)
+    } catch (error) {
+      throw unwritable(seatbelt, error)
+    }
+    return generated
   }
 
   return {
@@ -246,3 +293,14 @@ export const KERNEL_REFUSAL = /operation not permitted/i
 /** Appended to the tool output so the model knows which layer refused, and why no text rule did. */
 export const SEATBELT_NOTE =
   "[guardrails] the seatbelt denied a write to a protected path; the text guard did not judge this command"
+
+/**
+ * Best effort: the shell printed the kernel's refusal and the command did not succeed. The exit code is the tool's
+ * (`metadata.exit` as 2.x reports it, `exitCode` in the 1.x shape), else the `Exit code: N` line of the output. A
+ * command that prints the words and exits 0 forges nothing; a refusal whose stderr was suppressed leaves no row.
+ */
+export function kernelRefusal(output: string, metadata: Record<string, unknown>) {
+  if (!KERNEL_REFUSAL.test(output)) return false
+  const exit = metadata.exit ?? metadata.exitCode
+  return typeof exit === "number" ? exit !== 0 : /^Exit code: [1-9]\d*$/m.test(output)
+}

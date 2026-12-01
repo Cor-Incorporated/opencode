@@ -111,15 +111,25 @@ describe("S1 gate: the shell is swapped only when the seatbelt is on, and it fai
     expect(f.seatbelt.wrap("/bin/zsh")).toBe(first)
   })
 
-  test("on, on another platform: every command fails closed, in words that name the flag and the binary", () => {
+  test("on, on another platform: every command fails closed, and the message says macOS only", () => {
     const f = ON(fixture())
-    // the "existing" binary is bun itself, so the row reads on every platform
     expect(() => f.make({}, { platform: "linux" }).wrap("/bin/zsh")).toThrow(
-      new RegExp(
-        `${SEATBELT_FLAG}=1 but ${escapeRegExp(process.execPath)} is missing; unset the flag to run without the sandbox`,
-      ),
+      new RegExp(`${SEATBELT_FLAG}=1 is macOS only \\(sandbox-exec\\); unset the flag on linux`),
     )
     expect(existsSync(path.join(f.state, "opencode"))).toBe(false)
+  })
+
+  test("on, with a link planted at the seatbelt directory: the wrapper is not written through it, in words that name it", () => {
+    const f = ON(fixture())
+    // a symlink at <xdg>/opencode/guardrails/seatbelt pointing into the project: the wrapper would land where the
+    // project can rewrite it
+    mkdirSync(path.join(f.project, "elsewhere"), { recursive: true })
+    mkdirSync(path.join(f.state, "opencode", "guardrails"), { recursive: true })
+    symlinkSync(path.join(f.project, "elsewhere"), path.join(f.state, "opencode", "guardrails", "seatbelt"))
+    expect(() => f.seatbelt.wrap("/bin/zsh")).toThrow(
+      /is a link, not the plugin's directory; unset the flag, or remove the link/,
+    )
+    expect(readdirSync(path.join(f.project, "elsewhere"))).toEqual([])
   })
 
   test("on, with the binary missing: the same, and nothing is generated", () => {
@@ -139,9 +149,7 @@ describe("S1 gate: the shell is swapped only when the seatbelt is on, and it fai
       sandboxExec: process.execPath,
     })
     expect(() => seatbelt.wrap("/bin/zsh")).toThrow(
-      new RegExp(
-        `${SEATBELT_FLAG}=1 but the seatbelt wrapper could not be written under .*not-a-dir.*; unset the flag`,
-      ),
+      new RegExp(`${SEATBELT_FLAG}=1 but the seatbelt directory could not be made under .*not-a-dir.*; unset the flag`),
     )
   })
 
@@ -285,20 +293,31 @@ describe("S3 profile: allow default, deny the enforced set", () => {
     expect(literals).not.toContain(sbplString(path.parse(realish(f.project)).root))
   })
 
-  test("the IPC and re-exec deny list, and the sandbox-exec binary unreadable from inside", () => {
+  test("the IPC and re-exec deny list: Apple events (compile-checked only), LaunchServices, and every denied binary unreadable from inside", () => {
     const f = ON(fixture())
     f.seatbelt.wrap("/bin/zsh")
     const p = f.profile()
     expect(p).toContain("(deny appleevent-send)\n")
-    expect(p).toContain(`(deny file-read* (literal "/usr/bin/sandbox-exec"))\n`)
+    expect(p).toContain('(deny mach-lookup (global-name "com.apple.coreservices.launchservicesd"))\n')
+    const unreadable = p.split("(deny file-read*\n")[1]!.split("\n)\n")[0]!
     for (const binary of [
       "/usr/bin/open",
       "/usr/bin/osascript",
       "/usr/bin/automator",
       "/usr/bin/crontab",
       "/usr/bin/sandbox-exec",
-    ])
+    ]) {
+      expect(unreadable).toContain(`(literal "${binary}")`)
       expect(p).toContain(`  (literal "${binary}")\n`)
+    }
+    expect(unreadable.match(/\(literal /g)).toHaveLength(5)
+  })
+
+  test("every `.opencode` directory entry on the machine is unlink-denied, another Location's included", () => {
+    const f = ON(fixture())
+    f.seatbelt.wrap("/bin/zsh")
+    const block = f.profile().split("(deny file-write-unlink\n")[1]!.split("\n)\n")[0]!
+    expect(block).toContain(`(regex #"/\\.opencode$")`)
   })
 
   test("no path is interpolated into a regex", () => {
@@ -498,13 +517,15 @@ describe("S6 ledger: a kernel refusal leaves a row and a line for the model", ()
     try {
       const { hooks, rows } = await afterHooks(dir)
       const text = "zsh:1: operation not permitted: rt-link/state.json\n\nExit code: 1"
-      for (const _ of [1, 2]) {
-        const out = { title: "", output: text, metadata: {} }
+      for (const metadata of [{ exit: 1 }, { exitCode: 1 }, {}]) {
+        // 2.x reports the exit as metadata.exit, the 1.x shape as exitCode, and without either the `Exit code: N`
+        // line of the output stands for it
+        const out = { title: "", output: text, metadata: { ...metadata } }
         await hooks["tool.execute.after"](item, out)
         expect(out.output).toBe(`${text}\n\n${SEATBELT_NOTE}`)
       }
       const seat = rows().filter((row) => row.type === "seatbelt.denied")
-      expect(seat).toHaveLength(2)
+      expect(seat).toHaveLength(3)
       expect(seat[0]).toMatchObject({
         component: "OC-gate",
         event: "block",
@@ -540,6 +561,34 @@ describe("S6 ledger: a kernel refusal leaves a row and a line for the model", ()
         { title: "", output: "operation not permitted", metadata: {} },
       )
       expect(rows().filter((row) => row.type === "seatbelt.denied")).toHaveLength(0)
+    } finally {
+      delete process.env[SEATBELT_FLAG]
+    }
+  })
+
+  test("a forged message with exit 0 writes no row, and a refusal whose stderr was suppressed leaves none (best effort)", async () => {
+    const dir = scratch()
+    process.env[SEATBELT_FLAG] = "1"
+    try {
+      const { hooks, rows } = await afterHooks(dir)
+      const forged = { title: "", output: "operation not permitted\n", metadata: { exit: 0 } }
+      await hooks["tool.execute.after"]({ ...item, args: { command: 'echo "operation not permitted"' } }, forged)
+      expect(forged.output).toBe("operation not permitted\n")
+      const suppressed = { title: "", output: "(no output)", metadata: { exit: 1 } }
+      await hooks["tool.execute.after"](
+        { ...item, args: { command: "sed -i '' s/a/b/ .opencode/guardrails/state.json 2>/dev/null" } },
+        suppressed,
+      )
+      expect(suppressed.output).toBe("(no output)")
+      expect(rows().filter((row) => row.type === "seatbelt.denied")).toHaveLength(0)
+      // the words with a non-zero exit and no exit field: the `Exit code: N` line of the output is the exit
+      const line = { title: "", output: "zsh:1: operation not permitted: x\n\nExit code: 1", metadata: {} }
+      await hooks["tool.execute.after"](item, line)
+      expect(rows().filter((row) => row.type === "seatbelt.denied")).toHaveLength(1)
+      const zero = { title: "", output: "zsh:1: operation not permitted: x\n\nExit code: 0", metadata: {} }
+      await hooks["tool.execute.after"](item, zero)
+      expect(zero.output).not.toContain(SEATBELT_NOTE)
+      expect(rows().filter((row) => row.type === "seatbelt.denied")).toHaveLength(1)
     } finally {
       delete process.env[SEATBELT_FLAG]
     }

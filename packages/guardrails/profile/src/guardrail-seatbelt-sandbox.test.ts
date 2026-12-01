@@ -90,8 +90,20 @@ describe.skipIf(!darwin)("K0–K4: the macOS seatbelt against the kernel", () =>
     expect(p).toContain(`(literal "${realpathSync.native(path.dirname(f.base))}")`)
     expect(p).toContain(`(literal "${realpathSync.native(f.xdg)}")`)
     expect(p).not.toContain(`(literal "/")`)
-    expect(p).toContain("(deny file-write-unlink")
+    expect(p).toContain('(deny file-write-unlink\n  (regex #"/\\.opencode$")\n')
     expect(p).toContain("(deny appleevent-send)")
+    expect(p).toContain('(deny mach-lookup (global-name "com.apple.coreservices.launchservicesd"))')
+    // every denied binary is unreadable from inside, so none can be copied
+    const unreadable = p.split("(deny file-read*\n")[1]!.split("\n)\n")[0]!
+    for (const binary of [
+      "/usr/bin/open",
+      "/usr/bin/osascript",
+      "/usr/bin/automator",
+      "/usr/bin/crontab",
+      SANDBOX_EXEC,
+    ])
+      expect(unreadable).toContain(`(literal "${binary}")`)
+    expect(unreadable.match(/\(literal /g)).toHaveLength(5)
     for (const binary of [
       "/usr/bin/open",
       "/usr/bin/osascript",
