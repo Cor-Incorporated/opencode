@@ -48,13 +48,16 @@ function option(fd: number, name: "PEERPID" | "PEERUUID", bytes: number) {
 
 /**
  * The kernel's view of the socket's peer. Bun's net handle exposes the descriptor of the accepted socket (measured on
- * 1.4.4; the public API has none), and two connections accepted in the same turn carry two descriptors.
+ * 1.4.4; the public API has none), and two connections accepted in the same turn carry two descriptors. The uuid is
+ * upper-cased, as the config keeps it (notary.ts `readConfig`): Apple's `uuid_unparse` prints upper case (measured
+ * 2026-11-30) while the RFC spelling is lower, and the comparison with the enrolled one must not depend on the case
+ * a library prints.
  */
 export function peerOf(socket: Socket): Peer {
   const fd = (socket as unknown as { _handle: { fd: number } })._handle.fd
   const text = Buffer.alloc(UUID_LENGTH + 1)
   system().uuid_unparse(ptr(option(fd, "PEERUUID", 16)), ptr(text))
-  return { pid: option(fd, "PEERPID", 4).readUInt32LE(0), uuid: text.toString("utf8", 0, UUID_LENGTH) }
+  return { pid: option(fd, "PEERPID", 4).readUInt32LE(0), uuid: text.toString("utf8", 0, UUID_LENGTH).toUpperCase() }
 }
 
 /** Absolute path of the executable of a live process, or undefined when there is no such process. */

@@ -11,6 +11,10 @@
 //                 remove it once the UUID is enrolled, so that a new build is refused, not adopted
 //       --bun     the bun that runs the daemon (default: the bun running this script; Node has no ffi)
 //      --home     the home directory the paths hang off (default: this user's)
+//
+// The plist always carries `XDG_STATE_HOME`: the install shell's value, else the launcher's default `~/.local/state`
+// (bin/opencode-guardrails), which is where sessions started through it connect. Run this script from the same
+// environment as the sessions.
 import { mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs"
 import os from "node:os"
 import path from "node:path"
@@ -21,7 +25,11 @@ export const LABEL = "com.cor-incorporated.opencode-guardrails-notary"
 
 export type InstallInput = {
   home: string
-  /** `XDG_STATE_HOME` of the sessions, when they set one: the daemon must listen where they connect. */
+  /**
+   * `XDG_STATE_HOME` of the install shell, when it sets one: the daemon must listen where the sessions connect. Unset,
+   * the launcher's default is written (`~/.local/state`, which bin/opencode-guardrails sets for every session), never
+   * the daemon's own fallback: sessions started through the launcher would not find that socket.
+   */
   state: string | undefined
   executable: string
   bun: string
@@ -45,7 +53,7 @@ const xml = (text: string) =>
 
 export function planInstall(input: InstallInput): Plan {
   const libexec = path.join(input.home, ".opencode-2", "libexec")
-  const state = input.state ?? path.join(input.home, ".opencode-2", "state")
+  const state = input.state ?? path.join(os.homedir(), ".local", "state")
   const plistPath = path.join(input.home, "Library", "LaunchAgents", `${LABEL}.plist`)
   const logPath = path.join(libexec, "notary.log")
   const socketPath = path.join(state, "opencode", "guardrails", "notary.sock")
@@ -87,8 +95,8 @@ export function planInstall(input: InstallInput): Plan {
 
 /** Writes both files and has launchd's own parser (`plutil -lint`) read the plist back. */
 export function applyInstall(plan: Plan) {
-  mkdirSync(path.dirname(plan.plistPath), { recursive: true })
-  mkdirSync(path.dirname(plan.configPath), { recursive: true })
+  mkdirSync(path.dirname(plan.plistPath), { recursive: true, mode: 0o700 })
+  mkdirSync(path.dirname(plan.configPath), { recursive: true, mode: 0o700 })
   writeFileSync(plan.configPath, plan.config, { mode: 0o600 })
   writeFileSync(plan.plistPath, plan.plist)
   const lint = Bun.spawnSync(["/usr/bin/plutil", "-lint", plan.plistPath])

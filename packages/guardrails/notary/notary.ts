@@ -1,15 +1,21 @@
 // Notary daemon (Cor-Incorporated/opencode#407, PR A): keeps, outside what a session's tools can write, which SHA-256
 // of a project's plugin state the opencode process itself wrote, and answers whether a hash is one of them.
 //
-// `record` is accepted only from the opencode process. The peer of the connection is read from the kernel (./peer.ts)
-// and (a) its pid must be the pid the message names, (b) the executable of that pid must be the configured opencode
-// binary, and (c) its code-signing UUID must be the enrolled one. A shell child cannot forge a socket peer. `verify`
-// is unauthenticated. Memory is the trust root; ./store.ts keeps a copy for the next start and answers "record broken"
-// for a copy that does not verify instead of trusting it.
+// `record` is accepted only from a process of the configured executable whose peer UUID is the enrolled one. The peer
+// of the connection is read from the kernel (./peer.ts) and (a) its pid must be the pid the message names, (b) the
+// executable of that pid must be the configured opencode binary, and (c) its code-signing UUID must be the enrolled
+// one. Any process of that binary passes, the TUI, `opencode run` and ACP alike; a shell child cannot forge a socket
+// peer. `verify` is unauthenticated. Memory is the trust root: a hash that reached memory only through a copy at the
+// start answers "copy", never "recorded"; ./store.ts keeps the copy for diagnostics and answers "record broken" for
+// one that does not verify.
 //
 // Protocol, one JSON object per connection on a unix socket; the answer is one JSON line, then the daemon closes:
 //   {"op":"record","pid":<n>,"project":"…","sha256":"…"}  →  {"ok":true|false,"reason":"…"}
 //   {"op":"verify","project":"…","sha256":"…"}             →  {"ok":true|false,"reason":"…"}
+// Reasons of `verify`: "recorded" (ok: in memory from an accepted `record`), "copy" (not vouched: known only from a
+// copy), "unknown", "record broken". Reasons of `record`: "recorded" (ok), "record broken", "peer unknown",
+// "pid mismatch", "executable mismatch", "uuid mismatch", "not enrolled", "enroll failed". A value that is not a
+// request answers "bad request".
 // A caller sends its object and may end its write side; the daemon answers as soon as the object parses, and closes a
 // connection that has not produced one within `idleMs`. Run with `bun notary.ts [--enroll]`: launchd starts it
 // (notary/install.ts writes the plist and the config). Node cannot run it: it has no ffi.
@@ -86,7 +92,7 @@ export function readConfig(file: string): Config {
 }
 
 export function writeConfig(file: string, config: Config) {
-  mkdirSync(path.dirname(file), { recursive: true })
+  mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 })
   const tmp = `${file}.${process.pid}.tmp`
   writeFileSync(tmp, `${JSON.stringify(config, null, 2)}\n`, { mode: 0o600 })
   renameSync(tmp, file)
@@ -98,7 +104,7 @@ export async function startNotary(options: Options, log: Log = silent): Promise<
   const config = readConfig(options.configPath)
   const store = openStore(options.recordsDir)
   await removeStaleSocket(options.socketPath)
-  mkdirSync(path.dirname(options.socketPath), { recursive: true })
+  mkdirSync(path.dirname(options.socketPath), { recursive: true, mode: 0o700 })
   const context: Context = { options, config, store, uuid: config.uuid }
   const sockets = new Set<Socket>()
   const server = createServer((socket) => serve(socket, context, sockets, log))
@@ -213,7 +219,15 @@ function handle(request: Request, peer: Peer | undefined, context: Context, log:
 
 function verify(project: string, sha256: string, store: Store): Response {
   if (store.broken(project)) return { ok: false, reason: "record broken" }
-  return store.has(project, sha256) ? { ok: true, reason: "recorded" } : { ok: false, reason: "unknown" }
+  // Only memory is a vouch: a hash known from a copy alone answers "copy", which the client treats as unverified
+  switch (store.has(project, sha256)) {
+    case "memory":
+      return { ok: true, reason: "recorded" }
+    case "copy":
+      return { ok: false, reason: "copy" }
+    default:
+      return { ok: false, reason: "unknown" }
+  }
 }
 
 function record(request: RecordRequest, peer: Peer | undefined, context: Context, log: Log): Response {

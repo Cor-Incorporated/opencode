@@ -5,6 +5,7 @@
 // The daemon is started in-process on a temp home: nothing under the real ~/.opencode-2 is read or written. Each test
 // names the rule it proves and fails without it (the mutation is in a comment beside it).
 import { afterAll, describe, expect, test } from "bun:test"
+import { createHmac } from "node:crypto"
 import {
   existsSync,
   mkdirSync,
@@ -112,18 +113,29 @@ function ownPeer(): Promise<Peer> {
   return found.promise
 }
 
+/** A daemon on `dir` recorded HASH from this process and stopped: its copy is what the next start loads. */
+async function recordThenStop(dir: string) {
+  config(dir, { executable: BUN, uuid: (await ownPeer()).uuid })
+  const opts = options(dir)
+  await withNotary(opts, async (socketPath) => {
+    expect((await ask(socketPath, record(PROJECT, HASH))).answer).toEqual({ ok: true, reason: "recorded" })
+  })
+  return opts
+}
+
 describe("notary paths", () => {
   test("the socket is $XDG_STATE_HOME/opencode/guardrails/notary.sock (default ~/.opencode-2/state); config and copies under ~/.opencode-2/libexec", () => {
+    // joined with path.join, as the code joins them: the separator is the platform's (CI runs this on Windows too)
     expect(resolveOptions({ HOME: "/h" }, [])).toEqual({
-      configPath: "/h/.opencode-2/libexec/notary.json",
-      recordsDir: "/h/.opencode-2/libexec/records",
-      socketPath: "/h/.opencode-2/state/opencode/guardrails/notary.sock",
+      configPath: path.join("/h", ".opencode-2", "libexec", "notary.json"),
+      recordsDir: path.join("/h", ".opencode-2", "libexec", "records"),
+      socketPath: path.join("/h", ".opencode-2", "state", "opencode", "guardrails", "notary.sock"),
       enroll: false,
       idleMs: IDLE_MS,
     })
     // a caller's XDG_STATE_HOME is honored as given
     expect(resolveOptions({ HOME: "/h", XDG_STATE_HOME: "/s" }, ["--enroll"])).toMatchObject({
-      socketPath: "/s/opencode/guardrails/notary.sock",
+      socketPath: path.join("/s", "opencode", "guardrails", "notary.sock"),
       enroll: true,
     })
     expect(() => resolveOptions({ HOME: "/h" }, ["--enroll", "--forever"])).toThrow("unknown argument --forever")
@@ -131,14 +143,34 @@ describe("notary paths", () => {
 })
 
 describe("notary store", () => {
-  test("a record is written as a copy that the next start loads", () => {
+  test("a record is written as a copy without the source; the next start loads it as copy", () => {
+    const dir = path.join(home(), "records")
+    const store = openStore(dir)
+    expect(store.has(PROJECT, HASH)).toBeUndefined()
+    store.add(PROJECT, HASH, 7)
+    expect(store.has(PROJECT, HASH)).toBe("memory")
+    const file = path.join(dir, `${projectHash(PROJECT)}.json`)
+    expect(readdirSync(dir).sort()).toEqual([".key", `${projectHash(PROJECT)}.json`])
+    const copy = JSON.parse(readFileSync(file, "utf8"))
+    expect(copy).toMatchObject({ version: 1, project: PROJECT })
+    // the copy carries no source field (format version 1, unchanged)
+    expect(copy.records).toEqual([{ sha256: HASH, at: expect.any(String), pid: 7 }])
+    // mutation: a store that keeps nothing on disk → undefined after the reopen; one that loads a copy as memory → "memory"
+    expect(openStore(dir).has(PROJECT, HASH)).toBe("copy")
+  })
+
+  test("a hash loaded from a copy is promoted by the next accepted record, not duplicated; a memory entry is left alone", () => {
     const dir = path.join(home(), "records")
     openStore(dir).add(PROJECT, HASH, 7)
     const file = path.join(dir, `${projectHash(PROJECT)}.json`)
-    expect(readdirSync(dir).sort()).toEqual([".key", `${projectHash(PROJECT)}.json`])
-    expect(JSON.parse(readFileSync(file, "utf8"))).toMatchObject({ version: 1, project: PROJECT })
-    // mutation: a store that keeps nothing on disk → false after the reopen
-    expect(openStore(dir).has(PROJECT, HASH)).toBe(true)
+    const store = openStore(dir)
+    store.add(PROJECT, HASH, 8)
+    // mutation: an add that leaves a copy entry as "copy" → the daemon would keep answering copy for a recorded hash
+    expect(store.has(PROJECT, HASH)).toBe("memory")
+    store.add(PROJECT, HASH, 9)
+    // mutation: an add that appends the hash again → two entries; the copy keeps the first record's time and pid
+    expect(JSON.parse(readFileSync(file, "utf8")).records).toEqual([{ sha256: HASH, at: expect.any(String), pid: 7 }])
+    expect(store.has(PROJECT, OTHER)).toBeUndefined()
   })
 
   test("a rewritten copy is not loaded: its project is broken, here and under another name", () => {
@@ -148,9 +180,9 @@ describe("notary store", () => {
     const copy = JSON.parse(readFileSync(file, "utf8"))
     copy.records[0].sha256 = OTHER
     writeFileSync(file, JSON.stringify(copy))
-    // mutation: a store that loads what the file says → has(PROJECT, OTHER) is true
+    // mutation: a store that loads what the file says → has(PROJECT, OTHER) is defined
     const store = openStore(dir)
-    expect(store.has(PROJECT, OTHER)).toBe(false)
+    expect(store.has(PROJECT, OTHER)).toBeUndefined()
     expect(store.broken(PROJECT)).toBe(true)
     expect(store.brokenCount).toBe(1)
     // the same bytes under another project's name are not that project's records either
@@ -159,7 +191,7 @@ describe("notary store", () => {
       JSON.stringify({ ...copy, project: OTHER_PROJECT }),
     )
     const moved = openStore(dir)
-    expect(moved.has(OTHER_PROJECT, OTHER)).toBe(false)
+    expect(moved.has(OTHER_PROJECT, OTHER)).toBeUndefined()
     expect(moved.broken(OTHER_PROJECT)).toBe(true)
     expect(moved.brokenCount).toBe(2)
   })
@@ -167,8 +199,8 @@ describe("notary store", () => {
   test("only the newest 1024 hashes of a project are kept; an older one answers unknown", () => {
     const store = openStore(path.join(home(), "records"))
     for (let i = 0; i < 1025; i++) store.add(PROJECT, i.toString(16).padStart(64, "0"), 7)
-    expect(store.has(PROJECT, (1024).toString(16).padStart(64, "0"))).toBe(true)
-    expect(store.has(PROJECT, "0".repeat(64))).toBe(false)
+    expect(store.has(PROJECT, (1024).toString(16).padStart(64, "0"))).toBe("memory")
+    expect(store.has(PROJECT, "0".repeat(64))).toBeUndefined()
   })
 })
 
@@ -252,11 +284,12 @@ describe.skipIf(process.platform !== "darwin")("notary daemon", () => {
     const enrolled = JSON.parse(readFileSync(options(dir).configPath, "utf8"))
     expect(enrolled).toEqual({ executable: BUN, uuid: (await ownPeer()).uuid })
     expect(lines).toContain(`notary: enrolled ${enrolled.uuid} from pid ${process.pid} (${BUN})`)
-    // a daemon started from that config, without --enroll, holds this process to the enrolled uuid and starts
-    // from the copy the first run wrote
+    // a daemon started from that config, without --enroll, holds this process to the enrolled uuid. HASH, which it
+    // has from the copy the first run wrote, answers copy until a record of this lifetime names it; OTHER is such a record
     await withNotary(options(dir), async (socketPath) => {
+      expect((await ask(socketPath, verify(PROJECT, HASH))).answer).toEqual({ ok: false, reason: "copy" })
       expect((await ask(socketPath, record(PROJECT, OTHER))).answer).toEqual({ ok: true, reason: "recorded" })
-      expect((await ask(socketPath, verify(PROJECT, HASH))).answer).toEqual({ ok: true, reason: "recorded" })
+      expect((await ask(socketPath, verify(PROJECT, OTHER))).answer).toEqual({ ok: true, reason: "recorded" })
     })
   })
 
@@ -274,6 +307,54 @@ describe.skipIf(process.platform !== "darwin")("notary daemon", () => {
       expect((await ask(socketPath, verify(PROJECT, HASH))).answer).toEqual({ ok: false, reason: "record broken" })
       expect((await ask(socketPath, verify(PROJECT, OTHER))).answer).toEqual({ ok: false, reason: "record broken" })
       expect((await ask(socketPath, record(PROJECT, OTHER))).answer).toEqual({ ok: false, reason: "record broken" })
+    })
+  })
+
+  test("after a restart, a hash that reached memory only through the copy answers copy, not recorded", async () => {
+    const opts = await recordThenStop(home())
+    await withNotary(opts, async (socketPath) => {
+      // mutation: a copy loaded without its source (as "memory") → HASH answers recorded with no record in this lifetime
+      expect((await ask(socketPath, verify(PROJECT, HASH))).answer).toEqual({ ok: false, reason: "copy" })
+      expect((await ask(socketPath, verify(PROJECT, OTHER))).answer).toEqual({ ok: false, reason: "unknown" })
+    })
+  })
+
+  test("after a restart, an accepted record of the same hash promotes it: verify answers recorded", async () => {
+    const opts = await recordThenStop(home())
+    await withNotary(opts, async (socketPath) => {
+      expect((await ask(socketPath, verify(PROJECT, HASH))).answer).toEqual({ ok: false, reason: "copy" })
+      expect((await ask(socketPath, record(PROJECT, HASH))).answer).toEqual({ ok: true, reason: "recorded" })
+      // mutation: a record that leaves the copy entry as "copy" → a recorded hash still answers copy
+      expect((await ask(socketPath, verify(PROJECT, HASH))).answer).toEqual({ ok: true, reason: "recorded" })
+    })
+    // and the copy holds one entry for it, not two
+    const copy = JSON.parse(readFileSync(path.join(opts.recordsDir, `${projectHash(PROJECT)}.json`), "utf8"))
+    expect(copy.records).toHaveLength(1)
+  })
+
+  test("a forged copy with a recomputed HMAC answers copy after the restart it caused, never recorded", async () => {
+    const opts = await recordThenStop(home())
+    // The attack this bound is for: the key sits beside the copies, so a session's tools read it, add a hash to a
+    // copy and recompute its MAC as the daemon would, then bounce the daemon (launchd KeepAlive starts it again).
+    // The MAC is recomputed here from the file format alone, as the attacker has nothing else.
+    const file = path.join(opts.recordsDir, `${projectHash(PROJECT)}.json`)
+    const rest = {
+      version: 1,
+      project: PROJECT,
+      records: [
+        ...JSON.parse(readFileSync(file, "utf8")).records,
+        { sha256: OTHER, at: new Date().toISOString(), pid: process.pid },
+      ],
+    }
+    const mac = createHmac("sha256", readFileSync(path.join(opts.recordsDir, ".key")))
+      .update(`${rest.version}\n${rest.project}\n${JSON.stringify(rest.records)}`)
+      .digest("hex")
+    writeFileSync(file, JSON.stringify({ ...rest, mac }))
+    await withNotary(opts, async (socketPath) => {
+      // the forgery passes the HMAC (HASH answers copy, not record broken) and vouches nothing
+      // mutation: a copy loaded as "memory" → OTHER answers recorded: a forged hash is vouched
+      expect((await ask(socketPath, verify(PROJECT, OTHER))).answer).toEqual({ ok: false, reason: "copy" })
+      expect((await ask(socketPath, verify(PROJECT, HASH))).answer).toEqual({ ok: false, reason: "copy" })
     })
   })
 
@@ -414,9 +495,15 @@ describe.skipIf(process.platform !== "darwin")("notary install", () => {
     expect(loaded.Label).toBe(LABEL)
     expect(loaded.KeepAlive).toBe(true)
     expect(loaded.ProgramArguments).toEqual([BUN, DAEMON, "--enroll"])
-    expect(loaded.EnvironmentVariables).toEqual({ HOME: dir, XDG_STATE_HOME: path.join(dir, ".opencode-2", "state") })
+    // mutation: the daemon's own fallback (~/.opencode-2/state) written instead → sessions started through the
+    // launcher, which sets XDG_STATE_HOME to ~/.local/state, never find the socket
+    expect(loaded.EnvironmentVariables).toEqual({
+      HOME: dir,
+      XDG_STATE_HOME: path.join(os.homedir(), ".local", "state"),
+    })
     expect(loaded.StandardErrorPath).toBe(path.join(dir, ".opencode-2", "libexec", "notary.log"))
     expect(plan.plistPath).toBe(path.join(dir, "Library", "LaunchAgents", `${LABEL}.plist`))
+    expect(plan.socketPath).toBe(path.join(os.homedir(), ".local", "state", "opencode", "guardrails", "notary.sock"))
     expect(JSON.parse(readFileSync(plan.configPath, "utf8"))).toEqual({ executable: BUN })
     expect(plan.commands[0]).toBe(`launchctl bootstrap gui/501 ${plan.plistPath}`)
     // the script prints the commands and runs none of them
@@ -424,7 +511,7 @@ describe.skipIf(process.platform !== "darwin")("notary install", () => {
     expect(source).not.toMatch(/spawn\w*\([^)]*launchctl/s)
   })
 
-  test("without --enroll the plist has no such argument; a known uuid goes into the config", () => {
+  test("without --enroll the plist has no such argument; a known uuid goes into the config; the shell's XDG_STATE_HOME is the daemon's", () => {
     const plan = planInstall({
       home: home(),
       state: "/s",
@@ -435,6 +522,8 @@ describe.skipIf(process.platform !== "darwin")("notary install", () => {
       uid: 501,
     })
     expect(plan.plist).not.toContain("--enroll")
+    // mutation: the install shell's XDG_STATE_HOME not written into the plist → the daemon listens under the default
+    expect(plan.plist).toMatch(/<key>XDG_STATE_HOME<\/key>\s*<string>\/s<\/string>/)
     expect(JSON.parse(plan.config)).toEqual({ executable: BUN, uuid: OTHER_UUID })
     expect(plan.socketPath).toBe("/s/opencode/guardrails/notary.sock")
   })
