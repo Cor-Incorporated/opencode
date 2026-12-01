@@ -7,6 +7,7 @@ import {
   readFileSync,
   realpathSync,
   renameSync,
+  rmSync,
   writeFileSync,
   type Stats,
 } from "node:fs"
@@ -27,9 +28,11 @@ import { integrityDir } from "./guardrail-integrity"
  *     (the TUI scans those on its own, opencode#411);
  *   - Apple events, and the exec of the binaries that would run something outside the sandbox (`open`, `osascript`,
  *     `automator`, `crontab`, `sandbox-exec`); none of them can be copied from inside (`file-read*` denied on each),
- *     and LaunchServices cannot be looked up (`mach-lookup` on `com.apple.coreservices.launchservicesd` denied), so a
- *     binary that is not on the list cannot ask it to open or run something either. `appleevent-send` is compile-checked
- *     only (K0): every binary that could send one is denied exec, and none was driven to send one in a test. * Nothing else is denied: reads, the network, and every write outside those paths are as before. The linter and
+ *     and the LaunchServices lookup is denied too (`mach-lookup` on `com.apple.coreservices.launchservicesd`;
+ *     text-checked only, K0: the K2 controls stayed green under it, but no row drives a binary into that lookup, and
+ *     on the macos-15 runner it did not stop a copy of `open` placed before the sandbox — see the open points below).
+ *     `appleevent-send` is compile-checked only (K0): every binary that could send one is denied exec, and none was
+ *     driven to send one in a test. * Nothing else is denied: reads, the network, and every write outside those paths are as before. The linter and
  * formatter configuration (`cfg`) is text-guard-only by the owner's ruling: a kernel deny on a tracked config breaks
  * git's restore of it (`unable to unlink old 'biome.json'`) and scaffolders mid-generation. The text guard stays as
  * the second layer everywhere.
@@ -184,7 +187,10 @@ function place(file: string, text: string, mode: number, flag: string) {
     const current = lstatSync(file, { throwIfNoEntry: false })
     if (current?.isFile() && sameFile(current, mode) && readFileSync(file, "utf8") === text) return
     const next = `${file}.${process.pid}.tmp`
-    writeFileSync(next, text, { mode })
+    // A link planted at the temporary name before the sandbox would be followed by the write; unlink it first (the
+    // link, not its target), and refuse to create the file if anything is still there
+    rmSync(next, { force: true })
+    writeFileSync(next, text, { mode, flag: "wx" })
     chmodSync(next, mode)
     renameSync(next, file)
   } catch (error) {
