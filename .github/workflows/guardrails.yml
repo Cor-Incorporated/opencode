@@ -47,3 +47,20 @@ jobs:
         run: bun test profile/src profile/plugins
       - name: model whitelist ↔ catalog snapshot
         run: python3 scripts/sync-model-whitelist.py
+
+  # The notary daemon's peer checks read macOS socket options through bun:ffi, so its daemon and install tests run
+  # nowhere else (notary.test.ts `skipIf`): the `test` job does not load this directory, and the upstream unit jobs
+  # run the portable tests only on Linux and Windows.
+  notary:
+    name: notary (macos)
+    runs-on: macos-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: package.json
+      # No workspace install: the daemon imports bun:ffi and node:* only.
+      - name: bun test notary
+        working-directory: packages/guardrails
+        run: bun test notary

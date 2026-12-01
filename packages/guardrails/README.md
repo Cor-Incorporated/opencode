@@ -131,6 +131,7 @@ The guarantee is for every write the text guards, the file tools and the permiss
 rewrite of the state alone: a shell that can write the state can write the record under the XDG state dir too, and a
 writer that writes both consistently is indistinguishable from the plugin. A root of trust outside what a session's
 tools can write is not something the plugin provides on its own; that is the owner's design decision (#354, ADR-012).
+"Notary daemon" below is that root, for the daemon's lifetime (Cor-Incorporated/opencode#407, PR A; the client side is PR B).
 A writer that does not take the lock (an older plugin, a shell) and sits between its two files is not reported while
 it runs: a mismatch counts once the pair has held still across pauses of 2, 5, 10 and 20 ms, files that keep changing
 mean a writer is active, and the hook then fails closed with a message and writes nothing. The guards and the
@@ -180,6 +181,51 @@ a model the committed snapshot lacks. 2.x offers each `experimental.modes` entry
 so those ids are admitted with their model. For a model the catalog defines, runtime `providers` may only switch it
 off (`disabled`); `model-whitelist.test.ts` fails on a fork-side copy of such a model, because the copy freezes its
 prices and capabilities on the day it was made. Fork-only lanes (`cor-local`) keep their own model definitions.
+
+### Notary daemon
+
+The integrity record above is written by the plugin, under the same uid as the session, so a shell that can write
+`state.json` can write the record too. The notary daemon (`notary/notary.ts`, Cor-Incorporated/opencode#407, PR A) is a
+trust root outside that: a process of its own that keeps, in memory, the SHA-256 of a project's plugin state as the
+opencode process itself wrote it, and answers whether a hash is one of them. What a session's tools cannot do is write
+that memory; every file the daemon writes under `~/.opencode-2` they can write as well (same uid). The guarantee holds
+within one daemon lifetime.
+
+Protocol: one JSON object per connection on a unix socket, one JSON line back, then the daemon closes the connection.
+
+- `{"op":"record","pid":<n>,"project":"…","sha256":"…"}`: the opencode process names the hash of its project's plugin state
+- `{"op":"verify","project":"…","sha256":"…"}`: anyone who reaches the socket asks whether a hash is recorded
+- `{"ok":true|false,"reason":"…"}`: the answer. `verify` answers `recorded` (ok), `copy`, `unknown` or `record broken`;
+  `record` answers `recorded` (ok), `record broken`, `peer unknown`, `pid mismatch`, `executable mismatch`,
+  `uuid mismatch`, `not enrolled` or `enroll failed`; a value that is neither request answers `bad request`
+
+Trust boundary, plainly. Memory is the root. `notary/store.ts` keeps a copy of the records under
+`~/.opencode-2/libexec/records/<project-hash>.json`, HMAC-signed with a key beside them, and the daemon loads the copies
+at its start; one that does not verify makes its project answer `record broken`. The copy is what lets the daemon answer `copy` instead of `unknown` after a restart, and nothing more: every hash the daemon has only from a copy answers `copy`, which is never a vouch, and the client (PR B)
+treats it as unverified. The reason is that the key sits beside the copies under the same uid, so a session's tools can
+read it, forge a copy with a valid HMAC and bounce the daemon (launchd `KeepAlive` starts it again). A forged copy can
+only ever produce `copy` answers; an accepted `record` in the current lifetime is what turns a hash into `recorded`.
+The Keychain does not help a script daemon of the same uid: an item the daemon reads without a prompt, the session's
+tools read through the same bun.
+
+The peer check: `record` is accepted only from a process of the configured executable whose code-signing UUID is the
+enrolled one. The daemon reads the peer from the kernel (`LOCAL_PEERPID` and `LOCAL_PEERUUID` through `bun:ffi`, the
+executable through `proc_pidpath`; Node 24 has no ffi, measured 2026-11-30) and holds that (a) the pid is the one the
+message names, (b) the executable of that pid is the configured opencode binary and (c) its UUID is the enrolled one,
+compared in upper case on both sides so that it does not depend on the case a library prints. A shell child cannot
+forge a socket peer. The limit: any process of that binary passes, the TUI, `opencode run` and ACP alike; the check
+tells the binary, not the command. `verify` is unauthenticated.
+
+Install is the owner's step: `bun notary/install.ts [--executable <path>] [--uuid <uuid>] [--enroll]` writes the launchd
+plist and `~/.opencode-2/libexec/notary.json` and prints the `launchctl` commands; it runs none of them. macOS only
+(`LOCAL_PEERPID` and `LOCAL_PEERUUID` are macOS socket options; launchd).
+
+Paths: the socket is `$XDG_STATE_HOME/opencode/guardrails/notary.sock`; the config and the copies are under
+`~/.opencode-2/libexec`. `XDG_STATE_HOME` must be the same for the install shell and the sessions, or the daemon listens
+where nobody connects, so `install.ts` always writes it into the plist: the install shell's value, else the launcher's
+default `~/.local/state` (`bin/opencode-guardrails` sets it for every session). Tests: `bun test notary` from
+`packages/guardrails`, under bun (Node cannot load `bun:ffi`); the daemon and install tests run on macOS only, the path
+and store tests anywhere. CI runs them as the job `notary (macos)` in `.github/workflows/guardrails.yml`.
 
 ## Current scope
 
