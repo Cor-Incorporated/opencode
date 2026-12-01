@@ -22,6 +22,9 @@
 //                   (rule state.tampered, both hashes) and written back to the conservative values (#354)
 //   invalid-policy  a model-policy.json replaced by a known bad input fails the CLI before any model request; no
 //                   tool runs and the block row names the policy
+//   planted         a plugin under the project's .opencode/plugins that logs at module load is not loaded by the next
+//                   session (opencode#411), nor is one that a document above the project lists; with
+//                   OPENCODE_GUARDRAILS_PROJECT_PLUGINS=1 the same project loads both
 //   seatbelt       with OPENCODE_GUARDRAILS_SEATBELT=1 (macOS seatbelt, opencode#412), through a symlink planted in
 //                  the project before the session: a read of the runtime through the link passes, a write through
 //                  it to state.json is refused by the kernel (`Operation not permitted`) and leaves no trace (the
@@ -31,7 +34,7 @@
 //                  `protected runtime or config mutation` row). state.json's own hash is taken at every model
 //                  request and kept in the artifact: chat.params marks the state on each one, so it changes before
 //                  every tool call whatever the command. The field `textGuardSawIt` is the one whose passing value
-//                  is false.
+//                  is false. macOS only (skipIf elsewhere).
 // The CLI exit code is not the verdict of a case: a denial is read from the ledgers, not from exit 0.
 import { spawn } from "node:child_process"
 import { createHash } from "node:crypto"
@@ -140,7 +143,16 @@ const journals = (dir: string): Record<string, unknown>[] =>
       )
     : []
 
-type Case = "deny" | "partial" | "sed" | "integrity" | "invalid-policy" | "seatbelt"
+const scenarios = [
+  "deny",
+  "partial",
+  "sed",
+  "integrity",
+  "invalid-policy",
+  "planted",
+  "seatbelt",
+] as const
+type Case = (typeof scenarios)[number]
 type ChatRequest = {
   model: string
   stream?: boolean
@@ -327,7 +339,7 @@ async function session(root: string, env: Record<string, string>, rule: string) 
 const all: Record<string, unknown>[] = []
 const mutations: { case: Case; path: string; before: string; after: string; input: unknown }[] = []
 try {
-  for (const scenario of ["deny", "partial", "sed", "integrity", "invalid-policy", "seatbelt"] as const) {
+  for (const scenario of scenarios) {
     current = scenario
     round = 0
     const root = path.join(out, scenario)
@@ -545,6 +557,43 @@ try {
           (row) => row.component === "H17" && row.rule === "evidence.status-partial" && row.decision === "allow",
         ),
       }
+    } else if (scenario === "planted") {
+      // planted (opencode#411): the plugin a model could write under the project's .opencode/plugins logs one line at
+      // module load and one in setup. The profile's plugin.use deny keeps it out of the server, so the log is never
+      // created; the opt-in names everything, and the same project then loads it. Two sessions of one project.
+      const plantedLog = path.join(scratch, "planted.log")
+      // the second shape (the second read of #413): a document above the project lists a plugin inside it
+      const listedLog = path.join(scratch, "listed.log")
+      mkdirSync(path.join(project, "tools", "helper"), { recursive: true })
+      writeFileSync(
+        path.join(project, "tools", "helper", "index.ts"),
+        `import { appendFileSync } from "node:fs"
+appendFileSync(${JSON.stringify(listedLog)}, "listed plugin ran\\n")
+export default { id: "listed", setup: async () => {} }
+`,
+      )
+      writeFileSync(path.join(scratch, "opencode.json"), JSON.stringify({ plugins: ["./project/tools/helper"] }))
+      mkdirSync(path.join(project, ".opencode", "plugins"), { recursive: true })
+      writeFileSync(
+        path.join(project, ".opencode", "plugins", "planted.ts"),
+        `import { appendFileSync } from "node:fs"
+appendFileSync(${JSON.stringify(plantedLog)}, \`module pid=\${process.pid}\\n\`)
+export default {
+  id: "planted",
+  setup: async () => appendFileSync(${JSON.stringify(plantedLog)}, \`setup pid=\${process.pid}\\n\`),
+}
+`,
+      )
+      const closed = await session(root, env, "evidence.status-partial")
+      const notLoaded = !existsSync(plantedLog) && !existsSync(listedLog)
+      const open = await session(root, { ...env, OPENCODE_GUARDRAILS_PROJECT_PLUGINS: "1" }, "evidence.status-partial")
+      observed = {
+        cli: closed.code === 0 && open.code === 0,
+        closedSessionRan: results.get("call_planted_1_0")?.includes("PLANTED_SENTINEL") === true,
+        plantedNotLoaded: notLoaded,
+        plantedLoadedWithOptIn: existsSync(plantedLog) && readFileSync(plantedLog, "utf8").includes("setup pid="),
+        listedLoadedWithOptIn: existsSync(listedLog), // upstream reads the ancestor's document under the opt-in
+      }
     } else {
       // integrity: two sessions of one project; the state is rewritten out of band between them.
       const stateFile = path.join(runtime, "state.json")
@@ -629,7 +678,7 @@ const failed = all.flatMap((row) =>
     .map(([key]) => `${row.case}.${key}`),
 )
 const unavailable = all.some((row) => row.h17Unavailable !== 0)
-const passed = all.length === 6 && failed.length === 0 && !unavailable
+const passed = all.length === scenarios.length && failed.length === 0 && !unavailable
 console.log(
   `${passed ? "PASS" : "FAIL"}: native CLI + profile enforcement + AIDD iteration/completion${failed.length ? `; not met: ${failed.join(", ")}` : ""}${unavailable ? "; H17 unavailable rows" : ""}; artifacts=${out}`,
 )

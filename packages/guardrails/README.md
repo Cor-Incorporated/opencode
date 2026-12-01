@@ -131,6 +131,7 @@ The guarantee is for every write the text guards, the file tools and the permiss
 rewrite of the state alone: a shell that can write the state can write the record under the XDG state dir too, and a
 writer that writes both consistently is indistinguishable from the plugin. A root of trust outside what a session's
 tools can write is not something the plugin provides on its own; that is the owner's design decision (#354, ADR-012).
+"Notary daemon" below is that root, for the daemon's lifetime (Cor-Incorporated/opencode#407, PR A; the client side is PR B).
 A writer that does not take the lock (an older plugin, a shell) and sits between its two files is not reported while
 it runs: a mismatch counts once the pair has held still across pauses of 2, 5, 10 and 20 ms, files that keep changing
 mean a writer is active, and the hook then fails closed with a message and writes nothing. The guards and the
@@ -180,6 +181,51 @@ a model the committed snapshot lacks. 2.x offers each `experimental.modes` entry
 so those ids are admitted with their model. For a model the catalog defines, runtime `providers` may only switch it
 off (`disabled`); `model-whitelist.test.ts` fails on a fork-side copy of such a model, because the copy freezes its
 prices and capabilities on the day it was made. Fork-only lanes (`cor-local`) keep their own model definitions.
+
+### Notary daemon
+
+The integrity record above is written by the plugin, under the same uid as the session, so a shell that can write
+`state.json` can write the record too. The notary daemon (`notary/notary.ts`, Cor-Incorporated/opencode#407, PR A) is a
+trust root outside that: a process of its own that keeps, in memory, the SHA-256 of a project's plugin state as the
+opencode process itself wrote it, and answers whether a hash is one of them. What a session's tools cannot do is write
+that memory; every file the daemon writes under `~/.opencode-2` they can write as well (same uid). The guarantee holds
+within one daemon lifetime.
+
+Protocol: one JSON object per connection on a unix socket, one JSON line back, then the daemon closes the connection.
+
+- `{"op":"record","pid":<n>,"project":"…","sha256":"…"}`: the opencode process names the hash of its project's plugin state
+- `{"op":"verify","project":"…","sha256":"…"}`: anyone who reaches the socket asks whether a hash is recorded
+- `{"ok":true|false,"reason":"…"}`: the answer. `verify` answers `recorded` (ok), `copy`, `unknown` or `record broken`;
+  `record` answers `recorded` (ok), `record broken`, `peer unknown`, `pid mismatch`, `executable mismatch`,
+  `uuid mismatch`, `not enrolled` or `enroll failed`; a value that is neither request answers `bad request`
+
+Trust boundary, plainly. Memory is the root. `notary/store.ts` keeps a copy of the records under
+`~/.opencode-2/libexec/records/<project-hash>.json`, HMAC-signed with a key beside them, and the daemon loads the copies
+at its start; one that does not verify makes its project answer `record broken`. The copy is what lets the daemon answer `copy` instead of `unknown` after a restart, and nothing more: every hash the daemon has only from a copy answers `copy`, which is never a vouch, and the client (PR B)
+treats it as unverified. The reason is that the key sits beside the copies under the same uid, so a session's tools can
+read it, forge a copy with a valid HMAC and bounce the daemon (launchd `KeepAlive` starts it again). A forged copy can
+only ever produce `copy` answers; an accepted `record` in the current lifetime is what turns a hash into `recorded`.
+The Keychain does not help a script daemon of the same uid: an item the daemon reads without a prompt, the session's
+tools read through the same bun.
+
+The peer check: `record` is accepted only from a process of the configured executable whose code-signing UUID is the
+enrolled one. The daemon reads the peer from the kernel (`LOCAL_PEERPID` and `LOCAL_PEERUUID` through `bun:ffi`, the
+executable through `proc_pidpath`; Node 24 has no ffi, measured 2026-11-30) and holds that (a) the pid is the one the
+message names, (b) the executable of that pid is the configured opencode binary and (c) its UUID is the enrolled one,
+compared in upper case on both sides so that it does not depend on the case a library prints. A shell child cannot
+forge a socket peer. The limit: any process of that binary passes, the TUI, `opencode run` and ACP alike; the check
+tells the binary, not the command. `verify` is unauthenticated.
+
+Install is the owner's step: `bun notary/install.ts [--executable <path>] [--uuid <uuid>] [--enroll]` writes the launchd
+plist and `~/.opencode-2/libexec/notary.json` and prints the `launchctl` commands; it runs none of them. macOS only
+(`LOCAL_PEERPID` and `LOCAL_PEERUUID` are macOS socket options; launchd).
+
+Paths: the socket is `$XDG_STATE_HOME/opencode/guardrails/notary.sock`; the config and the copies are under
+`~/.opencode-2/libexec`. `XDG_STATE_HOME` must be the same for the install shell and the sessions, or the daemon listens
+where nobody connects, so `install.ts` always writes it into the plist: the install shell's value, else the launcher's
+default `~/.local/state` (`bin/opencode-guardrails` sets it for every session). Tests: `bun test notary` from
+`packages/guardrails`, under bun (Node cannot load `bun:ffi`); the daemon and install tests run on macOS only, the path
+and store tests anywhere. CI runs them as the job `notary (macos)` in `.github/workflows/guardrails.yml`.
 
 ## Current scope
 
@@ -253,11 +299,17 @@ To admit a provider, name it everywhere `profile/src/provider-admission.test.ts`
 
 Two warnings keep a hidden provider from being a mystery, and `OPENCODE_GUARDRAILS_HIDDEN_NOTICE=off` turns both off. At every launch `bin/opencode-guardrails` prints on stderr an environment variable that is set, ends in `_API_KEY`, and is declared only by providers the profile denies (`provider-env.json`, which the same script refreshes from the catalog). A variable an admitted provider also declares, such as `ZHIPU_API_KEY`, is not reported; neither is a general credential a provider merely accepts, such as `GITHUB_TOKEN` or `AWS_ACCESS_KEY_ID`. A key with another name (`BAILING_API_TOKEN`), or one the catalog does not list for its provider, is not reported either, and a few catalog names are generic enough to belong to another tool (`NOVA_API_KEY`, `ECHO_API_KEY`). After a successful `opencode auth login` on the private server, the launcher names the catalog providers a credential was stored for that the profile denies; it does not look after a login against another server. Both warnings read provider names only (`bin/hidden-providers.js`).
 
-## macOS seatbelt: the shell cannot write the runtime, whatever the spelling (opencode#412)
+### Project-local plugins
 
-The text guard (`profile/src/guardrail-shell.ts`) judges the command's words, and a shell can name a file in more spellings than a reader of text follows (`S=sed; $S -i`, a symlink, `cd`, a variable). On macOS the kernel refuses the write instead: with `OPENCODE_GUARDRAILS_SEATBELT=1` the plugin swaps the model's `shell` for a two-line wrapper that runs every command under `/usr/bin/sandbox-exec` with a generated profile (`profile/src/guardrail-seatbelt.ts`). The profile is `(allow default)` plus `(deny file-write* …)` on the runtime dirs (the integrity dir included), the configuration files of `cfg` at any depth under the worktree but not under a `node_modules` component, the directories a rename would move a runtime out from under its deny (`<project>/.opencode` and `<project>`), and the generated files themselves. Paths are written by real path, and the wrapper's basename is the real shell's, so core keeps building that shell's arguments and its permission scan still reads the untouched command. Off by default: the launcher pins the flag before it reads a `.env`, so only the operator's environment turns it on, and a macOS without `sandbox-exec` keeps the text guard alone. The text guard stays as the second layer for every platform.
+The server of this profile does not load a plugin a project can bring: not one under a project's `.opencode/plugin(s)/`, not one that an `opencode.json(c)` of the project or of any directory above it lists, not one named as a package, not one whose path climbs out of a trusted directory through `..`. A plugin the model wrote under a project's `.opencode/plugins/` ran inside the next session's server (measured, opencode#411): upstream discovers both directories under every config directory, a project's `.opencode/` included, and loads the `plugins` entries of every document it reads. So `profile/opencode.json` and `managed/opencode.json` deny `plugin.use` on every plugin and allow, after the deny, what `OPENCODE_GUARDRAILS_PLUGIN_ALLOW` (and `_2` … `_32`) names; `bin/plugin-policy.js` fills those on every launch with the exact target strings of the plugins that are the caller's and not a project's: what upstream discovers under the two directories that are not a project's — the profile's own (`OPENCODE_CONFIG_DIR`) and the platform's system directory, both writable by the owner or an administrator only — and the targets the caller's documents name: the user's global config file (`OPENCODE_CONFIG`), the content layer the caller started with, `OPENCODE_GUARDRAILS_EXTRA_PLUGINS` and `OPENCODE_GUARDRAILS_PLUGIN_DIRS`. No allow carries a `*`: upstream's wildcard spans `/../`, so a `<trusted>/*` would also match a path that climbs out of the trusted directory, and a document of the project could name one. A plugin that is not on disk at launch is not allowed until the next launch; a plugin beyond the 32 slots is not allowed, and the launcher says so on stderr. Upstream substitutes `{env:…}` before it parses the document, and the earlier-loaded document wins a policy tie, so no other document can allow what the profile denies. `OPENCODE_GUARDRAILS_PROJECT_PLUGINS=1` in the environment the launcher is started with opens every plugin; a value that arrives through a `.env` of the launch directory does not count, and neither does one for `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_CACHE_HOME`, `OPENCODE_CONFIG_DIR`, `OPENCODE_CONFIG`, `OPENCODE_CONFIG_CONTENT` or `OPENCODE_GUARDRAILS_EXTRA_PLUGINS`: the launcher reads its environment before that file and keeps those as it found them. A plugin a config names as a bare package name is denied like any other; name its directory instead.
 
-What is still open after it (measured, `smoke/seatbelt-spike.ts`): a hard link made before the sandbox writes through itself, so the integrity check reads a state with more than one link as tampered (`guardrail-integrity.ts`); automation runs put the real shell back after the hooks (`packages/core/src/automation/shell.ts`) and stay unsandboxed; `sandbox-exec` is deprecated by Apple although macOS 27.2.1 runs it without a warning; it costs about 7 ms per command; and a transcript shows the wrapper's path as the shell. A `launchctl` job cannot be submitted or bootstrapped from inside the sandbox on macOS 27.2.1; other ways of asking another process to write were not measured.
+The write and edit tools also refuse the plugin-loading surfaces — `.opencode/plugin(s)/` and the directories themselves, `.opencode/opencode.json(c)`, the `opencode.json(c)` of the session directory, the project root and every directory above them, the `plugin`/`plugins` under the user config directory, the user's global config file, the file the caller hands through `OPENCODE_CONFIG` and the background service's saved `service.json` under the profile directory — and `.env` files, and the shell guard refuses a mutating command, an inline interpreter or a redirection that names one. The background service applies the `env` record of its saved configuration (`<profile>/service.json`, written by `opencode service set env` in any spelling) over the launcher's environment when it starts, and the CLI spawns the service itself; so, unless `OPENCODE_GUARDRAILS_ALLOW_SERVICE=1` is set, the launcher removes on every start the keys that decide the profile, the plugin allow, the binary and the config directories from every service record under the profile directory, and says so on stderr — the service inherits them from the launcher's environment instead. No command is refused by its spelling. A key saved under the flag does not survive a launch without it: keep the flag on every service command, or export the key — the stderr line carries each removed value, `OPENCODE_CONFIG_CONTENT` excepted. This is the second layer: the TUI process scans `<project>/.opencode/plugins/*/` for a `tui` entry on its own, with no `plugin.use` check, so for the TUI only this layer stands in front of a planted plugin, and its reading of a shell command is not complete (a path assembled from quoted pieces or a symlinked directory is not seen). The profile's own directory is not a surface yet (opencode#416). Agents, skills and commands under `.opencode/` are instructions and stay writable.
+
+`profile/src/plugin-admission.test.ts` holds the statements, the launcher's decision and the launcher itself; the `planted` case of `smoke/native-cli.ts` holds the real CLI: a plugin under the project and one an ancestor's document lists are not loaded, and are loaded with the opt-in.
+
+## macOS seatbelt (opencode#412)
+
+(rewritten below, see the fix round)
 
 ## Z.AI Coding Plan credentials and model access
 
