@@ -201,8 +201,7 @@ Protocol: one JSON object per connection on a unix socket, one JSON line back, t
 
 Trust boundary, plainly. Memory is the root. `notary/store.ts` keeps a copy of the records under
 `~/.opencode-2/libexec/records/<project-hash>.json`, HMAC-signed with a key beside them, and the daemon loads the copies
-at its start; one that does not verify makes its project answer `record broken`. The copy is for diagnostics and for
-nothing else: every hash the daemon has only from a copy answers `copy`, which is never a vouch, and the client (PR B)
+at its start; one that does not verify makes its project answer `record broken`. The copy is what lets the daemon answer `copy` instead of `unknown` after a restart, and nothing more: every hash the daemon has only from a copy answers `copy`, which is never a vouch, and the client (PR B)
 treats it as unverified. The reason is that the key sits beside the copies under the same uid, so a session's tools can
 read it, forge a copy with a valid HMAC and bounce the daemon (launchd `KeepAlive` starts it again). A forged copy can
 only ever produce `copy` answers; an accepted `record` in the current lifetime is what turns a hash into `recorded`.
@@ -219,7 +218,7 @@ tells the binary, not the command. `verify` is unauthenticated.
 
 Install is the owner's step: `bun notary/install.ts [--executable <path>] [--uuid <uuid>] [--enroll]` writes the launchd
 plist and `~/.opencode-2/libexec/notary.json` and prints the `launchctl` commands; it runs none of them. macOS only
-(`bun:ffi`, launchd).
+(`LOCAL_PEERPID` and `LOCAL_PEERUUID` are macOS socket options; launchd).
 
 Paths: the socket is `$XDG_STATE_HOME/opencode/guardrails/notary.sock`; the config and the copies are under
 `~/.opencode-2/libexec`. `XDG_STATE_HOME` must be the same for the install shell and the sessions, or the daemon listens
