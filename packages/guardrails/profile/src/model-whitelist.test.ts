@@ -427,9 +427,11 @@ describe("model whitelist stays consistent across its copies", () => {
     // as unmeasured on these builds, so the 1M inherited limit is not advertised.
     // 2026-12-01: qwen3.8-flash-next moved to --ctx-size 131072 --parallel 1 (n_ctx_slot = 131072),
     // leaving full 16384 output headroom for 31700-token compactions (#387). Output stays 16384.
+    // 2026-12-01: inkling-2-mini-abliterated follows the router's slot, not its model card: EVO#1 runs it at
+    // -c 262144 -np 2 (n_ctx_slot = 131072, evo1-router.yaml), so its limit.context moves to 131072 too.
     for (const id of ids) {
       test(`${id}: limit.context matches the router and limit.output is 16384 in both copies`, () => {
-        const context = id === "inkling-2-mini-abliterated" ? 32768 : 131072
+        const context = 131072
         expect(modelLimit(managed as Config, "cor-local", id)).toEqual({
           context,
           output: 16384,

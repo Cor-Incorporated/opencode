@@ -290,7 +290,7 @@
         "inkling-2-mini-abliterated": {
           "name": "Inkling 2 Mini 26B A3.4B Abliterated (EVO-X2)",
           "limit": {
-            "context": 32768,
+            "context": 131072,
             "output": 16384
           },
           "compatibility": {
