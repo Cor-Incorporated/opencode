@@ -455,12 +455,11 @@ describe("the launcher sets the allow from its own environment, before any .env 
   test("the caller's plugin targets are allowed as themselves, path-list separated", () => {
     const dir = fresh()
     try {
-      const out = launch(dir, { [PLUGIN_DIRS]: ["/tmp/mine", "/tmp/other"].join(path.delimiter) }, "")
-      expect(out.allows.slice(0, own.length + 2)).toEqual([
-        ...own,
-        path.resolve("/tmp/mine"),
-        path.resolve("/tmp/other"),
-      ])
+      // absolute paths of the caller's own directory: a root-relative path would resolve against the launcher's cwd,
+      // which is another drive's root on Windows
+      const targets = [join(dir, "mine"), join(dir, "other")]
+      const out = launch(dir, { [PLUGIN_DIRS]: targets.join(path.delimiter) }, "")
+      expect(out.allows.slice(0, own.length + 2)).toEqual([...own, ...targets])
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }
