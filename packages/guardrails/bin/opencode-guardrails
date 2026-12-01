@@ -121,7 +121,10 @@ function keepGlobalConfig() {
 function keepGhConfig() {
   if (process.env.GH_CONFIG_DIR || !process.env.XDG_CONFIG_HOME) return
   const real = path.join(os.homedir(), ".config", "gh")
-  if (!fs.existsSync(path.join(process.env.XDG_CONFIG_HOME, "gh", "hosts.yml")) && fs.existsSync(path.join(real, "hosts.yml")))
+  if (
+    !fs.existsSync(path.join(process.env.XDG_CONFIG_HOME, "gh", "hosts.yml")) &&
+    fs.existsSync(path.join(real, "hosts.yml"))
+  )
     process.env.GH_CONFIG_DIR = real
 }
 
@@ -138,12 +141,17 @@ function extraPlugins() {
     try {
       current = JSON.parse(process.env.OPENCODE_CONFIG_CONTENT)
     } catch (error) {
-      console.error(`opencode-guardrails: OPENCODE_CONFIG_CONTENT is not JSON (${error.message}); extra plugins not added`)
+      console.error(
+        `opencode-guardrails: OPENCODE_CONFIG_CONTENT is not JSON (${error.message}); extra plugins not added`,
+      )
       return
     }
   }
   const plugins = Array.isArray(current.plugins) ? current.plugins : []
-  process.env.OPENCODE_CONFIG_CONTENT = JSON.stringify({ ...current, plugins: [...plugins, ...dirs.filter((d) => !plugins.includes(d))] })
+  process.env.OPENCODE_CONFIG_CONTENT = JSON.stringify({
+    ...current,
+    plugins: [...plugins, ...dirs.filter((d) => !plugins.includes(d))],
+  })
 }
 
 /**
@@ -218,6 +226,10 @@ const given = process.env.OPENCODE_FLAGS ?? ""
 // XDG_STATE_HOME (profile/src/guardrail-integrity.ts), and a `.env` must not move them into the project.
 // The XDG default is what every reader of the variable falls back to anyway.
 process.env.XDG_STATE_HOME ||= path.join(os.homedir(), ".local", "state")
+// Pinned before `load` as well: whether the model's shell runs under the macOS seatbelt
+// (profile/src/guardrail-seatbelt.ts) is the operator's decision, and the session can write the launch `.env`.
+// The plugin reads `1` as on; anything else is off.
+process.env.OPENCODE_GUARDRAILS_SEATBELT ||= "0"
 load(process.cwd())
 process.env.OPENCODE_CONFIG_DIR ||= dir
 keepGlobalConfig()

@@ -19,6 +19,7 @@ import {
   chmodSync,
   copyFileSync,
   existsSync,
+  linkSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
@@ -214,6 +215,21 @@ describe("the plugin trusts its state only while the file is what it last wrote"
     expect(readFileSync(victim, "utf8")).toBe("keep me")
     expect(lstatSync(f.state).isFile()).toBe(true)
     expect(f.onDisk()).toMatchObject({ reviewed: false, last_block: "state.tampered" })
+  })
+
+  // A hard link made before the macOS seatbelt started is a second name for the state that no path-based deny
+  // closes (guardrail-seatbelt.ts): a write through it changes the file under its protected name as well.
+  test("a state with a second hard link is not trusted, even while its bytes still match the record", async () => {
+    const f = await setup()
+    await f.ctx.mark({ reviewed: true })
+    expect(await f.ctx.read()).toMatchObject({ reviewed: true })
+    linkSync(f.state, path.join(f.directory, "second-name.json"))
+    const data = await f.ctx.read()
+    expect(data.last_block).toBe("state.tampered")
+    expect(f.blocks("state.tampered")[0]).toMatchObject({ reason: "state has 2 hard links" })
+    expect(f.onDisk()).toMatchObject({ reviewed: false, last_block: "state.tampered" })
+    // the link itself is untouched: the plugin replaced the name it owns, and the link now names the old bytes
+    expect(readFileSync(path.join(f.directory, "second-name.json"), "utf8")).toContain('"reviewed": true')
   })
 
   test("a directory at the state name is replaced", async () => {

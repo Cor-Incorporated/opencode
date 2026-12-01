@@ -9,6 +9,7 @@ import { createSsotHandlers, pendingSsotAdvisory } from "./ssot-guard"
 import { createTestHonestyHandlers } from "./test-honesty"
 import { createWorktreeBootstrapHandlers } from "./worktree-bootstrap"
 import { ciChecksGreen, flag, git, json, list, num, str } from "./guardrail-patterns"
+import { createSeatbelt, shellSandboxHook } from "./guardrail-seatbelt"
 
 const OPENCODE_IGNORE = ".opencode/"
 
@@ -620,6 +621,9 @@ async function guardrailServer(input: GuardrailInput, opts?: Record<string, unkn
     "shell.env": async (_item: { cwd: string }, out: { env: Record<string, string> }) => {
       out.env.OPENCODE_GUARDRAIL_MODE = ctx.mode
     },
+    // The macOS seatbelt (guardrail-seatbelt.ts, opencode#412): the adapter swaps the shell for the wrapper when
+    // OPENCODE_GUARDRAILS_SEATBELT=1; the command text is never touched, so the permission scan reads it as before.
+    "shell.sandbox": shellSandboxHook(createSeatbelt(ctx)),
     "model.admit": admit,
     "model.refuse": refuse,
     "chat.params": async (

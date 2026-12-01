@@ -127,6 +127,9 @@ function read(file: string, limit: number): Read {
   try {
     const opened = fstatSync(fd)
     if (!opened.isFile()) return { problem: "is not a regular file" }
+    // A second name for the file is a way in that no path-based sandbox closes (a hard link made before the macOS
+    // seatbelt, guardrail-seatbelt.ts): a write through it lands here. The plugin never writes one.
+    if (opened.nlink > 1) return { problem: `has ${opened.nlink} hard links` }
     if (opened.size > limit) return { problem: `is larger than ${limit} bytes` }
     // Read from the position, not from the descriptor's offset: a retry starts over.
     return retry(5, () => {
