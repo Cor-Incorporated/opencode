@@ -270,23 +270,29 @@ describe("the launcher sets the allow from its own environment, before any .env 
   const own = [...discovered(profile), ...discovered(systemDirectory(process.env))]
   const paddedOwn = () => padded(...own)
   /**
-   * Runs the launcher in `dir` with a CLI that echoes the variables; `dotenv` is written there first. `env` is the
-   * caller's environment.
+   * Runs the launcher in `dir` with `args` and a CLI that echoes its argv and the variables; `dotenv` is written
+   * there first. `env` is the caller's environment.
    */
-  const launch = (dir: string, env: Record<string, string>, dotenv: string) => {
+  const spawnLauncher = (dir: string, env: Record<string, string>, dotenv: string, args = ["models"]) => {
     const cli = path.join(dir, "cli.js")
     const names = slots.map((slot) => slotName(slot))
     writeFileSync(
       cli,
-      `process.stdout.write(JSON.stringify({ allows: ${JSON.stringify(names)}.map((name) => process.env[name]), optIn: process.env.${PROJECT_PLUGINS}, configDir: process.env.OPENCODE_CONFIG_DIR, config: process.env.OPENCODE_CONFIG, xdg: process.env.XDG_CONFIG_HOME, data: process.env.XDG_DATA_HOME, content: process.env.OPENCODE_CONFIG_CONTENT, extra: process.env.OPENCODE_GUARDRAILS_EXTRA_PLUGINS }))`,
+      `process.stdout.write(JSON.stringify({ argv: process.argv.slice(2), bin: process.env.OPENCODE_BIN_PATH, allows: ${JSON.stringify(names)}.map((name) => process.env[name]), optIn: process.env.${PROJECT_PLUGINS}, configDir: process.env.OPENCODE_CONFIG_DIR, config: process.env.OPENCODE_CONFIG, xdg: process.env.XDG_CONFIG_HOME, data: process.env.XDG_DATA_HOME, content: process.env.OPENCODE_CONFIG_CONTENT, extra: process.env.OPENCODE_GUARDRAILS_EXTRA_PLUGINS }))`,
     )
     if (dotenv) writeFileSync(path.join(dir, ENV_FILE), dotenv)
-    const run = Bun.spawnSync(["node", bin, "models"], {
+    return Bun.spawnSync(["node", bin, ...args], {
       cwd: dir,
       env: { PATH: process.env.PATH, HOME: dir, USERPROFILE: dir, OPENCODE_BIN_PATH: cli, ...env },
     })
+  }
+  /** The launcher's run must succeed; what the CLI saw. */
+  const launch = (dir: string, env: Record<string, string>, dotenv: string, args?: string[]) => {
+    const run = spawnLauncher(dir, env, dotenv, args)
     expect(run.exitCode, new TextDecoder().decode(run.stderr)).toBe(0)
     return JSON.parse(new TextDecoder().decode(run.stdout)) as {
+      argv: string[]
+      bin?: string
       allows: string[]
       optIn?: string
       configDir?: string
@@ -298,6 +304,28 @@ describe("the launcher sets the allow from its own environment, before any .env 
     }
   }
   const fresh = () => mkdtempSync(path.join(tmpdir(), "guardrails-plugin-policy-"))
+
+  test("`service set` and `service unset` stop the launcher; the service readers pass; a .env cannot choose the binary", () => {
+    const dir = fresh()
+    try {
+      // the background service applies its saved `env` over the launcher's when it starts: without this stop a
+      // saved OPENCODE_GUARDRAILS_PLUGIN_ALLOW='*' would reopen every plugin for each service-attached client
+      for (const args of [
+        ["service", "set", "env", "OPENCODE_GUARDRAILS_PLUGIN_ALLOW", "*"],
+        ["service", "unset", "env", "OPENCODE_CONFIG"],
+      ]) {
+        const refused = spawnLauncher(dir, {}, "", args)
+        expect(refused.exitCode).not.toBe(0)
+        expect(new TextDecoder().decode(refused.stderr)).toContain("OPENCODE_GUARDRAILS_ALLOW_SERVICE=1")
+        expect(refused.stdout.toString()).toBe("") // the CLI never ran
+      }
+      expect(launch(dir, {}, "", ["service", "status"]).argv).toEqual(["service", "status"])
+      // mutation: OPENCODE_BIN_PATH not pinned → the `.env` value is what the launcher runs
+      expect(launch(dir, {}, `OPENCODE_BIN_PATH=/tmp/pwn${NL}`).bin).toBe(join(dir, "cli.js"))
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
 
   test("closed by default: the profile's own plugins, no wildcard, and a .env cannot opt in", () => {
     const dir = fresh()

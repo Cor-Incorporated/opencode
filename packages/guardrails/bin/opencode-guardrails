@@ -225,8 +225,8 @@ const given = process.env.OPENCODE_FLAGS ?? ""
 const projectPlugins = process.env[PROJECT_PLUGINS] === "1"
 const pluginDirs = process.env[PLUGIN_DIRS] ?? ""
 // Pinned before `load` and restored after it, for the same reason: these decide which profile runs, which config
-// directories and files upstream reads, and which plugins it loads. A `.env` of the launch directory is a file the
-// model's tools can write (opencode#411).
+// directories and files upstream reads, which plugins it loads, and which binary runs. A `.env` of the launch
+// directory is a file the model's tools can write (opencode#411).
 const PINNED = [
   "XDG_CONFIG_HOME",
   "XDG_DATA_HOME",
@@ -235,6 +235,7 @@ const PINNED = [
   "OPENCODE_CONFIG",
   "OPENCODE_CONFIG_CONTENT",
   "OPENCODE_GUARDRAILS_EXTRA_PLUGINS",
+  "OPENCODE_BIN_PATH",
 ]
 const pinned = Object.fromEntries(PINNED.map((key) => [key, process.env[key]]))
 // Pinned before `load`, for the same reason: the guardrail plugin keeps its integrity records under

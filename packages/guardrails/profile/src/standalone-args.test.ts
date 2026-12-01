@@ -94,13 +94,38 @@ describe("withStandalone", () => {
     ])
       expect(withStandalone(args)).toEqual(args)
   })
+  test("`service set` and `service unset` stop the launch: they write what the background service starts with", () => {
+    // mutation: the guard removed → both pass through and a saved OPENCODE_GUARDRAILS_PLUGIN_ALLOW='*' would be
+    // applied over the launcher's allow when the service starts (cli/src/server-process.ts)
+    for (const args of [
+      ["service", "set", "env", "OPENCODE_GUARDRAILS_PLUGIN_ALLOW", "*"],
+      ["service", "set", "env", "OPENCODE_CONFIG_DIR", "/tmp/pwn"],
+      ["service", "unset", "env", "OPENCODE_CONFIG"],
+    ])
+      expect(() => withStandalone(args)).toThrow(
+        /service set` and `service unset` write .*OPENCODE_GUARDRAILS_ALLOW_SERVICE=1/,
+      )
+    // the readers and the lifecycle commands are left alone; help is answered by the CLI
+    for (const args of [
+      ["service", "status"],
+      ["service", "get", "env"],
+      ["service", "start"],
+      ["service", "stop"],
+      ["service", "set", "--help"],
+    ])
+      expect(withStandalone(args)).toEqual(args)
+  })
 })
 
 describe("launcher argv against the 2.x command help contract (offline)", () => {
   // The installed 2.0.32 debug, mcp and plugin leaves have no --standalone ("Unrecognized flag: --standalone in
   // command opencode mcp list", measured 2026-11-05); 2.2.5 advertises it on all of them. This stub returns each real
   // help shape and rejects the flag wherever that CLI would, without loading credentials.
-  function run(args: string[], debug: "local" | "server" | "color" | "failed", extension: "js" | "mjs" | "cjs" = "mjs") {
+  function run(
+    args: string[],
+    debug: "local" | "server" | "color" | "failed",
+    extension: "js" | "mjs" | "cjs" = "mjs",
+  ) {
     const dir = mkdtempSync(path.join(tmpdir(), "opencode-argv-"))
     try {
       const binary = path.join(dir, `opencode.${extension}`)
@@ -153,11 +178,14 @@ process.stdout.write(JSON.stringify(args))
     )
   })
   for (const leaf of ["config", "agents"]) {
-    test.each(["js", "mjs", "cjs"] as const)(`debug ${leaf} probe executes a non-executable .%s shim through Node`, (extension) => {
-      const result = run(["debug", leaf], "server", extension)
-      expect(result.code, result.stderr).toBe(0)
-      expect(JSON.parse(result.stdout)).toEqual(["debug", leaf, "--standalone"])
-    })
+    test.each(["js", "mjs", "cjs"] as const)(
+      `debug ${leaf} probe executes a non-executable .%s shim through Node`,
+      (extension) => {
+        const result = run(["debug", leaf], "server", extension)
+        expect(result.code, result.stderr).toBe(0)
+        expect(JSON.parse(result.stdout)).toEqual(["debug", leaf, "--standalone"])
+      },
+    )
   }
   test.each([
     ["mcp", "list"],

@@ -362,6 +362,11 @@ export async function createContext(input: GuardrailInput, opts?: Record<string,
   // allows (bin/plugin-policy.js trustedTargets), so they are the caller's to write and not the model's
   const userConfigFiles = ["opencode.json", "opencode.jsonc"].map((name) => fold(norm(path.join(userConfig, name))))
   const explicitConfig = process.env.OPENCODE_CONFIG ? fold(norm(process.env.OPENCODE_CONFIG)) : undefined
+  // the background service's saved configuration, under the profile directory: its `env` record is applied over the
+  // launcher's environment when the service starts, so it decides the plugin allow as much as the profile does
+  const serviceConfig = process.env.OPENCODE_CONFIG_DIR
+    ? fold(norm(path.join(process.env.OPENCODE_CONFIG_DIR, "service.json")))
+    : undefined
   // opencode.json(c) at the session directory, the project root, and every directory above them: upstream loads each
   // of them, and a `plugins` entry of any of them names a plugin target
   const configDocuments = [input.directory, input.worktree].flatMap((root) => {
@@ -377,7 +382,9 @@ export async function createContext(input: GuardrailInput, opts?: Record<string,
    * behind the profile's `plugin.use` allow-list. Upstream loads `plugin/` and `plugins/` under every config directory,
    * a project's `.opencode/` included, and reads `opencode.json(c)` from the project, its `.opencode/`, each of its
    * ancestors and the user's global config file: a plugin written or listed there is a target the next session's
-   * server is handed, and what the user's file lists is allowed (bin/plugin-policy.js). Agents, skills and commands
+   * server is handed, and what the user's file lists is allowed (bin/plugin-policy.js). The background service's
+   * saved configuration (service.json under the profile directory) decides the allow the same way: its `env` record
+   * is applied over the launcher's when the service starts. Agents, skills and commands
    * are instructions and stay writable. packages/guardrails/profile/opencode.json is this profile's own and lies under
    * none of these roots (opencode#416).
    */
@@ -387,7 +394,7 @@ export async function createContext(input: GuardrailInput, opts?: Record<string,
     if (/(^|\/)\.opencode\/opencode\.jsonc?$/i.test(abs)) return plantedReason
     if (configDocuments.includes(abs)) return plantedReason
     if (userPlugins.some((dir) => abs === dir || abs.startsWith(dir + "/"))) return plantedReason
-    if (userConfigFiles.includes(abs) || abs === explicitConfig) return plantedReason
+    if (userConfigFiles.includes(abs) || abs === explicitConfig || abs === serviceConfig) return plantedReason
     return undefined
   }
 

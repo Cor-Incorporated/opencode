@@ -48,6 +48,17 @@ export function withStandalone(args, options = {}) {
   const i = positional(args)
   if (i === -1 || ![...direct, ...pass, ...Object.keys(nested), ...Object.keys(probed)].includes(args[i]))
     return ["--standalone", ...args]
+  // `service set` and `service unset` write the background service's saved configuration (service.json under the
+  // profile directory), and the service applies its `env` record on top of what this launcher set when it starts: a
+  // saved OPENCODE_GUARDRAILS_PLUGIN_ALLOW='*' would reopen every plugin for each service-attached client
+  // (opencode#411). Managing the service is the caller's decision, made through OPENCODE_GUARDRAILS_ALLOW_SERVICE=1
+  // (the launcher calls this only without it).
+  if (args[i] === "service" && ["set", "unset"].includes(args[i + 1]))
+    throw new Error(
+      "opencode-guardrails: `service set` and `service unset` write the configuration the background service starts " +
+        "with, which would replace the plugin allow this launcher sets; " +
+        "set OPENCODE_GUARDRAILS_ALLOW_SERVICE=1 to manage the service on purpose",
+    )
   if (pass.includes(args[i])) return args
   if (direct.includes(args[i])) return [...args.slice(0, i + 1), "--standalone", ...args.slice(i + 1)]
   const j = positional(args, i + 1)

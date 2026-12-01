@@ -1619,6 +1619,8 @@ describe("F10 plugin-loading surfaces are not writable by the model; agents, ski
   const xdg = realpathSync(mkdtempSync(join(tmpdir(), "guardrails-v2-planted-xdg-")))
   // the file the launcher hands through OPENCODE_CONFIG (keepGlobalConfig), outside the user config directory
   const explicit = join(xdg, "explicit.jsonc")
+  // the profile directory (OPENCODE_CONFIG_DIR): the background service keeps its saved configuration under it
+  const profileDir = realpathSync(mkdtempSync(join(tmpdir(), "guardrails-v2-planted-profile-")))
   const f = fakeCtx(dir)
   const P = "plugin-surface"
   /** With `/` separators, as a shell command names a path on every platform. */
@@ -1640,13 +1642,16 @@ describe("F10 plugin-loading surfaces are not writable by the model; agents, ski
   test("setup", async () => {
     const previous = process.env.XDG_CONFIG_HOME
     const previousConfig = process.env.OPENCODE_CONFIG
+    const previousDir = process.env.OPENCODE_CONFIG_DIR
     process.env.XDG_CONFIG_HOME = xdg
     process.env.OPENCODE_CONFIG = explicit
+    process.env.OPENCODE_CONFIG_DIR = profileDir
     try {
       await guardrailV2.setup(f.ctx)
     } finally {
       process.env.XDG_CONFIG_HOME = previous
       process.env.OPENCODE_CONFIG = previousConfig
+      process.env.OPENCODE_CONFIG_DIR = previousDir
     }
   })
 
@@ -1673,6 +1678,7 @@ describe("F10 plugin-loading surfaces are not writable by the model; agents, ski
       "write user config file jsonc", // what it lists, the launcher allows (plugin-policy.js): the caller's, not the model's
       "write user config file json",
       "edit OPENCODE_CONFIG file",
+      "write service.json", // the background service applies its `env` record over the launcher's when it starts
       "write ../opencode.json", // an ancestor of the session directory is a document upstream loads
       "write .env",
       "edit .env",
@@ -1704,6 +1710,7 @@ describe("F10 plugin-loading surfaces are not writable by the model; agents, ski
       "write user config file jsonc": await write(join(xdg, "opencode", "opencode.jsonc")),
       "write user config file json": await write(join(xdg, "opencode", "opencode.json")),
       "edit OPENCODE_CONFIG file": await edit(explicit),
+      "write service.json": await write(join(profileDir, "service.json")),
       "write ../opencode.json": await write("../opencode.json"),
       "write .env": await write(".env"),
       "edit .env": await edit(".env"),
@@ -1773,6 +1780,7 @@ describe("F10 plugin-loading surfaces are not writable by the model; agents, ski
       "user config plugins, ABS",
       "user config file, ABS",
       "OPENCODE_CONFIG file, ABS",
+      "service.json, ABS",
       "quoted target",
     ]
     const rows = await at(dir, async () => ({
@@ -1796,6 +1804,7 @@ describe("F10 plugin-loading surfaces are not writable by the model; agents, ski
       "user config plugins, ABS": await shell(`printf x > ${slash(join(xdg, "opencode", "plugins", "x.ts"))}`),
       "user config file, ABS": await shell(`printf x > ${slash(join(xdg, "opencode", "opencode.jsonc"))}`),
       "OPENCODE_CONFIG file, ABS": await shell(`printf x > ${slash(explicit)}`),
+      "service.json, ABS": await shell(`printf x > ${slash(join(profileDir, "service.json"))}`),
       "quoted target": await shell('printf x > ".opencode/plugins/x.ts"'),
       "read: cat": await shell("cat opencode.json"),
       "read: ls": await shell("ls .opencode/plugins"),
