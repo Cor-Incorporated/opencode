@@ -8,6 +8,7 @@ import {
   realpathSync,
   renameSync,
   writeFileSync,
+  type Stats,
 } from "node:fs"
 import path from "node:path"
 import type { GuardrailContext } from "./guardrail-context"
@@ -155,6 +156,10 @@ export function wrapperText(sandboxExec: string, profile: string, shell: string)
   return `#!/bin/sh\nexec ${quote(sandboxExec)} -p ${quote(profile)} ${quote(shell)} "$@"\n`
 }
 
+/** Windows reports neither a POSIX mode nor a link count for a file; there the bytes alone say whether it is the file. */
+const sameFile = (current: Stats, mode: number) =>
+  process.platform === "win32" || (current.nlink === 1 && (current.mode & 0o777) === mode)
+
 /**
  * Writes `text` to `file` unless what is there is exactly that (bytes, mode, a plain file with one name), through a
  * rename, so a process still executing the old file keeps it and a link made to the old file names a dead inode.
@@ -163,13 +168,7 @@ function place(file: string, text: string, mode: number, flag: string) {
   try {
     mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 })
     const current = lstatSync(file, { throwIfNoEntry: false })
-    if (
-      current?.isFile() &&
-      current.nlink === 1 &&
-      (current.mode & 0o777) === mode &&
-      readFileSync(file, "utf8") === text
-    )
-      return
+    if (current?.isFile() && sameFile(current, mode) && readFileSync(file, "utf8") === text) return
     const next = `${file}.${process.pid}.tmp`
     writeFileSync(next, text, { mode })
     chmodSync(next, mode)
