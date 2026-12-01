@@ -932,7 +932,8 @@ export const layer = Layer.effect(
                 // rejection would, and `deliver` shrinks from the prompt the provider reports. The window as the
                 // catalog reports it is what was filled, within a little slack; a reply that stopped short of it was
                 // cut by something else, a provider's own output cap, which shrinking cannot fix either. A reply
-                // without usage reports nothing, so it fills no window and is not a cut.
+                // without usage reports nothing, so it fills no window and is not a cut. A model whose window the
+                // catalog does not report has no gate: every short `length` is then a cut, bounded by the steps.
                 const tokens = streamed.tokens?.tokens
                 const generated = tokens === undefined ? undefined : tokens.output + tokens.reasoning
                 const window = inputWindow(context.model.limit)

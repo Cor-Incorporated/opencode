@@ -1189,7 +1189,9 @@ it.effect("summary compaction still fails when the summary itself uses all the o
       }),
     )
     const session = yield* insertSession(Session.ID.make("ses_compaction_exhausted_summary"))
-    const user = textUser("Summarize this conversation.")
+    // A prompt near the window, so that only "it used all the output it asked for" tells this cut from a slot's: the
+    // mutation that drops `generated < request.maxTokens` sends this down the ladder (mutation: red, 2+ requests).
+    const user = textUser("x".repeat(450_000))
     const context = {
       ...loaded(session, [
         user,
