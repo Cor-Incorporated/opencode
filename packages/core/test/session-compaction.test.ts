@@ -67,6 +67,11 @@ let slot: number | undefined
  * above the 4 characters per token the estimate assumes. Unset keeps the conservative margin.
  */
 let density: number | undefined
+/**
+ * When set, the mock provider ends the summary with `length` after exactly the output the request asked for: a
+ * summary that is too long, which no shorter transcript fixes.
+ */
+let exhaust: boolean | undefined
 /** How many tokens the mock provider counts for one token of the character estimate. */
 const DENSE_TEXT_DENSITY = 2.8
 /** What `estimateRequest` counts for the fields the mock provider sees. */
@@ -128,6 +133,23 @@ const client = Layer.mock(LLMClient.Service)({
         new AIError({
           reason: new InvalidRequestError({ message: "prompt too long", classification: "context-overflow" }),
         }),
+      )
+    }
+    if (exhaust) {
+      return Stream.make(
+        LLMEvent.stepFinish({
+          index: 0,
+          reason: { normalized: "length" },
+          usage: {
+            inputTokens: conservativeInput(request),
+            outputTokens: request.maxTokens ?? 0,
+            nonCachedInputTokens: conservativeInput(request),
+            cacheReadInputTokens: 0,
+            cacheWriteInputTokens: 0,
+            reasoningTokens: 0,
+          },
+        }),
+        LLMEvent.finish({ reason: { normalized: "length" } }),
       )
     }
     return Stream.fromEffect(beforeResponse).pipe(
@@ -1090,6 +1112,89 @@ it.effect("summary compaction fits a dense request whose estimate runs far below
   }),
 )
 
+it.effect("summary compaction shrinks from the prompt a slot server cut, when no count of this model exists", () =>
+  Effect.gen(function* () {
+    requests = []
+    slot = 131_072
+    density = DENSE_TEXT_DENSITY
+    yield* Effect.addFinalizer(() =>
+      Effect.sync(() => {
+        slot = undefined
+        density = undefined
+      }),
+    )
+    const session = yield* insertSession(Session.ID.make("ses_compaction_slot_cut"))
+    // The session switched models: the stored count belongs to another provider, so only the character estimate sizes
+    // the request. 171400 Japanese characters estimate at about 43000 tokens, far inside the window, so the whole
+    // conversation goes out; the provider counts about 120000 and its 131072-token slot leaves 11000 of the 16384
+    // the request asked for, so it stops the summary there with `length` (measured 2026-12-01 on a llama.cpp slot:
+    // 126856 in, 4216 out, of a 131072 slot). The cut prompt is the size to shrink from, and corrects the estimate.
+    const user = textUser("あ".repeat(171_400))
+    const answer = Schema.decodeUnknownSync(SessionMessage.Assistant)({
+      id: SessionMessage.ID.create(),
+      type: "assistant",
+      agent: Agent.defaultID,
+      model: { id: "summary-model", providerID: "another-provider" },
+      content: [{ type: "text", text: "Attachment received." }],
+      tokens: { input: 93_190, output: 0, reasoning: 0, cache: { read: 25_250, write: 0 } },
+      time: { created: 0, completed: 0 },
+    })
+    const context = {
+      ...loaded(session, [user, answer]),
+      model: { ...resolved, limit: { context: 131_072, output: 16_384 } },
+    }
+
+    const compaction = yield* SessionCompaction.Service
+    // Manual, so the trigger's estimate does not decide: the runner reached the same request on `auto` with a count
+    // of an earlier, smaller context on this provider.
+    expect(yield* compaction.compact({ reason: "manual", context, inputID: user.id })).toEqual({ status: "completed" })
+
+    // the whole conversation first, cut by the slot; then a transcript sized from the prompt the provider reported
+    expect(requests).toHaveLength(2)
+    expect(requests[0]!.maxTokens).toBeGreaterThanOrEqual(16_000)
+    expect(denseInput(requests[0]!) + requests[0]!.maxTokens!).toBeGreaterThan(131_072)
+    expect(requests[1]!.tools).toHaveLength(0)
+    expect(denseInput(requests[1]!) + requests[1]!.maxTokens!).toBeLessThanOrEqual(131_072)
+  }),
+)
+
+it.effect("summary compaction still fails when the summary itself uses all the output it asked for", () =>
+  Effect.gen(function* () {
+    requests = []
+    exhaust = true
+    yield* Effect.addFinalizer(() =>
+      Effect.sync(() => {
+        exhaust = undefined
+      }),
+    )
+    const session = yield* insertSession(Session.ID.make("ses_compaction_exhausted_summary"))
+    const user = textUser("Summarize this conversation.")
+    const context = {
+      ...loaded(session, [
+        user,
+        Schema.decodeUnknownSync(SessionMessage.Assistant)({
+          id: SessionMessage.ID.create(),
+          type: "assistant",
+          agent: Agent.defaultID,
+          model: { id: "summary-model", providerID: "test" },
+          content: [{ type: "text", text: "Noted." }],
+          tokens: { input: 10, output: 2, reasoning: 0, cache: { read: 0, write: 0 } },
+          time: { created: 0, completed: 0 },
+        }),
+      ]),
+      model: { ...resolved, limit: { context: 131_072, output: 16_384 } },
+    }
+
+    const compaction = yield* SessionCompaction.Service
+    expect(yield* compaction.compact({ reason: "manual", context, inputID: user.id })).toMatchObject({
+      status: "failed",
+      error: { type: "compaction.failed", message: "Compaction summary reached the output token limit" },
+    })
+    // a summary that is too long is not a prompt that is too big: nothing is shrunk and nothing is sent again
+    expect(requests).toHaveLength(1)
+  }),
+)
+
 it.effect("compaction hooks can supply the summary instead of the model", () =>
   Effect.gen(function* () {
     requests = []
@@ -1831,7 +1936,13 @@ const runningShell = (sessionID: Session.ID, shellID: string, command = `run ${s
 
 /** Keeps a background subagent job for `childSessionID` running until the test ends. */
 const runningSubagent = (parentSessionID: Session.ID, childSessionID: Session.ID) =>
-  runningJob(childSessionID, { kind: "subagent", parentSessionID, childSessionID, agent: "explore", description: "Run" })
+  runningJob(childSessionID, {
+    kind: "subagent",
+    parentSessionID,
+    childSessionID,
+    agent: "explore",
+    description: "Run",
+  })
 
 const runningJob = (id: string, recovery: Job.Recovery) =>
   Effect.gen(function* () {

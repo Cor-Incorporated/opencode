@@ -98,12 +98,18 @@ type Result = {
 
 type Failure = {
   readonly error: SessionError.Error
+  /**
+   * The provider stopped the summary below the output the request asked for: its own window ran out, not the summary.
+   * `input` is the prompt it reports, `output` what it generated before stopping.
+   */
+  readonly cut?: { readonly input: number; readonly output: number }
 }
 
 type Prepared = Effect.Success<ReturnType<SessionModelRequest.Interface["compaction"]>>
 
 type Streamed = {
   readonly text: string
+  readonly tokens?: SessionUsage.Recorded
 }
 
 /** A summary run off the critical path: it covers only `messages`, streams no deltas, and bills into `usage`. */
@@ -682,7 +688,7 @@ export const layer = Layer.effect(
       // unit the provider counts by the ratio it reported for this request, between that margin and the densest text.
       // Without a measurement the character estimate is all there is; the provider then rejects a request that does
       // not fit and the shrink steps take over.
-      const ratio =
+      let ratio =
         shrink.measured === undefined
           ? 1
           : Math.min(
@@ -703,7 +709,7 @@ export const layer = Layer.effect(
           ? shrink.history.messages.find((message) => message.id === previous.id)
           : undefined
       const checkpointSize = checkpoint ? estimateMessage(checkpoint) : 0
-      const measuredEstimateHistory =
+      const measuredEstimateHistory = () =>
         Math.ceil(Math.max(0, estimateRequest(shrink.history) - checkpointSize) * ratio) + checkpointSize
 
       while (true) {
@@ -712,7 +718,7 @@ export const layer = Layer.effect(
           ? undefined
           : (measured ? total(measured) : measuredEstimate(prepared.request)) <= fit
             ? prepared.request
-            : measuredEstimateHistory <= target
+            : measuredEstimateHistory() <= target
               ? shrink.history
               : undefined
         const request =
@@ -737,7 +743,27 @@ export const layer = Layer.effect(
         const attempt = yield* Effect.result(send(request, size))
         if (Result.isSuccess(attempt)) return attempt.success
         const cause = attempt.failure
-        if (!(cause instanceof AIError)) return yield* Effect.fail(cause)
+        if (!(cause instanceof AIError)) {
+          if (cause.cut === undefined) return yield* Effect.fail(cause)
+          // A slot server does not reject a prompt that leaves too little room: it fills its window and stops below
+          // the output the request asked for (measured 2026-12-01: a 126856-token prompt in a 131072-token slot
+          // ended `length` at 4216 tokens of a 16384-token request, after a model switch left no measured count and
+          // a Japanese transcript ran the character estimate 2.8 times low). The prompt it reports is the size to
+          // shrink from, and it corrects the character estimate as a measured count would. The request that was cut
+          // does not go out unchanged again.
+          const step = SHRINK_STEPS[rejections]
+          if (step === undefined) return yield* Effect.fail<Failure>(cause)
+          rejected ??= cause.cut.input + cause.cut.output
+          ratio = Math.min(
+            MAX_ESTIMATE_RATIO,
+            Math.max(1 + SessionModelRequest.ESTIMATE_ERROR, cause.cut.input / Math.max(1, estimateRequest(request))),
+          )
+          asText = true
+          target = Math.floor(rejected * step)
+          fit = target
+          rejections++
+          continue
+        }
         const error = toSessionError(cause)
         const tooLarge = cause.reason._tag === "InvalidRequest" && cause.reason.classification === "payload-too-large"
 
@@ -874,9 +900,8 @@ export const layer = Layer.effect(
             }
 
             if (LLMEvent.is.stepFinish(event)) {
-              return spend(sessionID, SessionUsage.record(event.usage, context.model.cost), background?.usage).pipe(
-                Effect.as(streamed),
-              )
+              const recorded = SessionUsage.record(event.usage, context.model.cost)
+              return spend(sessionID, recorded, background?.usage).pipe(Effect.as({ ...streamed, tokens: recorded }))
             }
 
             if (!LLMEvent.is.finish(event)) return Effect.succeed(streamed)
@@ -894,11 +919,31 @@ export const layer = Layer.effect(
                 return Effect.fail(
                   new AIError({ reason: new UnknownProviderError({ message: "Compaction generation failed" }) }),
                 )
-              case "length":
+              case "length": {
+                // A reply that used all the output it asked for is a summary that is too long, which shrinking the
+                // transcript cannot fix. One that stopped short was cut by the provider's own window: a slot server
+                // fills its window instead of rejecting the prompt, so the estimate undersold it exactly as a
+                // rejection would, and `deliver` shrinks from the prompt the provider reports.
+                const tokens = streamed.tokens?.tokens
+                const generated = tokens === undefined ? undefined : tokens.output + tokens.reasoning
+                if (
+                  tokens !== undefined &&
+                  generated !== undefined &&
+                  request.maxTokens !== undefined &&
+                  generated < request.maxTokens
+                )
+                  return Effect.fail<Failure>({
+                    error: {
+                      type: "compaction.failed",
+                      message: "Compaction summary was cut by the provider's window",
+                    },
+                    cut: { input: promptTokens(tokens), output: generated },
+                  })
                 return unusable({
                   type: "compaction.failed",
                   message: "Compaction summary reached the output token limit",
                 })
+              }
               case "content-filter":
                 return unusable(contentFilterError("Compaction summary was blocked by the provider", event.reason))
               default:
