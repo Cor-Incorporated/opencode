@@ -313,6 +313,7 @@ describe("the launcher sets the allow from its own environment, before any .env 
       for (const args of [
         ["service", "set", "env", "OPENCODE_GUARDRAILS_PLUGIN_ALLOW", "*"],
         ["service", "unset", "env", "OPENCODE_CONFIG"],
+        ["--standalone", "service", "set", "env", "X", "Y"], // a Root option before the subcommand changes nothing
       ]) {
         const refused = spawnLauncher(dir, {}, "", args)
         expect(refused.exitCode).not.toBe(0)

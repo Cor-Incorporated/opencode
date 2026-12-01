@@ -101,6 +101,10 @@ describe("withStandalone", () => {
       ["service", "set", "env", "OPENCODE_GUARDRAILS_PLUGIN_ALLOW", "*"],
       ["service", "set", "env", "OPENCODE_CONFIG_DIR", "/tmp/pwn"],
       ["service", "unset", "env", "OPENCODE_CONFIG"],
+      // a Root option before the subcommand (mutation: the refusal below the --standalone / --server return → these pass)
+      ["--standalone", "service", "set", "env", "K", "V"],
+      ["--server=http://h", "service", "unset", "env", "K"],
+      ["--server", "http://h", "service", "set", "env", "K", "V"],
     ])
       expect(() => withStandalone(args)).toThrow(
         /service set` and `service unset` write .*OPENCODE_GUARDRAILS_ALLOW_SERVICE=1/,
@@ -112,8 +116,18 @@ describe("withStandalone", () => {
       ["service", "start"],
       ["service", "stop"],
       ["service", "set", "--help"],
+      ["--standalone", "service", "status"],
     ])
       expect(withStandalone(args)).toEqual(args)
+    // the value of a flag that takes one is not the service
+    expect(withStandalone(["run", "--prompt", "service", "set"])).toEqual([
+      "run",
+      "--standalone",
+      "--prompt",
+      "service",
+      "set",
+    ])
+    expect(withStandalone(["-s", "service", "set"])).toEqual(["--standalone", "-s", "service", "set"])
   })
 })
 
