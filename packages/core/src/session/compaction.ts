@@ -131,7 +131,10 @@ type Precomputed = {
 }
 
 const NOTHING_TO_COMPACT: Failure = { error: { type: "compaction.unavailable", message: "Nothing to compact yet" } }
-/** After each "too long" rejection, the next attempt aims at this share of the first rejected request's size. */
+/**
+ * After each "too long" rejection, or each reply a slot server cut at its window, the next attempt aims at this share
+ * of the first rejected request's size.
+ */
 const SHRINK_STEPS = [0.85, 0.7, 0.5, 0.35]
 /**
  * The most the measured count may correct the character estimate for text density. Ordinary text runs about
@@ -656,7 +659,8 @@ export const layer = Layer.effect(
      * rejection is about bytes, which inline media almost always accounts for, so one on the unchanged request resends
      * it as text, which carries no media, without counting; one on text counts as "too long". Other provider errors
      * resend the same request under the session's retry policy. A `Failure` from `send` is a reply that cannot be
-     * used, and is never retried.
+     * used, and is never retried; the one exception is a reply a slot server cut at its window, which counts as a
+     * rejection.
      */
     const deliver = Effect.fnUntraced(function* (
       trigger: Trigger,
@@ -753,7 +757,9 @@ export const layer = Layer.effect(
           // does not go out unchanged again.
           const step = SHRINK_STEPS[rejections]
           if (step === undefined) return yield* Effect.fail<Failure>(cause)
-          rejected ??= cause.cut.input + cause.cut.output
+          // A slot that cut the reply filled its window: that total is the size to shrink from, whatever an earlier
+          // rejection estimated, and every later cut of the same slot reports the same one.
+          rejected = cause.cut.input + cause.cut.output
           ratio = Math.min(
             MAX_ESTIMATE_RATIO,
             Math.max(1 + SessionModelRequest.ESTIMATE_ERROR, cause.cut.input / Math.max(1, estimateRequest(request))),
@@ -923,20 +929,28 @@ export const layer = Layer.effect(
                 // A reply that used all the output it asked for is a summary that is too long, which shrinking the
                 // transcript cannot fix. One that stopped short was cut by the provider's own window: a slot server
                 // fills its window instead of rejecting the prompt, so the estimate undersold it exactly as a
-                // rejection would, and `deliver` shrinks from the prompt the provider reports.
+                // rejection would, and `deliver` shrinks from the prompt the provider reports. The window as the
+                // catalog reports it is what was filled, within a little slack; a reply that stopped short of it was
+                // cut by something else, a provider's own output cap, which shrinking cannot fix either. A reply
+                // without usage reports nothing, so it fills no window and is not a cut.
                 const tokens = streamed.tokens?.tokens
                 const generated = tokens === undefined ? undefined : tokens.output + tokens.reasoning
+                const window = inputWindow(context.model.limit)
+                const filled = tokens === undefined ? 0 : promptTokens(tokens) + (generated ?? 0)
+                const near = window <= 0 || filled >= window - Math.max(1024, Math.floor(window * 0.02))
                 if (
                   tokens !== undefined &&
                   generated !== undefined &&
                   request.maxTokens !== undefined &&
-                  generated < request.maxTokens
+                  generated < request.maxTokens &&
+                  near
                 )
                   return Effect.fail<Failure>({
                     error: {
                       type: "compaction.failed",
                       message: "Compaction summary was cut by the provider's window",
                     },
+                    // The prompt counts the summary prompt too, a percent or two of the request: conservative.
                     cut: { input: promptTokens(tokens), output: generated },
                   })
                 return unusable({

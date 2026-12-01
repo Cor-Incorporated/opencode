@@ -68,19 +68,30 @@ let slot: number | undefined
  */
 let density: number | undefined
 /**
- * When set, the mock provider ends the summary with `length` after exactly the output the request asked for: a
- * summary that is too long, which no shorter transcript fixes.
+ * When set, the mock provider ends the summary with `length` after this many output tokens, or the request's limit
+ * when that is lower: a provider whose own output cap is below what the request asked for, or a summary that used
+ * all of it.
  */
-let exhaust: boolean | undefined
+let exhaust: number | undefined
+/** When set, the mock provider ends the summary with `length` and reports no usage at all. */
+let noUsage: boolean | undefined
 /** How many tokens the mock provider counts for one token of the character estimate. */
 const DENSE_TEXT_DENSITY = 2.8
-/** What `estimateRequest` counts for the fields the mock provider sees. */
+/** What `estimateRequest` counts for the fields the mock provider sees, tool results included. */
 const characterInput = (request: LLMRequest) =>
   request.system.reduce((sum, part) => sum + Token.estimate(part.text), 0) +
   request.messages.reduce(
     (sum, message) =>
       sum +
-      message.content.reduce((content, part) => content + (part.type === "text" ? Token.estimate(part.text) : 0), 0),
+      message.content.reduce((content, part) => {
+        if (part.type === "text") return content + Token.estimate(part.text)
+        if (part.type === "tool-call") return content + Token.estimate(part.name + (JSON.stringify(part.input) ?? ""))
+        if (part.type !== "tool-result") return content
+        if (part.result.type === "content")
+          return content + part.result.value.reduce((n, c) => n + (c.type === "text" ? Token.estimate(c.text) : 0), 0)
+        const value = part.result.value
+        return content + Token.estimate(typeof value === "string" ? value : (JSON.stringify(value) ?? ""))
+      }, 0),
     0,
   )
 /** The prompt in measured units: the character estimate raised by the margin the provider counted above it. */
@@ -110,6 +121,15 @@ const client = Layer.mock(LLMClient.Service)({
     if (slot !== undefined) {
       const input = density === undefined ? conservativeInput(request) : Math.ceil(characterInput(request) * density)
       const maxTokens = request.maxTokens ?? 0
+      // A prompt past the window is rejected before any token is generated; one that fits, with too little room
+      // left, is generated up to the window and ends `length`.
+      if (input > slot) {
+        return Stream.fail(
+          new AIError({
+            reason: new InvalidRequestError({ message: "prompt too long", classification: "context-overflow" }),
+          }),
+        )
+      }
       if (input + maxTokens > slot) {
         return Stream.make(
           LLMEvent.stepFinish({
@@ -135,14 +155,14 @@ const client = Layer.mock(LLMClient.Service)({
         }),
       )
     }
-    if (exhaust) {
+    if (exhaust !== undefined) {
       return Stream.make(
         LLMEvent.stepFinish({
           index: 0,
           reason: { normalized: "length" },
           usage: {
             inputTokens: conservativeInput(request),
-            outputTokens: request.maxTokens ?? 0,
+            outputTokens: Math.min(exhaust, request.maxTokens ?? exhaust),
             nonCachedInputTokens: conservativeInput(request),
             cacheReadInputTokens: 0,
             cacheWriteInputTokens: 0,
@@ -152,6 +172,7 @@ const client = Layer.mock(LLMClient.Service)({
         LLMEvent.finish({ reason: { normalized: "length" } }),
       )
     }
+    if (noUsage) return Stream.make(LLMEvent.finish({ reason: { normalized: "length" } }))
     return Stream.fromEffect(beforeResponse).pipe(
       Stream.drain,
       Stream.concat(
@@ -1161,7 +1182,7 @@ it.effect("summary compaction shrinks from the prompt a slot server cut, when no
 it.effect("summary compaction still fails when the summary itself uses all the output it asked for", () =>
   Effect.gen(function* () {
     requests = []
-    exhaust = true
+    exhaust = 16_384
     yield* Effect.addFinalizer(() =>
       Effect.sync(() => {
         exhaust = undefined
@@ -1192,6 +1213,157 @@ it.effect("summary compaction still fails when the summary itself uses all the o
     })
     // a summary that is too long is not a prompt that is too big: nothing is shrunk and nothing is sent again
     expect(requests).toHaveLength(1)
+  }),
+)
+
+/** An exchange whose reply carries `outputs` tool results of `chars` dense characters each, counted by no provider. */
+const toolExchange = (index: number, outputs: number, chars: number) => [
+  textUser(`質問 ${index}`),
+  Schema.decodeUnknownSync(SessionMessage.Assistant)({
+    id: SessionMessage.ID.create(),
+    type: "assistant",
+    agent: Agent.defaultID,
+    model: { id: "summary-model", providerID: "another-provider" },
+    content: Array.from({ length: outputs }, (_, i) => ({
+      type: "tool",
+      id: `call_${index}_${i}`,
+      name: "read",
+      state: { status: "completed", input: {}, content: [{ type: "text", text: "あ".repeat(chars) }] },
+      time: { created: 0, ran: 0 },
+    })),
+    time: { created: 0, completed: 0 },
+  }),
+]
+const slotContext = (session: Session.Info, messages: readonly SessionMessage.Info[]) => ({
+  ...loaded(session, messages),
+  model: { ...resolved, limit: { context: 131_072, output: 16_384 } },
+})
+
+it.effect("summary compaction sizes the retry from the prompt the slot reported, not from the clip", () =>
+  Effect.gen(function* () {
+    requests = []
+    slot = 131_072
+    density = DENSE_TEXT_DENSITY
+    yield* Effect.addFinalizer(() =>
+      Effect.sync(() => {
+        slot = undefined
+        density = undefined
+      }),
+    )
+    const session = yield* insertSession(Session.ID.make("ses_compaction_slot_sized"))
+    // 19 exchanges of two tool results each, 4400 Japanese characters: about 117000 tokens to the provider, 42000 to
+    // the estimate. Cut once (about 14000 of 16384 output), the retry aims at 85% of the 131072 the slot filled,
+    // with the estimate corrected: the oldest results are clipped, 2000 characters each, until the transcript fits
+    // it, which lands near 111000, where clipping every exchange to the minimum would land under 10000.
+    const messages = Array.from({ length: 19 }, (_, i) => toolExchange(i, 2, 4_400)).flat()
+    const context = slotContext(session, messages)
+
+    const compaction = yield* SessionCompaction.Service
+    expect(yield* compaction.compact({ reason: "manual", context, inputID: messages[0]!.id })).toEqual({
+      status: "completed",
+    })
+
+    expect(requests).toHaveLength(2)
+    expect(requests[0]!.messages.some((m) => m.content.some((p) => p.type === "tool-result"))).toBe(true)
+    expect(denseInput(requests[0]!) + requests[0]!.maxTokens!).toBeGreaterThan(131_072)
+    expect(requests[1]!.messages.some((m) => m.content.some((p) => p.type === "tool-result"))).toBe(false)
+    const retry = denseInput(requests[1]!)
+    expect(retry).toBeGreaterThan(0.5 * 131_072)
+    expect(retry).toBeLessThanOrEqual(0.9 * 131_072)
+    expect(retry + requests[1]!.maxTokens!).toBeLessThanOrEqual(131_072)
+  }),
+)
+
+it.effect("summary compaction still fails when the provider's own output cap ends the reply short", () =>
+  Effect.gen(function* () {
+    requests = []
+    exhaust = 4_096
+    yield* Effect.addFinalizer(() =>
+      Effect.sync(() => {
+        exhaust = undefined
+      }),
+    )
+    const session = yield* insertSession(Session.ID.make("ses_compaction_capped_summary"))
+    const user = textUser("Summarize this conversation.")
+    const context = slotContext(session, [
+      user,
+      Schema.decodeUnknownSync(SessionMessage.Assistant)({
+        id: SessionMessage.ID.create(),
+        type: "assistant",
+        agent: Agent.defaultID,
+        model: { id: "summary-model", providerID: "test" },
+        content: [{ type: "text", text: "Noted." }],
+        tokens: { input: 10, output: 2, reasoning: 0, cache: { read: 0, write: 0 } },
+        time: { created: 0, completed: 0 },
+      }),
+    ])
+
+    const compaction = yield* SessionCompaction.Service
+    // the reply stopped short of what it asked for, but far from the window: a cap, not the window
+    expect(yield* compaction.compact({ reason: "manual", context, inputID: user.id })).toMatchObject({
+      status: "failed",
+      error: { type: "compaction.failed", message: "Compaction summary reached the output token limit" },
+    })
+    expect(requests).toHaveLength(1)
+  }),
+)
+
+it.effect("summary compaction still fails when the provider ends the reply short without any usage", () =>
+  Effect.gen(function* () {
+    requests = []
+    noUsage = true
+    yield* Effect.addFinalizer(() =>
+      Effect.sync(() => {
+        noUsage = undefined
+      }),
+    )
+    const session = yield* insertSession(Session.ID.make("ses_compaction_usageless_summary"))
+    const user = textUser("Summarize this conversation.")
+    const context = slotContext(session, [user])
+
+    const compaction = yield* SessionCompaction.Service
+    expect(yield* compaction.compact({ reason: "manual", context, inputID: user.id })).toMatchObject({
+      status: "failed",
+      error: { type: "compaction.failed", message: "Compaction summary reached the output token limit" },
+    })
+    expect(requests).toHaveLength(1)
+  }),
+)
+
+it.effect("summary compaction shrinks from the slot, not from an earlier rejection's estimate", () =>
+  Effect.gen(function* () {
+    requests = []
+    slot = 131_072
+    density = DENSE_TEXT_DENSITY
+    yield* Effect.addFinalizer(() =>
+      Effect.sync(() => {
+        slot = undefined
+        density = undefined
+      }),
+    )
+    const session = yield* insertSession(Session.ID.make("ses_compaction_rejected_then_cut"))
+    // 13 exchanges of two tool results of 8000 characters: about 146000 tokens to the provider, past the slot, so
+    // the whole conversation is rejected before any token is generated. The rejection shrinks from the estimate
+    // (52000 tokens): the oldest results clipped until the transcript fits 85% of it, which is about 123000 tokens
+    // to the provider, inside the slot as a prompt but not with 16384 of output, so the slot cuts the reply. That
+    // cut, not the rejection's estimate, is what the next step shrinks from: 70% of the 131072 the slot filled.
+    const messages = Array.from({ length: 13 }, (_, i) => toolExchange(i, 2, 8_000)).flat()
+    const context = slotContext(session, messages)
+
+    const compaction = yield* SessionCompaction.Service
+    expect(yield* compaction.compact({ reason: "manual", context, inputID: messages[0]!.id })).toEqual({
+      status: "completed",
+    })
+
+    expect(requests).toHaveLength(3)
+    // rejected: the prompt itself is past the slot
+    expect(denseInput(requests[0]!)).toBeGreaterThan(131_072)
+    // cut: the prompt fits, the prompt and its output do not
+    expect(denseInput(requests[1]!)).toBeLessThanOrEqual(131_072)
+    expect(denseInput(requests[1]!) + requests[1]!.maxTokens!).toBeGreaterThan(131_072)
+    // 70% of the slot the cut filled, not 70% of the rejection's 52000-token estimate
+    expect(denseInput(requests[2]!)).toBeGreaterThan(0.5 * 131_072)
+    expect(denseInput(requests[2]!) + requests[2]!.maxTokens!).toBeLessThanOrEqual(131_072)
   }),
 )
 
