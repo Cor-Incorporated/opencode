@@ -49,8 +49,10 @@ import { integrityDir } from "./guardrail-integrity"
  * rights. That is what stands behind the `sandbox-exec` exec deny: a copied binary under another name can be exec'd
  * (the deny is by literal path) but cannot loosen this profile — measured on macOS 27.2.1, where a copy made before
  * the sandbox was killed (Killed: 9) when it tried, and on a macos-15 runner, where it exited 71 with
- * `sandbox_apply: Operation not permitted`. A copy of `open` exec'd from inside was killed the same way on 27.2.1;
- * the copy itself is refused now, for every denied binary.
+ * `sandbox_apply: Operation not permitted`. A copy of `open` exec'd from inside was killed the same way on 27.2.1
+ * and the copy itself is refused now, for every denied binary; **a copy of `open` made before the sandbox ran with
+ * exit 0 on the macos-15 runner** (the LaunchServices lookup deny in the profile did not stop it there) — an open
+ * point, named in the README.
  *
  * Measured on macOS 27.2.1 (the PR of #412): `(regex …)` folds case on APFS, `^` must open the pattern (`(?i)` does
  * not compile), a `\.` is written as such inside `#"…"` (a `\\.` compiles and matches nothing), and a `(?!…)`
