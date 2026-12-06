@@ -119,7 +119,7 @@ type Background = {
   readonly usage: (usage: SessionUsage.Recorded) => void
 }
 
-type Destination = { readonly room: number; readonly output: number }
+type Destination = { readonly room: number; readonly reserve: number }
 
 /** A background summary of everything before `keepID`, held until automatic compaction is due. */
 type Precomputed = {
@@ -329,7 +329,10 @@ export const layer = Layer.effect(
           ? undefined
           : {
               room: checkpointRoom(context, buffer),
-              output: SessionModelRequest.outputLimit(context.model.limit),
+              reserve: Math.min(
+                SessionModelRequest.outputLimit(context.model.limit),
+                SessionModelRequest.outputLimit(model.limit),
+              ),
             }
       return { context: destination ? { ...context, model } : context, cap, destination }
     })
@@ -586,7 +589,7 @@ export const layer = Layer.effect(
       const messages = background?.messages ?? context.messages
       const split = splitConversation(
         messages,
-        destination ? Math.min(keep, Math.max(0, destination.room - destination.output)) : keep,
+        destination ? Math.min(keep, Math.max(0, destination.room - destination.reserve)) : keep,
       )
       if (split === undefined) return yield* Effect.fail(NOTHING_TO_COMPACT)
       // A background summary covers all of its messages; what follows them is kept when it is swapped in.
@@ -602,8 +605,9 @@ export const layer = Layer.effect(
       const filled = (text: string) => text.split("\n").some((line) => headings.includes(line.trim()))
       const prepared = yield* prepare(context, messages, budget)
       const tail = destination && keepID ? tailTokens(context, messages.findIndex((message) => message.id === keepID)) : 0
+      // The summary becomes input to the conversation model, so its output limit only informs the tail reserve.
       const maxTokens = destination
-        ? Math.min(prepared.request.maxTokens ?? Infinity, destination.output, destination.room - tail)
+        ? Math.min(prepared.request.maxTokens ?? Infinity, destination.room - tail)
         : prepared.request.maxTokens
       // Size the unchanged request with the number that decided to compact: the last response's count plus an
       // estimate of what came after it. Characters overstate a conversation whose old reasoning the provider drops.

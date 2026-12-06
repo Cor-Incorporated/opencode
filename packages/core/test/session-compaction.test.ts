@@ -215,13 +215,20 @@ const wideModel = SessionRunnerModel.resolved(
   LanguageModel.make({ id: "wide-model", provider: "wide", route: OpenAIChat.route }),
   { capabilities: resolved.capabilities, cost, limit: { context: 1_000_000, output: 32_000 } },
 )
+const narrowOutputModel = SessionRunnerModel.resolved(
+  LanguageModel.make({ id: "narrow-output-model", provider: "wide", route: OpenAIChat.route }),
+  { capabilities: resolved.capabilities, cost, limit: { context: 1_000_000, output: 8_192 } },
+)
 const compactionModels = Layer.mock(SessionRunnerModel.Service)({
   resolve: (session) => {
     const ref = session.model
     if (!ref) return Effect.fail(new SessionRunnerModel.ModelNotSelectedError({ sessionID: session.id }))
-    if (ref.id !== wideModel.ref.id || ref.providerID !== wideModel.ref.providerID)
+    const model = [wideModel, narrowOutputModel].find(
+      (model) => ref.id === model.ref.id && ref.providerID === model.ref.providerID,
+    )
+    if (!model)
       return Effect.fail(new SessionRunnerModel.ModelUnavailableError({ providerID: ref.providerID, modelID: ref.id }))
-    return Effect.succeed(wideModel)
+    return Effect.succeed(model)
   },
 })
 const nodes = [
@@ -691,6 +698,7 @@ const compactManually = (
   session: Session.Info,
   messages: readonly SessionMessage.Info[],
   inputID = SessionMessage.ID.create(),
+  model = resolved,
 ) =>
   Effect.gen(function* () {
     const bus = yield* Bus.Service
@@ -700,7 +708,7 @@ const compactManually = (
       reason: "manual",
       inputID,
     })
-    return yield* compaction.compact({ reason: "manual", context: loaded(session, messages), inputID })
+    return yield* compaction.compact({ reason: "manual", context: { ...loaded(session, messages), model }, inputID })
   })
 
 /** Stores messages as the session's history so far, ahead of anything published next. */
@@ -969,6 +977,11 @@ const compactStored = (id: Session.ID, messages: readonly SessionMessage.Info[])
     const session = yield* insertSession(id)
     yield* storeMessages(id, messages)
     expect(yield* compactManually(session, messages)).toEqual({ status: "completed" })
+    return yield* completedCheckpoint(id)
+  })
+
+const completedCheckpoint = (id: Session.ID) =>
+  Effect.gen(function* () {
     const store = yield* SessionStore.Service
     const stored = (yield* store.context(id))[0]
     if (stored?.type !== "compaction" || stored.status !== "completed") return yield* Effect.die("compaction missing")
@@ -1075,6 +1088,88 @@ it.effect("compaction keeps the output limit for a request that fits its target"
   }),
 )
 
+const configureCompactionModel = Effect.fnUntraced(function* (model: SessionRunnerModel.Resolved) {
+  const agents = yield* Agent.Service
+  yield* agents.transform((editor) =>
+    editor.update(Agent.ID.make("compaction"), (agent) => {
+      agent.model = model.ref
+    }),
+  )
+})
+
+const compactWithConfiguredModel = Effect.fnUntraced(function* (
+  model: SessionRunnerModel.Resolved,
+  limit: SessionRunnerModel.Resolved["limit"],
+  settings: { buffer: number; keep: number },
+  messages: readonly SessionMessage.Info[],
+) {
+  requests = []
+  yield* configureCompactionModel(model)
+  const compaction = yield* SessionCompaction.Service
+  yield* compaction.transform((editor) => editor.configure(settings))
+  const session = yield* insertSession(Session.ID.create())
+  yield* storeMessages(session.id, messages)
+  expect(yield* compactManually(session, messages, undefined, { ...resolved, limit })).toEqual({ status: "completed" })
+  const checkpoint = yield* completedCheckpoint(session.id)
+  expect(requests).toHaveLength(1)
+  const request = requests[0]
+  expect(request.model.id).toBe(model.model.id)
+  return { checkpoint, request }
+})
+
+it.effect("configured compaction can exceed the conversation model's output limit while keeping the tail", () =>
+  Effect.gen(function* () {
+    const limit = { context: 40_000, output: 4_096 }
+    const buffer = 10_000
+    const tail = textUser(tokenText(20_500))
+    const { checkpoint, request } = yield* compactWithConfiguredModel(wideModel, limit, { buffer, keep: 30_000 }, [
+      textUser("Earlier question"),
+      tail,
+    ])
+
+    expect(checkpoint.metadata?.keepID).toBe(tail.id)
+    const maxTokens = request.maxTokens ?? 0
+    expect(maxTokens).toBeGreaterThan(limit.output)
+    expect(maxTokens).toBeLessThanOrEqual(wideModel.limit.output)
+    // The margin and checkpoint overhead further reduce the room below the buffered window.
+    expect(maxTokens + Token.estimate(SessionRecentText.kept(checkpoint))).toBeLessThanOrEqual(limit.context - buffer)
+  }),
+)
+
+it.effect("configured compaction keeps more tail when the compaction model's output is smaller", () =>
+  Effect.gen(function* () {
+    const limit = { context: 131_072, output: 16_384 }
+    // The buffered window leaves about 27k tokens of checkpoint room, so 14k fits only with the smaller reserve.
+    const tail = textUser(tokenText(14_000))
+    const { checkpoint, request } = yield* compactWithConfiguredModel(
+      narrowOutputModel,
+      limit,
+      { buffer: 100_000, keep: 15_000 },
+      [textUser("Earlier question"), tail],
+    )
+
+    expect(request.maxTokens).toBe(8_192)
+    expect(checkpoint.metadata?.keepID).toBe(tail.id)
+  }),
+)
+
+it.effect("configured compaction cuts a large kept tail to leave room for the summary reserve", () =>
+  Effect.gen(function* () {
+    const limit = { context: 40_000, output: 8_192 }
+    const tail = textUser(tokenText(11_000))
+    // The two newest messages fit keep together, but exceed the room left after reserving 8,192 tokens.
+    const { checkpoint, request } = yield* compactWithConfiguredModel(
+      narrowOutputModel,
+      limit,
+      { buffer: 10_000, keep: 30_000 },
+      [textUser(tokenText(10_000)), textUser(tokenText(11_000)), tail],
+    )
+
+    expect(checkpoint.metadata?.keepID).toBe(tail.id)
+    expect(request.maxTokens).toBe(8_192)
+  }),
+)
+
 for (const scenario of [
   { name: "configured wide compaction keeps the full attachment on auto", reason: "auto", configured: true },
   { name: "configured wide compaction keeps the full attachment on overflow", reason: "overflow", configured: true },
@@ -1083,14 +1178,7 @@ for (const scenario of [
   it.effect(scenario.name, () =>
     Effect.gen(function* () {
       requests = []
-      if (scenario.configured) {
-        const agents = yield* Agent.Service
-        yield* agents.transform((editor) =>
-          editor.update(Agent.ID.make("compaction"), (agent) => {
-            agent.model = wideModel.ref
-          }),
-        )
-      }
+      if (scenario.configured) yield* configureCompactionModel(wideModel)
 
       const session = yield* insertSession(Session.ID.make("ses_compaction_attachment"))
       const marker = "Marker halfway through the attachment"
@@ -1113,6 +1201,7 @@ for (const scenario of [
         ]),
         model: { ...resolved, limit: { context: 131_072, output: 16_384 } },
       }
+      if (scenario.configured) yield* storeMessages(session.id, context.messages)
       const compaction = yield* SessionCompaction.Service
       expect(yield* compaction.compact({ reason: scenario.reason, context })).toEqual({ status: "completed" })
 
@@ -1124,8 +1213,14 @@ for (const scenario of [
           message.content.some((part) => part.type === "text" && part.text.includes(marker)),
         ),
       ).toBe(scenario.configured)
-      expect(request.maxTokens).toBe(16_384)
+      expect(request.maxTokens).toBe(scenario.configured ? wideModel.limit.output : 16_384)
       if (!scenario.configured) expect(characterInput(request)).toBeLessThan(10_000)
+      if (scenario.configured) {
+        const checkpoint = yield* completedCheckpoint(session.id)
+        const tail = Token.estimate(SessionRecentText.kept(checkpoint))
+        // The default buffer reserves at least 16,000 tokens here. The margin and overhead reduce room further.
+        expect((request.maxTokens ?? Infinity) + tail).toBeLessThanOrEqual(context.model.limit.context - 16_000)
+      }
     }),
   )
 }
