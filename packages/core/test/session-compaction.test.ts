@@ -1624,7 +1624,7 @@ const switchTests = testEffect(
 )
 
 const switchNotice =
-  "This conversation is larger than the new model's context window. To keep its content, switch back to the previous model and run /compact before switching."
+  "This conversation exceeds the new model's automatic compaction threshold. To keep its content, switch back to the previous model and run /compact first."
 
 for (const scenario of [
   { name: "smaller window with oversized history", previous: switchSources[0], fits: false, notice: true },
@@ -1674,6 +1674,36 @@ for (const scenario of [
     }),
   )
 }
+
+switchTests.effect("context-window switch notice appears once for repeated automatic checks", () =>
+  Effect.gen(function* () {
+    const session = yield* insertSession(Session.ID.create(), { model: switchTarget.ref })
+    const context = {
+      ...loaded(session, [
+        textUser("text".repeat(24_000)),
+        { ...measured("Earlier answer", 24_000), model: wideModel.ref },
+      ]),
+      model: switchTarget,
+    }
+    const bus = yield* Bus.Service
+    const compaction = yield* SessionCompaction.Service
+    yield* compaction.transform((editor) => editor.configure({ auto: false, buffer: 1_000 }))
+    const observed = yield* bus.subscribe([TuiEvent.ToastShow, TuiEvent.PromptAppend]).pipe(
+      Stream.takeUntil((event) => event.type === TuiEvent.PromptAppend.type),
+      Stream.runCollect,
+      Effect.forkChild({ startImmediately: true }),
+    )
+
+    expect(yield* compaction.compact({ reason: "auto", context })).toEqual({ status: "skipped" })
+    expect(yield* compaction.compact({ reason: "auto", context })).toEqual({ status: "skipped" })
+    yield* bus.publish(TuiEvent.PromptAppend, { text: "" }, { location: session.location })
+
+    const notices = (yield* Fiber.join(observed)).flatMap((event) =>
+      event.type === TuiEvent.ToastShow.type ? [event.data.message] : [],
+    )
+    expect(notices).toEqual([switchNotice])
+  }),
+)
 
 /**
  * A 200k window compacts at 170k. The first response measured 80k, so a background summary starts half that room,

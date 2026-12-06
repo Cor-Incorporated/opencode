@@ -365,7 +365,7 @@ export const layer = Layer.effect(
           TuiEvent.ToastShow,
           {
             message:
-              "This conversation is larger than the new model's context window. To keep its content, switch back to the previous model and run /compact before switching.",
+              "This conversation exceeds the new model's automatic compaction threshold. To keep its content, switch back to the previous model and run /compact first.",
             variant: "warning",
             duration: 5000,
           },
