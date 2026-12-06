@@ -10,9 +10,11 @@ import {
   type LLMRequest,
 } from "@opencode/ai/effect"
 import { OpenAIChat } from "@opencode/ai/protocols"
+import { TestLLM } from "@opencode/ai/testing"
 import { Database } from "@opencode/core/database/database"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { llmClient } from "@opencode/core/effect/app-node-platform"
+import { makeLocationNode } from "@opencode/util/effect/app-node"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { Bus } from "@opencode/core/bus"
 import { EventTable } from "@opencode/core/event/sql"
@@ -22,7 +24,7 @@ import { Job } from "@opencode/core/job"
 import { SessionCompaction } from "@opencode/core/session/compaction"
 import { SessionCompactionBackground } from "@opencode/core/session/compaction-background"
 import { SessionCompactionSubagents } from "@opencode/core/session/compaction-subagents"
-import type { SessionContext } from "@opencode/core/session/context"
+import { SessionContext } from "@opencode/core/session/context"
 import { MessageDecodeError } from "@opencode/core/session/error"
 import { SessionEvent } from "@opencode/core/session/event"
 import { SessionHistory } from "@opencode/core/session/history"
@@ -32,6 +34,8 @@ import { PluginHooks } from "@opencode/core/plugin/hooks"
 import { Token } from "@opencode/core/util/token"
 import { SessionProjector } from "@opencode/core/session/projector"
 import { SessionRecentText } from "@opencode/core/session/recent-text"
+import { SessionRunner } from "@opencode/core/session/runner/index"
+import { SessionRunnerLLM } from "@opencode/core/session/runner/llm"
 import { SessionRunnerModel } from "@opencode/core/session/runner/model"
 import { toLLMMessages } from "@opencode/core/session/runner/to-llm-message"
 import { SessionMessageTable, SessionTable } from "@opencode/core/session/sql"
@@ -44,10 +48,13 @@ import { App } from "@opencode/core/app"
 import { Agent } from "@opencode/core/agent"
 import { Model } from "@opencode/core/model"
 import { Provider } from "@opencode/core/provider"
+import { Plugin } from "@opencode/core/plugin"
+import { Snapshot } from "@opencode/core/snapshot"
 import { AbsolutePath } from "@opencode/core/schema"
 import { Money } from "@opencode/schema/money"
 import { Skill } from "@opencode/schema/skill"
 import { Shell } from "@opencode/schema/shell"
+import { TuiEvent } from "@opencode/schema/tui-event"
 import { DateTime, Deferred, Effect, Fiber, Layer, Schema, Stream, Tracer } from "effect"
 import { TestClock } from "effect/testing"
 import { asc, eq, inArray, sql } from "drizzle-orm"
@@ -217,25 +224,23 @@ const compactionModels = Layer.mock(SessionRunnerModel.Service)({
     return Effect.succeed(wideModel)
   },
 })
-const layer = AppNodeBuilder.build(
-  LayerNode.group([
-    Agent.node,
-    Database.node,
-    Bus.node,
-    Job.node,
-    SessionProjector.node,
-    SessionStore.node,
-    SessionCompaction.node,
-    SessionModelRequest.node,
-    PluginHooks.node,
-  ]),
-  [
-    Bus.node.replace(Bus.configured({ persist: true })),
-    llmClient.replace(client),
-    Location.node.replace(Location.boundNode({ directory: AbsolutePath.make("/project") })),
-    SessionRunnerModel.node.replace(compactionModels),
-  ],
-)
+const nodes = [
+  Agent.node,
+  Database.node,
+  Bus.node,
+  Job.node,
+  SessionProjector.node,
+  SessionStore.node,
+  SessionCompaction.node,
+  SessionModelRequest.node,
+  PluginHooks.node,
+] as const
+const replacements = [
+  Bus.node.replace(Bus.configured({ persist: true })),
+  Location.node.replace(Location.boundNode({ directory: AbsolutePath.make("/project") })),
+  SessionRunnerModel.node.replace(compactionModels),
+]
+const layer = AppNodeBuilder.build(LayerNode.group(nodes), [...replacements, llmClient.replace(client)])
 // Tests channels keep flags off; the subagent tests turn theirs on.
 const it = testEffect(layer)
 const flagged = testEffect(layer.pipe(Layer.provide(Layer.succeed(Flag.Overrides, "compaction_jobs"))))
@@ -1556,6 +1561,119 @@ const measured = (text: string, input: number, created = 0) =>
     tokens: { input, output: 100, reasoning: 0, cache: { read: 0, write: 0 } },
     time: { created, completed: created + 1 },
   })
+
+const switchTarget = { ...resolved, limit: { context: 16_000, output: 1_000 } }
+const priorModel = (id: string, context: number) =>
+  SessionRunnerModel.resolved(LanguageModel.make({ id, provider: "test", route: OpenAIChat.route }), {
+    capabilities: resolved.capabilities,
+    cost,
+    limit: { context, output: 1_000 },
+  })
+const switchSources = [wideModel, switchTarget, priorModel("equal", 16_000), priorModel("smaller", 8_000)] as const
+const switchCatalog = Layer.mock(Model.Service, {
+  get: (providerID, id) => {
+    const match = switchSources.find((model) => model.ref.providerID === providerID && model.ref.id === id)
+    return Effect.succeed(match && { ...Model.Info.default(providerID, id), limit: match.limit })
+  },
+  available: () => Effect.succeed([]),
+})
+const switchContext = makeLocationNode({
+  service: SessionContext.Service,
+  layer: Layer.effect(
+    SessionContext.Service,
+    Effect.gen(function* () {
+      const store = yield* SessionStore.Service
+      const request = yield* SessionModelRequest.Service
+      return SessionContext.Service.of({
+        select: Effect.fnUntraced(function* (sessionID) {
+          const session = yield* store.get(sessionID)
+          if (!session) return yield* Effect.die(`session missing: ${sessionID}`)
+          const fixture = loaded(session, [])
+          return { session, agent: fixture.agent, tools: fixture.tools, instructions: Instructions.empty }
+        }),
+        load: (selection) =>
+          store.context(selection.session.id).pipe(
+            Effect.orDie,
+            Effect.map((messages) => ({ ...loaded(selection.session, messages), model: switchTarget })),
+          ),
+        resolveModel: () => Effect.succeed(switchTarget),
+        selectTitle: () => Effect.undefined,
+        request,
+      })
+    }),
+  ),
+  deps: [SessionStore.node, SessionModelRequest.node],
+})
+
+const switchTests = testEffect(
+  AppNodeBuilder.build(LayerNode.group([...nodes, SessionRunnerLLM.node]), [
+    ...replacements,
+    llmClient.replace(
+      Layer.mock(LLMClient.Service, {
+        stream: (request) => {
+          requests.push(request)
+          return Stream.fromIterable(TestLLM.text("## Objective\n- summary", "switch-text"))
+        },
+      }),
+    ),
+    Model.node.replace(switchCatalog),
+    Plugin.node.replace(Layer.mock(Plugin.Service, { awaitActivation: Effect.void })),
+    Snapshot.node.replace(Snapshot.noopLayer),
+    SessionContext.node.replace(switchContext),
+  ]),
+)
+
+const switchNotice =
+  "This conversation is larger than the new model's context window. To keep its content, switch back to the previous model and run /compact before switching."
+
+for (const scenario of [
+  { name: "smaller window with oversized history", previous: switchSources[0], fits: false, notice: true },
+  { name: "same model", previous: switchSources[1], fits: false, notice: false },
+  { name: "equal window", previous: switchSources[2], fits: false, notice: false },
+  { name: "larger window", previous: switchSources[3], fits: false, notice: false },
+  { name: "smaller window with fitting history", previous: switchSources[0], fits: true, notice: false },
+]) {
+  switchTests.effect(`context-window switch notice: ${scenario.name}`, () =>
+    Effect.gen(function* () {
+      requests = []
+      const sessionID = Session.ID.create()
+      const session = yield* insertSession(sessionID, { model: switchTarget.ref })
+      const input = scenario.fits ? 100 : 24_000
+      yield* storeMessages(sessionID, [
+        textUser("text".repeat(input)),
+        { ...measured("Earlier answer", input), model: scenario.previous.ref },
+        textUser("Continue"),
+      ])
+      const bus = yield* Bus.Service
+      const runner = yield* SessionRunner.Service
+      const compaction = yield* SessionCompaction.Service
+      yield* compaction.transform((editor) => editor.configure({ background: false, buffer: 1_000, keep: 1_000 }))
+
+      const runStep = Effect.gen(function* () {
+        const observed = yield* bus.subscribe([TuiEvent.ToastShow, SessionEvent.Step.Ended]).pipe(
+          Stream.takeUntil((event) => event.type === SessionEvent.Step.Ended.type),
+          Stream.runCollect,
+          Effect.forkChild({ startImmediately: true }),
+        )
+        yield* runner.drain({ sessionID, at: { _tag: "Fresh", forced: true } })
+        return (yield* Fiber.join(observed)).flatMap((event) =>
+          event.type === TuiEvent.ToastShow.type ? [{ location: event.location, message: event.data.message }] : [],
+        )
+      })
+      const first = yield* runStep
+      const target = [switchTarget.model.provider, switchTarget.model.id]
+      const targets = () => requests.map((request) => [request.model.provider, request.model.id])
+      const firstTargets = scenario.fits ? [target] : [target, target]
+      expect(targets()).toEqual(firstTargets)
+
+      const second = yield* runStep
+      expect(targets()).toEqual([...firstTargets, target])
+      expect(JSON.stringify(requests)).not.toContain(switchNotice)
+      expect(second).toEqual([])
+      expect(first).toEqual(scenario.notice ? [{ location: session.location, message: switchNotice }] : [])
+    }),
+  )
+}
 
 /**
  * A 200k window compacts at 170k. The first response measured 80k, so a background summary starts half that room,

@@ -17,6 +17,7 @@ import {
 import type { StreamOptions } from "@opencode/ai/route"
 import type { SessionCompactionResult } from "@opencode/plugin/effect/session"
 import type { SessionError } from "@opencode/schema/session-error"
+import { TuiEvent } from "@opencode/schema/tui-event"
 import { makeLocationNode } from "@opencode/util/effect/app-node"
 import { Cause, Clock, Context, DateTime, Effect, Exit, Fiber, Layer, Result, Scope, Stream } from "effect"
 import { Agent } from "../agent.js"
@@ -290,6 +291,7 @@ export const layer = Layer.effect(
 
     const scope = yield* Scope.Scope
     const precomputed = new Map<SessionContext.Loaded["session"]["id"], Precomputed>()
+    const noticedSwitches = new Map<SessionContext.Loaded["session"]["id"], string>()
 
     const state = State.create<Settings, Editor>({
       name: "session-compaction",
@@ -332,17 +334,57 @@ export const layer = Layer.effect(
       return { context: destination ? { ...context, model } : context, cap, destination }
     })
 
+    const notifySmallerWindow = Effect.fnUntraced(function* (
+      context: SessionContext.Loaded,
+      ceiling: number,
+      estimate?: Estimate,
+    ) {
+      const sessionID = context.session.id
+      const model = context.model.ref
+      const oversized = total(estimate ?? estimatePrompt(context)) > ceiling
+      // A checkpoint can hide the latest assistant message from the active context.
+      const previous =
+        context.messages.findLast((message) => message.type === "assistant") ??
+        (oversized && previousCompaction(context.messages)
+          ? (yield* store
+              .messagesWithRefs({ sessionID, type: "assistant", limit: 1 })
+              .pipe(Effect.orElseSucceed(() => [])))[0]
+          : undefined)
+      if (previous?.type !== "assistant") return
+
+      const key = JSON.stringify([previous.id, model.providerID, model.id])
+      if (noticedSwitches.get(sessionID) === key) return
+      noticedSwitches.delete(sessionID)
+      if (!oversized || (previous.model.providerID === model.providerID && previous.model.id === model.id)) return
+      const prior = yield* catalog.get(previous.model.providerID, previous.model.id)
+      if (!prior || inputWindow(prior.limit) <= inputWindow(context.model.limit)) return
+
+      noticedSwitches.set(sessionID, key)
+      yield* bus
+        .publish(
+          TuiEvent.ToastShow,
+          {
+            message:
+              "This conversation is larger than the new model's context window. To keep its content, switch back to the previous model and run /compact before switching.",
+            variant: "warning",
+            duration: 5000,
+          },
+          { location: context.session.location },
+        )
+        .pipe(Effect.catchDefect((cause) => Effect.logWarning("failed to show context window notice", { sessionID, cause })))
+    })
+
     const compact = Effect.fn("SessionCompaction.compact")(function* (trigger: Trigger): Effect.fn.Return<Outcome> {
       const settings = state.get()
       const context = trigger.context
 
       // Only the user compacts when automatic compaction is off, overflow included.
-      if (trigger.reason !== "manual" && !settings.auto) return { status: "skipped" }
-      if (
-        trigger.reason === "auto" &&
-        !due(context, calculateCeiling(context.model.limit, settings.buffer), trigger.estimate)
-      )
-        return { status: "skipped" }
+      if (trigger.reason === "overflow" && !settings.auto) return { status: "skipped" }
+      if (trigger.reason === "auto") {
+        const ceiling = calculateCeiling(context.model.limit, settings.buffer)
+        yield* notifySmallerWindow(context, ceiling, trigger.estimate)
+        if (!settings.auto || !due(context, ceiling, trigger.estimate)) return { status: "skipped" }
+      }
       const held = precomputed.get(context.session.id)
       precomputed.delete(context.session.id)
       const native = context.model.compaction?.type === "native"
