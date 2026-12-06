@@ -605,7 +605,7 @@ export const layer = Layer.effect(
       const filled = (text: string) => text.split("\n").some((line) => headings.includes(line.trim()))
       const prepared = yield* prepare(context, messages, budget)
       const tail = destination && keepID ? tailTokens(context, messages.findIndex((message) => message.id === keepID)) : 0
-      // The summary becomes input to the conversation model, so its output limit only informs the tail reserve.
+      // The summary becomes input to the conversation model, whose output limit sizes only the tail reserve.
       const maxTokens = destination
         ? Math.min(prepared.request.maxTokens ?? Infinity, destination.room - tail)
         : prepared.request.maxTokens

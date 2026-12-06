@@ -1119,9 +1119,10 @@ const compactWithConfiguredModel = Effect.fnUntraced(function* (
 
 it.effect("configured compaction can exceed the conversation model's output limit while keeping the tail", () =>
   Effect.gen(function* () {
-    const limit = { context: 40_000, output: 4_096 }
-    const buffer = 10_000
-    const tail = textUser(tokenText(20_500))
+    const limit = { context: 72_000, output: 4_096 }
+    // The buffer lets the compaction model request its full output limit, while the conversation has a 32k ceiling.
+    const buffer = 40_000
+    const tail = textUser(tokenText(15_000))
     const { checkpoint, request } = yield* compactWithConfiguredModel(wideModel, limit, { buffer, keep: 30_000 }, [
       textUser("Earlier question"),
       tail,
@@ -1131,8 +1132,18 @@ it.effect("configured compaction can exceed the conversation model's output limi
     const maxTokens = request.maxTokens ?? 0
     expect(maxTokens).toBeGreaterThan(limit.output)
     expect(maxTokens).toBeLessThanOrEqual(wideModel.limit.output)
+    expect(maxTokens).toBeLessThan(wideModel.limit.output)
+    const keptTokens = Token.estimate(SessionRecentText.kept(checkpoint))
     // The margin and checkpoint overhead further reduce the room below the buffered window.
-    expect(maxTokens + Token.estimate(SessionRecentText.kept(checkpoint))).toBeLessThanOrEqual(limit.context - buffer)
+    expect(maxTokens + keptTokens).toBeLessThanOrEqual(limit.context - buffer)
+
+    // With the same history and no retained tail, the request can spend those tokens on the summary.
+    const withoutTail = yield* compactWithConfiguredModel(wideModel, limit, { buffer, keep: 0 }, [
+      textUser("Earlier question"),
+      textUser(tail.text),
+    ])
+    expect(SessionRecentText.kept(withoutTail.checkpoint)).toBe("")
+    expect(withoutTail.request.maxTokens).toBe(maxTokens + keptTokens)
   }),
 )
 
@@ -1155,7 +1166,7 @@ it.effect("configured compaction keeps more tail when the compaction model's out
 
 it.effect("configured compaction cuts a large kept tail to leave room for the summary reserve", () =>
   Effect.gen(function* () {
-    const limit = { context: 40_000, output: 8_192 }
+    const limit = { context: 40_000, output: 16_384 }
     const tail = textUser(tokenText(11_000))
     // The two newest messages fit keep together, but exceed the room left after reserving 8,192 tokens.
     const { checkpoint, request } = yield* compactWithConfiguredModel(
@@ -1167,6 +1178,7 @@ it.effect("configured compaction cuts a large kept tail to leave room for the su
 
     expect(checkpoint.metadata?.keepID).toBe(tail.id)
     expect(request.maxTokens).toBe(8_192)
+    expect(request.maxTokens ?? 0).toBeGreaterThanOrEqual(narrowOutputModel.limit.output)
   }),
 )
 
