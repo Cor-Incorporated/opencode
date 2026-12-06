@@ -1728,35 +1728,56 @@ const switchContext = makeLocationNode({
   deps: [SessionStore.node, SessionModelRequest.node],
 })
 
+const switchLayer = AppNodeBuilder.build(LayerNode.group([...nodes, SessionRunnerLLM.node]), [
+  ...replacements,
+  llmClient.replace(
+    Layer.mock(LLMClient.Service, {
+      stream: (request) => {
+        requests.push(request)
+        return Stream.fromIterable(TestLLM.text("## Objective\n- summary", "switch-text"))
+      },
+    }),
+  ),
+  Model.node.replace(switchCatalog),
+  Plugin.node.replace(Layer.mock(Plugin.Service, { awaitActivation: Effect.void })),
+  Snapshot.node.replace(Snapshot.noopLayer),
+  SessionContext.node.replace(switchContext),
+])
 const switchTests = testEffect(
-  AppNodeBuilder.build(LayerNode.group([...nodes, SessionRunnerLLM.node]), [
-    ...replacements,
-    llmClient.replace(
-      Layer.mock(LLMClient.Service, {
-        stream: (request) => {
-          requests.push(request)
-          return Stream.fromIterable(TestLLM.text("## Objective\n- summary", "switch-text"))
-        },
-      }),
-    ),
-    Model.node.replace(switchCatalog),
-    Plugin.node.replace(Layer.mock(Plugin.Service, { awaitActivation: Effect.void })),
-    Snapshot.node.replace(Snapshot.noopLayer),
-    SessionContext.node.replace(switchContext),
-  ]),
+  switchLayer.pipe(Layer.provide(Layer.succeed(Flag.Overrides, "-compaction_switch_guard"))),
+)
+const guardedSwitchTests = testEffect(
+  switchLayer.pipe(Layer.provide(Layer.succeed(Flag.Overrides, "compaction_switch_guard"))),
 )
 
 const switchNotice =
   "This conversation exceeds the new model's automatic compaction threshold. To keep its content, switch back to the previous model and run /compact first."
+const switchBack = /switch back to (?:the )?previous model and run \/compact first/i
+
+const observeSwitchNotices = <A, E, R>(location: Session.Info["location"], check: Effect.Effect<A, E, R>) =>
+  Effect.gen(function* () {
+    const bus = yield* Bus.Service
+    const observed = yield* bus.subscribe([TuiEvent.ToastShow, TuiEvent.PromptAppend]).pipe(
+      Stream.takeUntil((event) => event.type === TuiEvent.PromptAppend.type),
+      Stream.runCollect,
+      Effect.forkChild({ startImmediately: true }),
+    )
+    const outcome = yield* check
+    yield* bus.publish(TuiEvent.PromptAppend, { text: "" }, { location })
+    const notices = (yield* Fiber.join(observed)).flatMap((event) =>
+      event.type === TuiEvent.ToastShow.type ? [{ location: event.location, message: event.data.message }] : [],
+    )
+    return { outcome, notices }
+  })
 
 for (const scenario of [
-  { name: "smaller window with oversized history", previous: switchSources[0], fits: false, notice: true },
-  { name: "same model", previous: switchSources[1], fits: false, notice: false },
-  { name: "equal window", previous: switchSources[2], fits: false, notice: false },
-  { name: "larger window", previous: switchSources[3], fits: false, notice: false },
-  { name: "smaller window with fitting history", previous: switchSources[0], fits: true, notice: false },
+  { name: "guard disabled with oversized history", previous: switchSources[0], fits: false, tests: switchTests },
+  { name: "same model", previous: switchSources[1], fits: false, tests: guardedSwitchTests },
+  { name: "equal window", previous: switchSources[2], fits: false, tests: guardedSwitchTests },
+  { name: "larger window", previous: switchSources[3], fits: false, tests: guardedSwitchTests },
+  { name: "smaller window with fitting history", previous: switchSources[0], fits: true, tests: guardedSwitchTests },
 ]) {
-  switchTests.effect(`context-window switch notice: ${scenario.name}`, () =>
+  scenario.tests.effect(`context-window switch notice: ${scenario.name}`, () =>
     Effect.gen(function* () {
       requests = []
       const sessionID = Session.ID.create()
@@ -1767,22 +1788,16 @@ for (const scenario of [
         { ...measured("Earlier answer", input), model: scenario.previous.ref },
         textUser("Continue"),
       ])
-      const bus = yield* Bus.Service
       const runner = yield* SessionRunner.Service
       const compaction = yield* SessionCompaction.Service
-      yield* compaction.transform((editor) => editor.configure({ background: false, buffer: 1_000, keep: 1_000 }))
+      yield* compaction.transform((editor) =>
+        editor.configure({ auto: true, background: false, buffer: 1_000, keep: 1_000 }),
+      )
 
-      const runStep = Effect.gen(function* () {
-        const observed = yield* bus.subscribe([TuiEvent.ToastShow, SessionEvent.Step.Ended]).pipe(
-          Stream.takeUntil((event) => event.type === SessionEvent.Step.Ended.type),
-          Stream.runCollect,
-          Effect.forkChild({ startImmediately: true }),
-        )
-        yield* runner.drain({ sessionID, at: { _tag: "Fresh", forced: true } })
-        return (yield* Fiber.join(observed)).flatMap((event) =>
-          event.type === TuiEvent.ToastShow.type ? [{ location: event.location, message: event.data.message }] : [],
-        )
-      })
+      const runStep = observeSwitchNotices(
+        session.location,
+        runner.drain({ sessionID, at: { _tag: "Fresh", forced: true } }),
+      )
       const first = yield* runStep
       const target = [switchTarget.model.provider, switchTarget.model.id]
       const targets = () => requests.map((request) => [request.model.provider, request.model.id])
@@ -1792,39 +1807,194 @@ for (const scenario of [
       const second = yield* runStep
       expect(targets()).toEqual([...firstTargets, target])
       expect(JSON.stringify(requests)).not.toContain(switchNotice)
-      expect(second).toEqual([])
-      expect(first).toEqual(scenario.notice ? [{ location: session.location, message: switchNotice }] : [])
+      expect(second.notices).toEqual([])
+      expect(first.notices).toEqual([])
     }),
   )
 }
 
-switchTests.effect("context-window switch notice appears once for repeated automatic checks", () =>
+const switchedConversation = (text: string, input: number | undefined, followUp = "Continue") =>
   Effect.gen(function* () {
     const session = yield* insertSession(Session.ID.create(), { model: switchTarget.ref })
+    const previous = measured("Earlier answer", input ?? 0)
     const context = {
       ...loaded(session, [
-        textUser("text".repeat(24_000)),
-        { ...measured("Earlier answer", 24_000), model: wideModel.ref },
+        textUser(text),
+        { ...previous, model: wideModel.ref, tokens: input === undefined ? undefined : previous.tokens },
+        textUser(followUp),
       ]),
       model: switchTarget,
     }
-    const bus = yield* Bus.Service
+    yield* storeMessages(session.id, context.messages)
+    return context
+  })
+
+guardedSwitchTests.effect("a switch to a smaller window stops one automatic check before compacting", () =>
+  Effect.gen(function* () {
+    requests = []
+    const context = yield* switchedConversation("text".repeat(24_000), 8_000)
     const compaction = yield* SessionCompaction.Service
-    yield* compaction.transform((editor) => editor.configure({ auto: false, buffer: 1_000 }))
-    const observed = yield* bus.subscribe([TuiEvent.ToastShow, TuiEvent.PromptAppend]).pipe(
-      Stream.takeUntil((event) => event.type === TuiEvent.PromptAppend.type),
-      Stream.runCollect,
-      Effect.forkChild({ startImmediately: true }),
+    yield* compaction.transform((editor) =>
+      editor.configure({ auto: true, background: false, buffer: 1_000, keep: 1_000 }),
+    )
+    const check = observeSwitchNotices(context.session.location, compaction.compact({ reason: "auto", context }))
+
+    const first = yield* check
+    expect(first.outcome.status).toBe("failed")
+    if (first.outcome.status === "failed") {
+      const message = first.outcome.error.message
+      expect(message).toMatch(switchBack)
+      const retry = message.split(switchBack)[1] ?? ""
+      expect(retry).toMatch(/send(?:ing)?(?: (?:it|(?:the|your) message))? again\b/i)
+      expect(retry).toMatch(/\bcompact\w*\b/i)
+      expect(retry).toMatch(/\bcurrent model\b/i)
+      expect(retry).toMatch(/\b(?:can|may|could|might) fail\b/i)
+      expect(retry).toMatch(/\b(?:large|long)\b/i)
+    }
+    expect(first.notices).toEqual([{ location: context.session.location, message: expect.any(String) }])
+    expect(requests).toHaveLength(0)
+
+    const second = yield* check
+    expect(second.outcome).toEqual({ status: "completed" })
+    expect(second.notices).toEqual([])
+    expect(requests).toHaveLength(1)
+    expect(requests[0].model.id).toBe(switchTarget.model.id)
+  }),
+)
+
+for (const scenario of [
+  { name: "automatic compaction disabled", auto: false, compactionModel: undefined, status: "skipped" },
+  { name: "configured compaction model fits", auto: true, compactionModel: wideModel, status: "completed" },
+] as const) {
+  guardedSwitchTests.effect(`a switch to a smaller window keeps its usual outcome with ${scenario.name}`, () =>
+    Effect.gen(function* () {
+      requests = []
+      const context = yield* switchedConversation("text".repeat(24_000), 24_000)
+      if (scenario.compactionModel) yield* configureCompactionModel(scenario.compactionModel)
+      const compaction = yield* SessionCompaction.Service
+      yield* compaction.transform((editor) =>
+        editor.configure({ auto: scenario.auto, background: false, buffer: 1_000, keep: 1_000 }),
+      )
+      const result = yield* observeSwitchNotices(
+        context.session.location,
+        compaction.compact({ reason: "auto", context }),
+      )
+
+      expect(result.outcome).toEqual({ status: scenario.status })
+      expect(result.notices).toEqual([])
+      expect(requests.map((request) => request.model.id)).toEqual(
+        scenario.compactionModel ? [scenario.compactionModel.model.id] : [],
+      )
+    }),
+  )
+}
+
+const japaneseSwitchContext = () =>
+  Effect.gen(function* () {
+    const session = yield* insertSession(Session.ID.create(), { model: resolved.ref })
+    const context = slotContext(session, [
+      textUser("日本語の会話を続けます。".repeat(16_500)),
+      { ...measured("これまでの内容を確認しました。", 140_000), model: wideModel.ref },
+      textUser("続けてください。"),
+    ])
+    yield* storeMessages(session.id, context.messages)
+    return context
+  })
+
+for (const scenario of [
+  { language: "Japanese", context: japaneseSwitchContext },
+  {
+    language: "English",
+    // About 8k by character count and 24k measured against a 15k ceiling.
+    context: () => switchedConversation("Continue the earlier discussion. ".repeat(1_000), 24_000),
+    buffer: 1_000,
+  },
+]) {
+  guardedSwitchTests.effect(`a measured ${scenario.language} conversation stops with a switch notice`, () =>
+    Effect.gen(function* () {
+      requests = []
+      const context = yield* scenario.context()
+      const compaction = yield* SessionCompaction.Service
+      yield* compaction.transform((editor) =>
+        editor.configure({ auto: true, background: false, buffer: scenario.buffer, keep: 1_000 }),
+      )
+      const result = yield* observeSwitchNotices(
+        context.session.location,
+        compaction.compact({ reason: "auto", context, estimate: SessionCompaction.estimatePrompt(context) }),
+      )
+
+      expect(result.outcome).toMatchObject({ status: "failed" })
+      expect(result.notices).toEqual([{ location: context.session.location, message: expect.any(String) }])
+      expect(requests).toHaveLength(0)
+    }),
+  )
+
+  guardedSwitchTests.effect(`a measured ${scenario.language} conversation compacts on the next check`, () =>
+    Effect.gen(function* () {
+      requests = []
+      const context = yield* scenario.context()
+      const compaction = yield* SessionCompaction.Service
+      yield* compaction.transform((editor) =>
+        editor.configure({ auto: true, background: false, buffer: scenario.buffer, keep: 1_000 }),
+      )
+      const check = compaction.compact({ reason: "auto", context, estimate: SessionCompaction.estimatePrompt(context) })
+
+      yield* check
+      expect(requests).toHaveLength(0)
+      expect(yield* check).toEqual({ status: "completed" })
+      expect(requests).toHaveLength(1)
+    }),
+  )
+}
+
+guardedSwitchTests.effect("a switch counts a new message after the measured prompt", () =>
+  Effect.gen(function* () {
+    requests = []
+    // Both the ~9k character estimate and the 12k measured prompt fit on their own, but the ~6k follow-up adds to it.
+    const context = yield* switchedConversation(
+      "Earlier discussion. ".repeat(600),
+      12_000,
+      "New details. ".repeat(2_000),
+    )
+    const compaction = yield* SessionCompaction.Service
+    yield* compaction.transform((editor) =>
+      editor.configure({ auto: true, background: false, buffer: 1_000, keep: 1_000 }),
     )
 
-    expect(yield* compaction.compact({ reason: "auto", context })).toEqual({ status: "skipped" })
-    expect(yield* compaction.compact({ reason: "auto", context })).toEqual({ status: "skipped" })
-    yield* bus.publish(TuiEvent.PromptAppend, { text: "" }, { location: session.location })
+    expect(
+      yield* compaction.compact({ reason: "auto", context, estimate: SessionCompaction.estimatePrompt(context) }),
+    ).toMatchObject({ status: "failed" })
+    expect(requests).toHaveLength(0)
+  }),
+)
 
-    const notices = (yield* Fiber.join(observed)).flatMap((event) =>
-      event.type === TuiEvent.ToastShow.type ? [event.data.message] : [],
+guardedSwitchTests.effect("the previous provider's measurement does not change the compaction request size", () =>
+  Effect.gen(function* () {
+    const compaction = yield* SessionCompaction.Service
+    yield* compaction.transform((editor) =>
+      editor.configure({ auto: true, background: false, buffer: 10_000, keep: 1_000 }),
     )
-    expect(notices).toEqual([switchNotice])
+
+    const requestSize = (input?: number) =>
+      Effect.gen(function* () {
+        requests = []
+        // Both histories pass the 6k automatic ceiling by character count alone and fit the 16k window.
+        const context = yield* switchedConversation("text".repeat(8_000), input)
+        const check = compaction.compact({
+          reason: "auto",
+          context,
+          estimate: SessionCompaction.estimatePrompt(context),
+        })
+        expect(yield* check).toMatchObject({ status: "failed" })
+        expect(requests).toHaveLength(0)
+        expect(yield* check).toEqual({ status: "completed" })
+        expect(requests).toHaveLength(1)
+        const request = requests[0]
+        return { input: characterInput(request), maxTokens: request.maxTokens }
+      })
+
+    const withoutMeasurement = yield* requestSize()
+    expect(yield* requestSize(100_000)).toEqual(withoutMeasurement)
   }),
 )
 
