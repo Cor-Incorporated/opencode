@@ -90,11 +90,11 @@ DEFAULT_CATALOG = ROOT / "packages/core/src/models-dev/snapshot.txt"
 PROVIDER_ENV = ROOT / "packages/guardrails/provider-env.json"
 
 # Providers whose models report cost 0 because a plan or subscription covers
-# them (or, for cor-local and cor-os, because they are self-hosted with no
-# billing at all). `paid` marks those so isFree() does not treat them as genuinely free.
+# them or because they are self-hosted without billing (cor-local).
+# `paid` marks those so isFree() does not treat them as genuinely free.
 # openrouter reports real per-token cost and is deliberately absent.
 # `zai` (Z.AI platform lane) is absent too: it is not an admitted provider.
-PAID_PROVIDERS = ("zai-coding-plan", "deepseek", "openai", "cor-local", "cor-os")
+PAID_PROVIDERS = ("zai-coding-plan", "deepseek", "openai", "cor-local")
 
 # Model types the catalog prices per image or per second. Core keeps only per-token text prices
 # (packages/core/src/models-dev.ts `cost`), so these read as cost 0 however they are billed; the snapshot

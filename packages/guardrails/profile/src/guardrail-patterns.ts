@@ -239,9 +239,6 @@ export const paid: Record<string, Set<string>> = {
     "qwen3.8-27b-unc",
     "qwen3.8-flash-next",
   ]),
-  // cor-os: the Cor OS router (llm.cor-jp.com), self-hosted behind a Bearer token. No cost is declared; listing the
-  // public aliases keeps free() false even if a catalog lookup ever reports a zero cost.
-  "cor-os": new Set(["cor-qwen3.6-35b", "gemma4-12b"]),
 }
 
 /**
