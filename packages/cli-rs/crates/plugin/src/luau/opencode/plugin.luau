@@ -2001,6 +2001,7 @@ export type ConfigInfoEncoded = {
         opencode_api: boolean?,
         mcp_skills: boolean?,
         compaction_jobs: boolean?,
+        compaction_switch_guard: boolean?,
         sqlite_fts: boolean?,
         browser_stream_tunnel: boolean?,
         video_generate: (boolean | {
