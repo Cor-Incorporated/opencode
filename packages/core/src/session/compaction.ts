@@ -329,6 +329,7 @@ export const layer = Layer.effect(
           ? undefined
           : {
               room: checkpointRoom(context, buffer),
+              // Keep the same tail budget unless a smaller compaction output limit leaves room for more tail.
               reserve: Math.min(
                 SessionModelRequest.outputLimit(context.model.limit),
                 SessionModelRequest.outputLimit(model.limit),

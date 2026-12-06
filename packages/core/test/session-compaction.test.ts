@@ -1182,6 +1182,22 @@ it.effect("configured compaction cuts a large kept tail to leave room for the su
   }),
 )
 
+it.effect("configured compaction cuts the kept tail at the conversation model's output reserve as before", () =>
+  Effect.gen(function* () {
+    const limit = { context: 40_000, output: 4_096 }
+    const tail = textUser(tokenText(12_000))
+    // The newest 24k tokens fit in about 26k of checkpoint room, but exceed the roughly 22k left after the reserve.
+    const { checkpoint, request } = yield* compactWithConfiguredModel(wideModel, limit, { buffer: 10_000, keep: 30_000 }, [
+      textUser(tokenText(10_000)),
+      textUser(tokenText(12_000)),
+      tail,
+    ])
+
+    expect(checkpoint.metadata?.keepID).toBe(tail.id)
+    expect(request.maxTokens ?? 0).toBeGreaterThanOrEqual(limit.output)
+  }),
+)
+
 for (const scenario of [
   { name: "configured wide compaction keeps the full attachment on auto", reason: "auto", configured: true },
   { name: "configured wide compaction keeps the full attachment on overflow", reason: "overflow", configured: true },
