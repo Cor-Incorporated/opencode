@@ -2,10 +2,40 @@ import { describe, expect, test } from "bun:test"
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import path from "node:path"
+import { ConfigMarkdown } from "@opencode/core/config/markdown"
 import { ConfigNormalize } from "@opencode/core/config/normalize"
+import { PermissionPolicy } from "@opencode/core/permission/policy"
 import managed from "../../managed/opencode.json"
 import profile from "../opencode.json"
 import { profileConfig } from "../plugins/guardrail"
+
+describe("packaged review agent permissions", () => {
+  const markdown = Bun.file(new URL("../agents/review.md", import.meta.url)).text()
+
+  function reviewPolicy(content: string) {
+    const result = ConfigNormalize.normalize({ agent: { review: ConfigMarkdown.parse(content).data } })
+    if (result.type !== "normalized") throw new Error("review agent rejected")
+    expect(result.diagnostics).toEqual([])
+    const rules = result.encoded.agents?.review?.permissions
+    if (!rules) throw new Error("review agent has no permission rules")
+    return PermissionPolicy.fromRules(rules)
+  }
+
+  test.each(["bash", "shell"])("legacy %s key enforces the shell allow-list", async (key) => {
+    const policy = reviewPolicy((await markdown).replace(/^  bash:$/m, `  ${key}:`))
+    for (const command of ["git diff", "git status", "git show", "git log", "gh pr checks", "gh pr view", "gh pr diff"]) {
+      expect(PermissionPolicy.evaluate(policy, "shell", command).effect, command).toBe("allow")
+    }
+    expect(PermissionPolicy.evaluate(policy, "shell", "gh api repos/example/project").effect).toBe("ask")
+    expect(PermissionPolicy.evaluate(policy, "shell", "rm x").effect).toBe("deny")
+    expect(PermissionPolicy.evaluate(policy, "shell", "git config --get core.editor").effect).toBe("deny")
+  })
+
+  test("denies webfetch", async () => {
+    const result = PermissionPolicy.evaluate(reviewPolicy(await markdown), "webfetch", "https://example.test")
+    expect(result.effect).toBe("deny")
+  })
+})
 
 describe("packaged 2.x provider configuration", () => {
   for (const [name, config] of Object.entries({ managed, profile })) {

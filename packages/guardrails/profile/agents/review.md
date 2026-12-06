@@ -9,7 +9,6 @@ permission:
   list: allow
   lsp: allow
   skill: allow
-  webfetch: allow
   bash:
     "*": deny
     "git diff *": allow
