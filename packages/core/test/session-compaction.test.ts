@@ -204,8 +204,22 @@ const resolved = SessionRunnerModel.resolved(model, {
   cost,
   limit: { context: 200_000, output: 32_000 },
 })
+const wideModel = SessionRunnerModel.resolved(
+  LanguageModel.make({ id: "wide-model", provider: "wide", route: OpenAIChat.route }),
+  { capabilities: resolved.capabilities, cost, limit: { context: 1_000_000, output: 32_000 } },
+)
+const compactionModels = Layer.mock(SessionRunnerModel.Service)({
+  resolve: (session) => {
+    const ref = session.model
+    if (!ref) return Effect.fail(new SessionRunnerModel.ModelNotSelectedError({ sessionID: session.id }))
+    if (ref.id !== wideModel.ref.id || ref.providerID !== wideModel.ref.providerID)
+      return Effect.fail(new SessionRunnerModel.ModelUnavailableError({ providerID: ref.providerID, modelID: ref.id }))
+    return Effect.succeed(wideModel)
+  },
+})
 const layer = AppNodeBuilder.build(
   LayerNode.group([
+    Agent.node,
     Database.node,
     Bus.node,
     Job.node,
@@ -219,6 +233,7 @@ const layer = AppNodeBuilder.build(
     Bus.node.replace(Bus.configured({ persist: true })),
     llmClient.replace(client),
     Location.node.replace(Location.boundNode({ directory: AbsolutePath.make("/project") })),
+    SessionRunnerModel.node.replace(compactionModels),
   ],
 )
 // Tests channels keep flags off; the subagent tests turn theirs on.
@@ -1054,6 +1069,61 @@ it.effect("compaction keeps the output limit for a request that fits its target"
     expect(requests[0]?.maxTokens).toBe(30_000)
   }),
 )
+
+for (const scenario of [
+  { name: "configured wide compaction keeps the full attachment on auto", reason: "auto", configured: true },
+  { name: "configured wide compaction keeps the full attachment on overflow", reason: "overflow", configured: true },
+  { name: "unconfigured overflow compaction still shortens the attachment", reason: "overflow", configured: false },
+] as const) {
+  it.effect(scenario.name, () =>
+    Effect.gen(function* () {
+      requests = []
+      if (scenario.configured) {
+        const agents = yield* Agent.Service
+        yield* agents.transform((editor) =>
+          editor.update(Agent.ID.make("compaction"), (agent) => {
+            agent.model = wideModel.ref
+          }),
+        )
+      }
+
+      const session = yield* insertSession(Session.ID.make("ses_compaction_attachment"))
+      const marker = "Marker halfway through the attachment"
+      const padding = "word ".repeat(108_000)
+      const attachment = {
+        ...textUser("Read the attachment."),
+        files: [
+          {
+            mime: "text/plain",
+            data: Buffer.from(`${padding}\n${marker}\n${padding}`).toString("base64"),
+            source: { type: "inline" as const },
+          },
+        ],
+      }
+      const context = {
+        ...loaded(session, [
+          attachment,
+          measured("Attachment received.", 270_000),
+          textUser("What did the attachment say?"),
+        ]),
+        model: { ...resolved, limit: { context: 131_072, output: 16_384 } },
+      }
+      const compaction = yield* SessionCompaction.Service
+      expect(yield* compaction.compact({ reason: scenario.reason, context })).toEqual({ status: "completed" })
+
+      expect(requests).toHaveLength(1)
+      const request = requests[0]
+      expect(request.model.id).toBe(scenario.configured ? wideModel.model.id : resolved.model.id)
+      expect(
+        request.messages.some((message) =>
+          message.content.some((part) => part.type === "text" && part.text.includes(marker)),
+        ),
+      ).toBe(scenario.configured)
+      expect(request.maxTokens).toBe(16_384)
+      if (!scenario.configured) expect(characterInput(request)).toBeLessThan(10_000)
+    }),
+  )
+}
 
 it.effect("summary compaction fits a measured request and still asks for a full output limit", () =>
   Effect.gen(function* () {

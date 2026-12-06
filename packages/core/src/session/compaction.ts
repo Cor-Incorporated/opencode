@@ -118,6 +118,8 @@ type Background = {
   readonly usage: (usage: SessionUsage.Recorded) => void
 }
 
+type Destination = { readonly room: number; readonly output: number }
+
 /** A background summary of everything before `keepID`, held until automatic compaction is due. */
 type Precomputed = {
   readonly firstID: SessionMessage.ID | undefined
@@ -131,6 +133,9 @@ type Precomputed = {
 }
 
 const NOTHING_TO_COMPACT: Failure = { error: { type: "compaction.unavailable", message: "Nothing to compact yet" } }
+const CHECKPOINT_TOO_LARGE: Failure = {
+  error: { type: "compaction.failed", message: "Compaction checkpoint exceeds the conversation model's window" },
+}
 /**
  * After each "too long" rejection, or each reply a slot server cut at its window, the next attempt aims at this share
  * of the first rejected request's size.
@@ -317,7 +322,14 @@ export const layer = Layer.effect(
       const cap = Number.isFinite(ceiling)
         ? ceiling
         : calculateCeiling({ ...model.limit, context: UNKNOWN_WINDOW }, buffer)
-      return { context: model === context.model ? context : { ...context, model }, cap }
+      const destination =
+        model === context.model
+          ? undefined
+          : {
+              room: checkpointRoom(context, buffer),
+              output: SessionModelRequest.outputLimit(context.model.limit),
+            }
+      return { context: destination ? { ...context, model } : context, cap, destination }
     })
 
     const compact = Effect.fn("SessionCompaction.compact")(function* (trigger: Trigger): Effect.fn.Return<Outcome> {
@@ -335,23 +347,27 @@ export const layer = Layer.effect(
       precomputed.delete(context.session.id)
       const native = context.model.compaction?.type === "native"
       const model = yield* selectModel(context, settings.buffer, native)
-      // The provider just rejected this context, so the estimate ran low; the first attempt already aims below it.
-      const budget =
-        trigger.reason === "overflow"
-          ? Math.min(model.cap, Math.floor(total(trigger.estimate ?? estimatePrompt(context)) * SHRINK_STEPS[0]))
-          : model.cap
+      // The rejection only limits the model that received the conversation request.
+      const rejected =
+        trigger.reason === "overflow" &&
+        model.context.model.ref.providerID === context.model.ref.providerID &&
+        model.context.model.ref.id === context.model.ref.id &&
+        model.context.model.ref.variant === context.model.ref.variant
+      const budget = rejected
+        ? Math.min(model.cap, Math.floor(total(trigger.estimate ?? estimatePrompt(context)) * SHRINK_STEPS[0]))
+        : model.cap
 
       const selected = model.context === context ? trigger : { ...trigger, context: model.context }
       // The runner opened the manual compaction's message when it delivered the `/compact` item. An automatic one
       // opens here, before any wait, so a background summary still being written shows as a running compaction.
       if (trigger.reason !== "manual")
         yield* bus.publish(SessionEvent.Compaction.Started, { sessionID: context.session.id, reason: "auto" })
-      const swapped = held ? yield* usePrecomputed(selected, held, budget, native) : undefined
+      const swapped = held ? yield* usePrecomputed(selected, held, budget, native, model.destination) : undefined
       const compaction = swapped
         ? Effect.succeed(swapped)
         : native
           ? compactNatively(selected, budget, settings.keep)
-          : summarize(selected, budget, settings.keep)
+          : summarize(selected, budget, settings.keep, { rejected, destination: model.destination })
       return yield* compaction.pipe(
         Effect.matchEffect({
           onSuccess: (result) => publish(selected, result),
@@ -418,8 +434,11 @@ export const layer = Layer.effect(
       const model = yield* selectModel(context, settings.buffer, false)
       const usage: SessionUsage.Recorded[] = []
       const fiber = yield* summarize({ reason: "auto", context: model.context }, model.cap, settings.keep, {
-        messages: context.messages.slice(0, anchorIndex),
-        usage: (recorded) => usage.push(recorded),
+        destination: model.destination,
+        background: {
+          messages: context.messages.slice(0, anchorIndex),
+          usage: (recorded) => usage.push(recorded),
+        },
       }).pipe(
         Effect.tapCause((cause) =>
           Cause.hasInterruptsOnly(cause)
@@ -452,6 +471,7 @@ export const layer = Layer.effect(
       held: Precomputed,
       budget: number,
       native: boolean,
+      destination?: Destination,
     ): Effect.fn.Return<Result | undefined> {
       const context = trigger.context
       const index = heldIndex(held, context)
@@ -474,9 +494,11 @@ export const layer = Layer.effect(
         "compaction.background.failed": Exit.isFailure(exit),
       })
       if (Exit.isFailure(exit)) return undefined
+      const result = { ...exit.value, metadata: { keepID: held.keepID, ...exit.value.metadata } }
+      if (destination && checkpointSize(context, result) > destination.room) return undefined
       // Background calls were billed as they finished; the compaction's message still shows what it cost.
       held.usage.forEach((usage) => addSpent(context.session.id, usage))
-      return { ...exit.value, metadata: { keepID: held.keepID, ...exit.value.metadata } }
+      return result
     })
 
     const due = (context: SessionContext.Loaded, ceiling: number, estimate?: Estimate) => {
@@ -514,11 +536,16 @@ export const layer = Layer.effect(
       trigger: Trigger,
       budget: number,
       keep: number,
-      background?: Background,
+      options: { readonly rejected?: boolean; readonly destination?: Destination; readonly background?: Background },
     ): Effect.fn.Return<Result, Failure> {
       const context = trigger.context
+      const background = options.background
+      const destination = options.destination
       const messages = background?.messages ?? context.messages
-      const split = splitConversation(messages, keep)
+      const split = splitConversation(
+        messages,
+        destination ? Math.min(keep, Math.max(0, destination.room - destination.output)) : keep,
+      )
       if (split === undefined) return yield* Effect.fail(NOTHING_TO_COMPACT)
       // A background summary covers all of its messages; what follows them is kept when it is swapped in.
       const keepID = background ? undefined : split.keepID
@@ -532,6 +559,10 @@ export const layer = Layer.effect(
       const headings = SUMMARY_TEMPLATE.split("\n").filter((line) => line.startsWith("##"))
       const filled = (text: string) => text.split("\n").some((line) => headings.includes(line.trim()))
       const prepared = yield* prepare(context, messages, budget)
+      const tail = destination && keepID ? tailTokens(context, messages.findIndex((message) => message.id === keepID)) : 0
+      const maxTokens = destination
+        ? Math.min(prepared.request.maxTokens ?? Infinity, destination.output, destination.room - tail)
+        : prepared.request.maxTokens
       // Size the unchanged request with the number that decided to compact: the last response's count plus an
       // estimate of what came after it. Characters overstate a conversation whose old reasoning the provider drops.
       // A hook can still make this request larger than that count; the provider then rejects it and it is resent as
@@ -542,8 +573,13 @@ export const layer = Layer.effect(
       // template gets one reminder before it counts as a failure.
       const send = (request: LLMRequest, size?: Estimate) =>
         Effect.gen(function* () {
+          if (destination && maxTokens !== undefined && maxTokens <= 0) return yield* Effect.fail(CHECKPOINT_TOO_LARGE)
           const prompted = fitOutput(
-            { ...request, messages: [...request.messages, Message.user(prompt)] },
+            {
+              ...request,
+              ...(destination ? { maxTokens } : {}),
+              messages: [...request.messages, Message.user(prompt)],
+            },
             context.model.limit,
             size && { ...size, estimated: size.estimated + Token.estimate(prompt) },
           )
@@ -573,10 +609,7 @@ export const layer = Layer.effect(
       // which still reuses the cache for that shorter prefix, and as text otherwise. Dropping exchanges to make room
       // for the tail would leave them in neither the summary nor the tail. Where 15% of the window is under
       // `RESERVE_MIN`, the ceiling equals `summaryRoom`, so automatic compaction always takes this fallback.
-      const fit =
-        trigger.reason === "overflow"
-          ? budget
-          : Math.max(budget, summaryRoom(context.model.limit, prepared.request.maxTokens))
+      const fit = options.rejected ? budget : Math.max(budget, summaryRoom(context.model.limit, maxTokens))
       const result = yield* deliver(
         trigger,
         prepared,
@@ -586,14 +619,15 @@ export const layer = Layer.effect(
           fit: fit - overhead,
           history: withoutTail(prepared.request, keepID),
           measured,
-          // The provider just rejected this conversation, so sending it unchanged again would be rejected too.
-          text: trigger.reason === "overflow",
+          text: options.rejected,
         },
         background,
       )
-      if (!keepID) return result
       // A compaction hook may choose its own kept range.
-      return { ...result, metadata: { keepID, ...result.metadata } }
+      const checkpoint = keepID ? { ...result, metadata: { keepID, ...result.metadata } } : result
+      if (destination && checkpointSize(context, checkpoint) > destination.room)
+        return yield* Effect.fail(CHECKPOINT_TOO_LARGE)
+      return checkpoint
     })
 
     /**
@@ -1125,6 +1159,13 @@ const heldIndex = (held: Precomputed, context: SessionContext.Loaded) => {
 const tailTokens = (context: SessionContext.Loaded, index: number) =>
   Token.estimate(context.messages.slice(index).map(SessionRecentText.messageToText).filter(Boolean).join("\n\n"))
 
+const checkpointSize = (context: SessionContext.Loaded, result: Result) => {
+  const index = context.messages.findIndex((message) => message.id === result.metadata?.keepID)
+  const recent = result.metadata?.recent
+  const tail = index >= 0 ? tailTokens(context, index) : typeof recent === "string" ? Token.estimate(recent) : 0
+  return Token.estimate(result.text) + tail
+}
+
 const tailLimit = (budget: number) => Math.floor(budget * PRECOMPUTED_TAIL_SHARE)
 
 const promptTokens = (tokens: { input: number; cache: { read: number; write: number } }) =>
@@ -1326,6 +1367,12 @@ const summaryRoom = (limit: SessionContext.Loaded["model"]["limit"], output = RE
  */
 const inputWindow = (limit: SessionContext.Loaded["model"]["limit"]) =>
   limit.input && limit.context ? Math.min(limit.input, limit.context) : limit.input || limit.context
+
+/** The next request also needs room for system text, tools, and the checkpoint wrapper. */
+const checkpointRoom = (context: SessionContext.Loaded, buffer: Settings["buffer"]) =>
+  Math.floor(calculateCeiling(context.model.limit, buffer) / (1 + SessionModelRequest.ESTIMATE_ERROR)) -
+  estimatePrompt({ ...context, messages: [] }).estimated -
+  128
 
 /**
  * Another provider's count may describe a native window this model cannot replay. History then holds the original
