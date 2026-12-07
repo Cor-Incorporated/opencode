@@ -1829,6 +1829,46 @@ const switchedConversation = (text: string, input: number | undefined, followUp 
     return context
   })
 
+guardedSwitchTests.effect("the runner stops an oversized model switch once and compacts after the next message", () =>
+  Effect.gen(function* () {
+    requests = []
+    const context = yield* switchedConversation("text".repeat(24_000), 8_000)
+    const sessionID = context.session.id
+    const runner = yield* SessionRunner.Service
+    const compaction = yield* SessionCompaction.Service
+    yield* compaction.transform((editor) =>
+      editor.configure({ auto: true, background: false, buffer: 1_000, keep: 1_000 }),
+    )
+
+    const first = yield* observeSwitchNotices(
+      context.session.location,
+      runner.drain({ sessionID, at: { _tag: "Fresh", forced: true } }).pipe(Effect.flip),
+    )
+    expect(first.outcome).toMatchObject({
+      _tag: "Session.StepFailedError",
+      error: { type: "compaction.failed", message: expect.stringMatching(switchBack) },
+    })
+    expect(first.notices).toEqual([{ location: context.session.location, message: switchNotice }])
+    expect(requests).toHaveLength(0)
+
+    const bus = yield* Bus.Service
+    const text = "Continue again"
+    yield* bus.publish(SessionEvent.InboxEnqueued, {
+      sessionID,
+      inboxID: SessionMessage.ID.create(),
+      item: { type: "user", delivery: "steer", payload: { text } },
+    })
+    const second = yield* observeSwitchNotices(context.session.location, runner.drain({ sessionID }))
+    expect(second.outcome).toEqual(SessionRunner.DrainResult.Complete())
+    expect(second.notices).toEqual([])
+    expect(requests).toHaveLength(2)
+    const resumedPrompt = JSON.stringify(requests[1].messages)
+    expect(resumedPrompt).toContain("<conversation-checkpoint>")
+    expect(resumedPrompt).toContain(text)
+    expect(JSON.stringify(requests)).not.toContain(switchNotice)
+  }),
+)
+
 guardedSwitchTests.effect("a switch to a smaller window stops one automatic check before compacting", () =>
   Effect.gen(function* () {
     requests = []
@@ -1851,7 +1891,7 @@ guardedSwitchTests.effect("a switch to a smaller window stops one automatic chec
       expect(retry).toMatch(/\b(?:can|may|could|might) fail\b/i)
       expect(retry).toMatch(/\b(?:large|long)\b/i)
     }
-    expect(first.notices).toEqual([{ location: context.session.location, message: expect.any(String) }])
+    expect(first.notices).toEqual([{ location: context.session.location, message: switchNotice }])
     expect(requests).toHaveLength(0)
 
     const second = yield* check
@@ -1859,6 +1899,7 @@ guardedSwitchTests.effect("a switch to a smaller window stops one automatic chec
     expect(second.notices).toEqual([])
     expect(requests).toHaveLength(1)
     expect(requests[0].model.id).toBe(switchTarget.model.id)
+    expect(JSON.stringify(requests)).not.toContain(switchNotice)
   }),
 )
 
@@ -1940,7 +1981,7 @@ for (const scenario of [
       )
 
       expect(result.outcome).toMatchObject({ status: "failed" })
-      expect(result.notices).toEqual([{ location: context.session.location, message: expect.any(String) }])
+      expect(result.notices).toEqual([{ location: context.session.location, message: switchNotice }])
       expect(requests).toHaveLength(0)
     }),
   )
