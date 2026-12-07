@@ -17,6 +17,7 @@ import {
 import type { StreamOptions } from "@opencode/ai/route"
 import type { SessionCompactionResult } from "@opencode/plugin/effect/session"
 import type { SessionError } from "@opencode/schema/session-error"
+import { TuiEvent } from "@opencode/schema/tui-event"
 import { makeLocationNode } from "@opencode/util/effect/app-node"
 import { Cause, Clock, Context, DateTime, Effect, Exit, Fiber, Layer, Result, Scope, Stream } from "effect"
 import { Agent } from "../agent.js"
@@ -118,6 +119,8 @@ type Background = {
   readonly usage: (usage: SessionUsage.Recorded) => void
 }
 
+type Destination = { readonly room: number; readonly reserve: number }
+
 /** A background summary of everything before `keepID`, held until automatic compaction is due. */
 type Precomputed = {
   readonly firstID: SessionMessage.ID | undefined
@@ -131,6 +134,9 @@ type Precomputed = {
 }
 
 const NOTHING_TO_COMPACT: Failure = { error: { type: "compaction.unavailable", message: "Nothing to compact yet" } }
+const CHECKPOINT_TOO_LARGE: Failure = {
+  error: { type: "compaction.failed", message: "Compaction checkpoint exceeds the conversation model's window" },
+}
 /**
  * After each "too long" rejection, or each reply a slot server cut at its window, the next attempt aims at this share
  * of the first rejected request's size.
@@ -285,6 +291,7 @@ export const layer = Layer.effect(
 
     const scope = yield* Scope.Scope
     const precomputed = new Map<SessionContext.Loaded["session"]["id"], Precomputed>()
+    const noticedSwitches = new Map<SessionContext.Loaded["session"]["id"], string>()
 
     const state = State.create<Settings, Editor>({
       name: "session-compaction",
@@ -303,21 +310,61 @@ export const layer = Layer.effect(
       native: boolean,
     ) {
       const agent = native ? undefined : yield* agents.get(Agent.ID.make("compaction"))
-      const model =
-        (agent?.model &&
-          (yield* models
-            .resolve({ ...context.session, model: agent.model }, catalog.available, {
-              kind: "compaction",
-              agent: agent.id,
-            })
-            .pipe(Effect.orElseSucceed(() => undefined)))) ??
-        context.model
+      const configured =
+        agent?.model &&
+        (yield* models
+          .resolve({ ...context.session, model: agent.model }, catalog.available, {
+            kind: "compaction",
+            agent: agent.id,
+          })
+          .pipe(Effect.orElseSucceed(() => undefined)))
+      const alternate = configured && !sameModel(configured.ref, context.model.ref) ? configured : undefined
+      const model = alternate ?? context.model
       const ceiling = calculateCeiling(model.limit, buffer)
       // An unknown window never triggers auto compaction, but the compaction request still needs a size to aim for.
       const cap = Number.isFinite(ceiling)
         ? ceiling
         : calculateCeiling({ ...model.limit, context: UNKNOWN_WINDOW }, buffer)
-      return { context: model === context.model ? context : { ...context, model }, cap }
+      const destination = alternate
+        ? {
+            room: checkpointRoom(context, buffer),
+            // Guarantee this minimum for the summary by capping the tail at room minus reserve.
+            reserve: Math.min(
+              SessionModelRequest.outputLimit(context.model.limit),
+              SessionModelRequest.outputLimit(model.limit),
+            ),
+          }
+        : undefined
+      return { context: alternate ? { ...context, model } : context, cap, destination, configured }
+    })
+
+    const smallerWindowSwitch = Effect.fnUntraced(function* (
+      context: SessionContext.Loaded,
+      ceiling: number,
+      decision: ReturnType<typeof automaticSize>,
+    ) {
+      const sessionID = context.session.id
+      const model = context.model.ref
+      const size = decision.size
+      const oversized = size > ceiling
+      // A checkpoint can hide the latest assistant message from the active context.
+      const previous =
+        decision.previous ??
+        (oversized && previousCompaction(context.messages)
+          ? (yield* store
+              .messagesWithRefs({ sessionID, type: "assistant", limit: 1 })
+              .pipe(Effect.orElseSucceed(() => [])))[0]
+          : undefined)
+      if (previous?.type !== "assistant") return
+
+      const key = JSON.stringify([previous.id, model.providerID, model.id, model.variant])
+      if (noticedSwitches.get(sessionID) === key) return
+      noticedSwitches.delete(sessionID)
+      if (!oversized || sameModel(previous.model, model)) return
+      const prior = yield* catalog.get(previous.model.providerID, previous.model.id)
+      if (!prior || inputWindow(prior.limit) <= inputWindow(context.model.limit)) return
+
+      return { key, size }
     })
 
     const compact = Effect.fn("SessionCompaction.compact")(function* (trigger: Trigger): Effect.fn.Return<Outcome> {
@@ -326,32 +373,66 @@ export const layer = Layer.effect(
 
       // Only the user compacts when automatic compaction is off, overflow included.
       if (trigger.reason !== "manual" && !settings.auto) return { status: "skipped" }
-      if (
-        trigger.reason === "auto" &&
-        !due(context, calculateCeiling(context.model.limit, settings.buffer), trigger.estimate)
-      )
-        return { status: "skipped" }
-      const held = precomputed.get(context.session.id)
-      precomputed.delete(context.session.id)
+      const ceiling = calculateCeiling(context.model.limit, settings.buffer)
+      const automatic =
+        trigger.reason === "auto" && (yield* flags.enabled("compaction_switch_guard"))
+          ? automaticSize(context, trigger.estimate)
+          : undefined
+      const switching = automatic ? yield* smallerWindowSwitch(context, ceiling, automatic) : undefined
+      const needed =
+        trigger.reason !== "auto" ||
+        (automatic ? due(context, ceiling, trigger.estimate, automatic.size) : due(context, ceiling, trigger.estimate))
+      if (!switching && !needed) return { status: "skipped" }
+
       const native = context.model.compaction?.type === "native"
       const model = yield* selectModel(context, settings.buffer, native)
-      // The provider just rejected this context, so the estimate ran low; the first attempt already aims below it.
-      const budget =
-        trigger.reason === "overflow"
-          ? Math.min(model.cap, Math.floor(total(trigger.estimate ?? estimatePrompt(context)) * SHRINK_STEPS[0]))
-          : model.cap
+      if (switching && (!model.configured || switching.size > inputWindow(model.configured.limit))) {
+        const sessionID = context.session.id
+        noticedSwitches.set(sessionID, switching.key)
+        yield* bus
+          .publish(
+            TuiEvent.ToastShow,
+            {
+              message:
+                "This conversation exceeds the new model's automatic compaction threshold. To keep its content, switch back to the previous model and run /compact first.",
+              variant: "warning",
+              duration: 5000,
+            },
+            { location: context.session.location },
+          )
+          .pipe(
+            Effect.catchDefect((cause) => Effect.logWarning("failed to show context window notice", { sessionID, cause })),
+          )
+        return {
+          status: "failed",
+          error: {
+            type: "compaction.failed",
+            message:
+              "Switch back to the previous model and run /compact first to keep this conversation's content. Sending again compacts it with the current model, which can fail for a large conversation.",
+          },
+        }
+      }
+      if (!needed) return { status: "skipped" }
+
+      const held = precomputed.get(context.session.id)
+      precomputed.delete(context.session.id)
+      // The rejection only limits the model that received the conversation request.
+      const rejected = trigger.reason === "overflow" && sameModel(model.context.model.ref, context.model.ref)
+      const budget = rejected
+        ? Math.min(model.cap, Math.floor(total(trigger.estimate ?? estimatePrompt(context)) * SHRINK_STEPS[0]))
+        : model.cap
 
       const selected = model.context === context ? trigger : { ...trigger, context: model.context }
       // The runner opened the manual compaction's message when it delivered the `/compact` item. An automatic one
       // opens here, before any wait, so a background summary still being written shows as a running compaction.
       if (trigger.reason !== "manual")
         yield* bus.publish(SessionEvent.Compaction.Started, { sessionID: context.session.id, reason: "auto" })
-      const swapped = held ? yield* usePrecomputed(selected, held, budget, native) : undefined
+      const swapped = held ? yield* usePrecomputed(selected, held, budget, native, model.destination) : undefined
       const compaction = swapped
         ? Effect.succeed(swapped)
         : native
           ? compactNatively(selected, budget, settings.keep)
-          : summarize(selected, budget, settings.keep)
+          : summarize(selected, budget, settings.keep, { rejected, destination: model.destination })
       return yield* compaction.pipe(
         Effect.matchEffect({
           onSuccess: (result) => publish(selected, result),
@@ -418,8 +499,11 @@ export const layer = Layer.effect(
       const model = yield* selectModel(context, settings.buffer, false)
       const usage: SessionUsage.Recorded[] = []
       const fiber = yield* summarize({ reason: "auto", context: model.context }, model.cap, settings.keep, {
-        messages: context.messages.slice(0, anchorIndex),
-        usage: (recorded) => usage.push(recorded),
+        destination: model.destination,
+        background: {
+          messages: context.messages.slice(0, anchorIndex),
+          usage: (recorded) => usage.push(recorded),
+        },
       }).pipe(
         Effect.tapCause((cause) =>
           Cause.hasInterruptsOnly(cause)
@@ -452,6 +536,7 @@ export const layer = Layer.effect(
       held: Precomputed,
       budget: number,
       native: boolean,
+      destination?: Destination,
     ): Effect.fn.Return<Result | undefined> {
       const context = trigger.context
       const index = heldIndex(held, context)
@@ -474,12 +559,21 @@ export const layer = Layer.effect(
         "compaction.background.failed": Exit.isFailure(exit),
       })
       if (Exit.isFailure(exit)) return undefined
+      const result = { ...exit.value, metadata: { keepID: held.keepID, ...exit.value.metadata } }
+      if (destination && checkpointSize(context, result) > destination.room) {
+        yield* Effect.logInfo("background compaction discarded", {
+          sessionID: context.session.id,
+          keepID: held.keepID,
+          reason: "checkpoint too large",
+        })
+        return undefined
+      }
       // Background calls were billed as they finished; the compaction's message still shows what it cost.
       held.usage.forEach((usage) => addSpent(context.session.id, usage))
-      return { ...exit.value, metadata: { keepID: held.keepID, ...exit.value.metadata } }
+      return result
     })
 
-    const due = (context: SessionContext.Loaded, ceiling: number, estimate?: Estimate) => {
+    const due = (context: SessionContext.Loaded, ceiling: number, estimate?: Estimate, size?: number) => {
       const messages = context.messages
       // A compaction just completed; let the runner rebuild the request from it first.
       const last = messages.at(-1)
@@ -487,7 +581,7 @@ export const layer = Layer.effect(
       // An encrypted native window estimates as nothing, so wait for a response to measure it.
       const measured = messages.findLastIndex((message) => hasMeasuredPrompt(message, context.model.ref))
       if (measured < messages.findLastIndex(SessionHistory.isNativeCompaction)) return false
-      return total(estimate ?? estimatePrompt(context)) >= ceiling
+      return (size ?? total(estimate ?? estimatePrompt(context))) >= ceiling
     }
 
     /**
@@ -514,11 +608,16 @@ export const layer = Layer.effect(
       trigger: Trigger,
       budget: number,
       keep: number,
-      background?: Background,
+      options: { readonly rejected?: boolean; readonly destination?: Destination; readonly background?: Background },
     ): Effect.fn.Return<Result, Failure> {
       const context = trigger.context
+      const background = options.background
+      const destination = options.destination
       const messages = background?.messages ?? context.messages
-      const split = splitConversation(messages, keep)
+      const split = splitConversation(
+        messages,
+        destination ? Math.min(keep, Math.max(0, destination.room - destination.reserve)) : keep,
+      )
       if (split === undefined) return yield* Effect.fail(NOTHING_TO_COMPACT)
       // A background summary covers all of its messages; what follows them is kept when it is swapped in.
       const keepID = background ? undefined : split.keepID
@@ -532,6 +631,11 @@ export const layer = Layer.effect(
       const headings = SUMMARY_TEMPLATE.split("\n").filter((line) => line.startsWith("##"))
       const filled = (text: string) => text.split("\n").some((line) => headings.includes(line.trim()))
       const prepared = yield* prepare(context, messages, budget)
+      const tail = destination && keepID ? tailTokens(context, messages.findIndex((message) => message.id === keepID)) : 0
+      // The summary becomes input to the conversation model, whose output limit sizes only the tail reserve.
+      const maxTokens = destination
+        ? Math.min(prepared.request.maxTokens ?? Infinity, destination.room - tail)
+        : prepared.request.maxTokens
       // Size the unchanged request with the number that decided to compact: the last response's count plus an
       // estimate of what came after it. Characters overstate a conversation whose old reasoning the provider drops.
       // A hook can still make this request larger than that count; the provider then rejects it and it is resent as
@@ -542,8 +646,13 @@ export const layer = Layer.effect(
       // template gets one reminder before it counts as a failure.
       const send = (request: LLMRequest, size?: Estimate) =>
         Effect.gen(function* () {
+          if (destination && maxTokens !== undefined && maxTokens <= 0) return yield* Effect.fail(CHECKPOINT_TOO_LARGE)
           const prompted = fitOutput(
-            { ...request, messages: [...request.messages, Message.user(prompt)] },
+            {
+              ...request,
+              ...(destination ? { maxTokens } : {}),
+              messages: [...request.messages, Message.user(prompt)],
+            },
             context.model.limit,
             size && { ...size, estimated: size.estimated + Token.estimate(prompt) },
           )
@@ -573,10 +682,7 @@ export const layer = Layer.effect(
       // which still reuses the cache for that shorter prefix, and as text otherwise. Dropping exchanges to make room
       // for the tail would leave them in neither the summary nor the tail. Where 15% of the window is under
       // `RESERVE_MIN`, the ceiling equals `summaryRoom`, so automatic compaction always takes this fallback.
-      const fit =
-        trigger.reason === "overflow"
-          ? budget
-          : Math.max(budget, summaryRoom(context.model.limit, prepared.request.maxTokens))
+      const fit = options.rejected ? budget : Math.max(budget, summaryRoom(context.model.limit, maxTokens))
       const result = yield* deliver(
         trigger,
         prepared,
@@ -586,14 +692,15 @@ export const layer = Layer.effect(
           fit: fit - overhead,
           history: withoutTail(prepared.request, keepID),
           measured,
-          // The provider just rejected this conversation, so sending it unchanged again would be rejected too.
-          text: trigger.reason === "overflow",
+          text: options.rejected,
         },
         background,
       )
-      if (!keepID) return result
       // A compaction hook may choose its own kept range.
-      return { ...result, metadata: { keepID, ...result.metadata } }
+      const checkpoint = keepID ? { ...result, metadata: { keepID, ...result.metadata } } : result
+      if (destination && checkpointSize(context, checkpoint) > destination.room)
+        return yield* Effect.fail(CHECKPOINT_TOO_LARGE)
+      return checkpoint
     })
 
     /**
@@ -1125,6 +1232,13 @@ const heldIndex = (held: Precomputed, context: SessionContext.Loaded) => {
 const tailTokens = (context: SessionContext.Loaded, index: number) =>
   Token.estimate(context.messages.slice(index).map(SessionRecentText.messageToText).filter(Boolean).join("\n\n"))
 
+const checkpointSize = (context: SessionContext.Loaded, result: Result) => {
+  const index = context.messages.findIndex((message) => message.id === result.metadata?.keepID)
+  const recent = result.metadata?.recent
+  const tail = index >= 0 ? tailTokens(context, index) : typeof recent === "string" ? Token.estimate(recent) : 0
+  return Token.estimate(result.text) + tail
+}
+
 const tailLimit = (budget: number) => Math.floor(budget * PRECOMPUTED_TAIL_SHARE)
 
 const promptTokens = (tokens: { input: number; cache: { read: number; write: number } }) =>
@@ -1326,6 +1440,34 @@ const summaryRoom = (limit: SessionContext.Loaded["model"]["limit"], output = RE
  */
 const inputWindow = (limit: SessionContext.Loaded["model"]["limit"]) =>
   limit.input && limit.context ? Math.min(limit.input, limit.context) : limit.input || limit.context
+
+const sameModel = (left: Model.Ref, right: Model.Ref) =>
+  left.providerID === right.providerID && left.id === right.id && left.variant === right.variant
+
+/** The next request also needs room for system text, tools, and the checkpoint wrapper. */
+const checkpointRoom = (context: SessionContext.Loaded, buffer: Settings["buffer"]) =>
+  Math.floor(calculateCeiling(context.model.limit, buffer) / (1 + SessionModelRequest.ESTIMATE_ERROR)) -
+  estimatePrompt({ ...context, messages: [] }).estimated -
+  128
+
+const automaticSize = (context: SessionContext.Loaded, estimate?: Estimate) => {
+  const size = total(estimate ?? estimatePrompt(context))
+  const index = context.messages.findLastIndex((message) => message.type === "assistant")
+  const previous = context.messages[index]
+  if (previous?.type !== "assistant") return { size, previous: undefined }
+  if (sameModel(previous.model, context.model.ref) || previous.error || !previous.tokens) return { size, previous }
+  const measured = promptTokens(previous.tokens)
+  if (measured <= 0) return { size, previous }
+
+  // Another provider's count can include a native window this model cannot replay. Use it only for the decision.
+  const tail = SessionModelRequest.boundImages(
+    SessionModelRequest.unsupportedParts(
+      transcript(context, context.messages.slice(index + 1)).messages,
+      context.model.capabilities,
+    ),
+  )
+  return { size: Math.max(size, measured + tail.reduce((sum, message) => sum + estimateMessage(message), 0)), previous }
+}
 
 /**
  * Another provider's count may describe a native window this model cannot replay. History then holds the original
