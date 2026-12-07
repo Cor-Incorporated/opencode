@@ -1910,6 +1910,22 @@ for (const scenario of [
     buffer: 1_000,
   },
 ]) {
+  switchTests.effect(`a measured ${scenario.language} conversation skips automatic compaction with the guard off`, () =>
+    Effect.gen(function* () {
+      requests = []
+      const context = yield* scenario.context()
+      const compaction = yield* SessionCompaction.Service
+      yield* compaction.transform((editor) =>
+        editor.configure({ auto: true, background: false, buffer: scenario.buffer, keep: 1_000 }),
+      )
+
+      expect(
+        yield* compaction.compact({ reason: "auto", context, estimate: SessionCompaction.estimatePrompt(context) }),
+      ).toEqual({ status: "skipped" })
+      expect(requests).toHaveLength(0)
+    }),
+  )
+
   guardedSwitchTests.effect(`a measured ${scenario.language} conversation stops with a switch notice`, () =>
     Effect.gen(function* () {
       requests = []

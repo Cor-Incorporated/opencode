@@ -374,12 +374,14 @@ export const layer = Layer.effect(
       // Only the user compacts when automatic compaction is off, overflow included.
       if (trigger.reason !== "manual" && !settings.auto) return { status: "skipped" }
       const ceiling = calculateCeiling(context.model.limit, settings.buffer)
-      const automatic = trigger.reason === "auto" ? automaticSize(context, trigger.estimate) : undefined
-      const switching =
-        automatic && (yield* flags.enabled("compaction_switch_guard"))
-          ? yield* smallerWindowSwitch(context, ceiling, automatic)
+      const automatic =
+        trigger.reason === "auto" && (yield* flags.enabled("compaction_switch_guard"))
+          ? automaticSize(context, trigger.estimate)
           : undefined
-      const needed = !automatic || due(context, ceiling, automatic.size)
+      const switching = automatic ? yield* smallerWindowSwitch(context, ceiling, automatic) : undefined
+      const needed =
+        trigger.reason !== "auto" ||
+        (automatic ? due(context, ceiling, trigger.estimate, automatic.size) : due(context, ceiling, trigger.estimate))
       if (!switching && !needed) return { status: "skipped" }
 
       const native = context.model.compaction?.type === "native"
@@ -571,7 +573,7 @@ export const layer = Layer.effect(
       return result
     })
 
-    const due = (context: SessionContext.Loaded, ceiling: number, size: number) => {
+    const due = (context: SessionContext.Loaded, ceiling: number, estimate?: Estimate, size?: number) => {
       const messages = context.messages
       // A compaction just completed; let the runner rebuild the request from it first.
       const last = messages.at(-1)
@@ -579,7 +581,7 @@ export const layer = Layer.effect(
       // An encrypted native window estimates as nothing, so wait for a response to measure it.
       const measured = messages.findLastIndex((message) => hasMeasuredPrompt(message, context.model.ref))
       if (measured < messages.findLastIndex(SessionHistory.isNativeCompaction)) return false
-      return size >= ceiling
+      return (size ?? total(estimate ?? estimatePrompt(context))) >= ceiling
     }
 
     /**
