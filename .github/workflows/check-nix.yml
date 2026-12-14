@@ -127,7 +127,7 @@ jobs:
   nix-build-desktop:
     needs: nix-eval
     if: ${{ !github.event.pull_request.draft && (needs.nix-eval.outputs.build_desktop == 'true' || github.event_name == 'workflow_dispatch') }}
-    runs-on: blacksmith-8vcpu-ubuntu-2404
+    runs-on: ${{ github.repository == 'anomalyco/opencode' && 'blacksmith-8vcpu-ubuntu-2404' || 'ubuntu-24.04' }}
     timeout-minutes: 45
     steps:
       - name: Checkout repository

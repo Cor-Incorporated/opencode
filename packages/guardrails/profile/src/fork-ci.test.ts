@@ -222,17 +222,17 @@ describe("fork pull request test tier", () => {
     return (rows as { name: string }[]).map((entry) => entry.name)
   }
 
+  // Upstream removed the browser suites (and their affected-packages job) from check-test.yml in 2026-12; the full
+  // tier is now the Windows unit row, the web build and the compiled builds.
   for (const event of ["pull_request", "push"]) {
     for (const repository of [fork, upstream]) {
-      test(`${repository} ${event}: affected, unit (windows), build and e2e run in the expected tier`, () => {
+      test(`${repository} ${event}: unit (windows), build web and build run in the expected tier`, () => {
         const expected = repository === fork || event === "push"
         const actual = {
-          "affected packages": runs(jobs.affected.if, repository, event),
           "unit (windows)": unitRunners(repository, event).includes("windows"),
+          "build web": runs(jobs["build-web"].if, repository, event),
           "build (linux)": runs(jobs.build.if, repository, event),
           "build (windows)": runs(jobs.build.if, repository, event),
-          "e2e (linux)": runs(jobs.e2e.if, repository, event),
-          "e2e (windows)": runs(jobs.e2e.if, repository, event),
         }
         expect(actual).toEqual(Object.fromEntries(Object.keys(actual).map((job) => [job, expected])))
       })
