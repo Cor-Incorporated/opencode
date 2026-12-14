@@ -50,6 +50,10 @@ const outside = [
   "remapped-image",
   "body-remapped",
   "settings-remapped",
+  "native-remapped",
+  "options-remapped",
+  "extra-remapped",
+  "native-back",
   "variant-flip",
   "default-flip",
   "dup",
@@ -81,6 +85,12 @@ const catalog = [
   image("remapped-image", { modelID: "gpt-image-2-pro" }),
   image("body-remapped", { body: { model: "gpt-image-2-pro" } }),
   image("settings-remapped", { settings: { model: "gpt-image-2-pro" } }),
+  // The channels core merges into the request after the model id: `native`, the earlier `providerOptions`, `extraBody`.
+  image("native-remapped", { settings: { native: { model: "gpt-image-2-pro" } } }),
+  image("options-remapped", { settings: { providerOptions: { model: "gpt-image-2-pro" } } }),
+  image("extra-remapped", { settings: { extraBody: { model: "gpt-image-2-pro" } } }),
+  // `native` wins over the flat key, as core spreads it: a flat remap that `native` names back is the public id.
+  image("native-back", { settings: { model: "gpt-image-2-pro", native: { model: "native-back" } } }),
   // A variant's overlay wins over the model's, and `#default` selects no variant at all.
   image("variant-flip", {
     body: { model: "gpt-image-2-pro" },
@@ -215,10 +225,11 @@ describe("F8 media gate: generate_image and generate_video go through the whitel
     expect(paidMedia.openrouter.has("runway/aleph-2")).toBe(false)
   })
 
-  test("modelRefs spells a model as each tool does: itself, plus one reference per variant for an image tool only", () => {
+  test("modelRefs spells a model as each tool does: itself, plus one reference per variant (both tools name the variant)", () => {
     const model = { providerID: "p", id: "a#b", variants: [{ id: "v" }] }
     expect(modelRefs(model, "image")).toEqual(["p/a#b", "p/a#b#v"])
-    expect(modelRefs(model, "video")).toEqual(["p/a#b"])
+    // upstream 2026-12: video-generate.ts names the resolved variant too, so a video variant must be matched, not refused
+    expect(modelRefs(model, "video")).toEqual(["p/a#b", "p/a#b#v"])
     expect(modelRefs({ providerID: "openai", id: "gpt-image-2.6-sunburst" }, "image")).toEqual([
       "openai/gpt-image-2.6-sunburst",
     ])
@@ -313,7 +324,7 @@ describe("F8 media gate: generate_image and generate_video go through the whitel
   })
 
   test("a public id that configuration sends to another model is refused: modelID, the request body, a provider option", async () => {
-    for (const id of ["remapped-image", "body-remapped", "settings-remapped"]) {
+    for (const id of ["remapped-image", "body-remapped", "settings-remapped", "native-remapped", "options-remapped", "extra-remapped"]) {
       const e = await evaluate(f, "generate_image", `openai/${id}`)
       expect(e.effect, id).toBe("deny")
       expect(e.message, id).toMatch(
@@ -322,6 +333,10 @@ describe("F8 media gate: generate_image and generate_video go through the whitel
         ),
       )
     }
+    // `native` is spread over the flat keys: naming the public id there sends the public id.
+    expect((await evaluate(f, "generate_image", "openai/native-back")).message).toMatch(
+      /openai\/native-back is not admitted by provider policy/,
+    )
     // The provider's own options come last: core merges the model's settings over the provider's.
     const g = fakeCtx({ providerSettings: { openrouter: { model: "gpt-image-2-pro" } } })
     const stop = await guardrailV2.setup(g.ctx)
@@ -640,12 +655,12 @@ describe("PAIR: the core facts the media gate rests on", () => {
     expect(videoText).toContain('export const name = "generate_video"')
     const imageRef = imageText.indexOf('const ref = `${model.providerID}/${model.id}${variant ? `#${variant}` : ""}`')
     const videoRef = videoText.indexOf('const ref = `${model.providerID}/${model.id}${variant ? `#${variant}` : ""}`')
-    expect(imageRef).toBeGreaterThan(
-      imageText.indexOf("const resolved = yield* resolveModel(input.model, context.sessionID"),
-    )
-    expect(videoRef).toBeGreaterThan(
-      videoText.indexOf("const resolved = yield* resolveModel(input.model, context.sessionID"),
-    )
+    const imageResolve = imageText.indexOf("const resolved = yield* resolveModel(input.model, context.sessionID")
+    const videoResolve = videoText.indexOf("const resolved = yield* resolveModel(input.model, context.sessionID")
+    expect(imageResolve).toBeGreaterThan(-1)
+    expect(videoResolve).toBeGreaterThan(-1)
+    expect(imageRef).toBeGreaterThan(imageResolve)
+    expect(videoRef).toBeGreaterThan(videoResolve)
     expect(asksFor(imageText)).toBeGreaterThan(imageRef)
     expect(asksFor(videoText)).toBeGreaterThan(videoRef)
     expect(imageText.indexOf(".image({")).toBeGreaterThan(asksFor(imageText))
@@ -673,8 +688,14 @@ describe("PAIR: the core facts the media gate rests on", () => {
     expect(src("core/src/config/plugin/provider.ts")).toContain(
       "if (config.modelID !== undefined) model.modelID = config.modelID",
     )
-    expect(src("core/src/model-resolver.ts")).toContain(
-      "try: () => module.model(resolved.modelID ?? resolved.id, settings),",
+    // The media builder itself (not only the chat builder of the same spelling) sends `modelID`.
+    const resolverText = src("core/src/model-resolver.ts")
+    const media = resolverText.slice(resolverText.indexOf("const fromCatalogMedia"))
+    expect(media.indexOf("const fromCatalogMedia")).toBe(0)
+    expect(media).toContain("try: (): LanguageModel | MediaModel => module.model(resolved.modelID ?? resolved.id, settings),")
+    // `extraBody` reaches the request body under `body` (the channel the gate reads as body.model after extraBody.model).
+    expect(resolverText).toContain(
+      "body: isRecord(mapped.extraBody) ? Provider.mergeOverlay(mapped.extraBody, resolved.body) : resolved.body,",
     )
     // How the overlays compose: a selected variant's over the model's (`withVariant`), the model's options over the
     // provider's (`prepare`); `#default` selects no variant.

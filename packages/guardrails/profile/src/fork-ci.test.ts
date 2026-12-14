@@ -214,6 +214,11 @@ describe("fork pull request test tier", () => {
     return Boolean(evaluate(expression, repository, "linux", event))
   }
 
+  function buildRows() {
+    const settings = jobs.build.strategy?.matrix?.settings
+    return Array.isArray(settings) ? (settings as { name: string }[]).map((row) => row.name) : []
+  }
+
   function unitRunners(repository: string, event: string) {
     const settings = jobs.unit.strategy?.matrix?.settings
     if (typeof settings !== "string") return []
@@ -231,8 +236,8 @@ describe("fork pull request test tier", () => {
         const actual = {
           "unit (windows)": unitRunners(repository, event).includes("windows"),
           "build web": runs(jobs["build-web"].if, repository, event),
-          "build (linux)": runs(jobs.build.if, repository, event),
-          "build (windows)": runs(jobs.build.if, repository, event),
+          "build (linux)": runs(jobs.build.if, repository, event) && buildRows().includes("linux"),
+          "build (windows)": runs(jobs.build.if, repository, event) && buildRows().includes("windows"),
         }
         expect(actual).toEqual(Object.fromEntries(Object.keys(actual).map((job) => [job, expected])))
       })

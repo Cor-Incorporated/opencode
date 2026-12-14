@@ -72,6 +72,12 @@ describe("google (Gemini API)", () => {
       expect(gemini4.filter((id) => !policy.provider.google?.whitelist.includes(id))).toEqual([])
     })
 
+    test(`${name}: no realtime model of the catalog is admitted`, async () => {
+      const realtime = (await offered).models.filter((model) => model.type === "realtime").map((model) => model.id)
+      expect(realtime.length).toBeGreaterThan(0)
+      expect(realtime.filter((id) => policy.provider.google?.whitelist.includes(id))).toEqual([])
+    })
+
     test(`${name}: the production normalizer keeps the google block without diagnostics`, () => {
       const result = ConfigNormalize.normalize(config)
       expect(result.type).toBe("normalized")

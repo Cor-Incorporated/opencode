@@ -1537,6 +1537,30 @@ it.effect("summary compaction still fails when the provider ends the reply short
   }),
 )
 
+// A model whose window the catalog does not report has no nearness gate, so only the explicit "no usage" check keeps
+// a usage-less `length` from being read as a cut (counting it as zero tokens would retry it as a slot cut).
+it.effect("summary compaction fails once when a model of unknown window ends the reply short without any usage", () =>
+  Effect.gen(function* () {
+    requests = []
+    noUsage = true
+    yield* Effect.addFinalizer(() =>
+      Effect.sync(() => {
+        noUsage = undefined
+      }),
+    )
+    const session = yield* insertSession(Session.ID.make("ses_compaction_usageless_unknown_window"))
+    const user = textUser("Summarize this conversation.")
+    const context = { ...loaded(session, [user]), model: { ...resolved, limit: { context: 0, output: 16_384 } } }
+
+    const compaction = yield* SessionCompaction.Service
+    expect(yield* compaction.compact({ reason: "manual", context, inputID: user.id })).toMatchObject({
+      status: "failed",
+      error: { type: "compaction.failed", message: "Compaction summary reached the output token limit" },
+    })
+    expect(requests).toHaveLength(1)
+  }),
+)
+
 it.effect("summary compaction shrinks from the slot, not from an earlier rejection's estimate", () =>
   Effect.gen(function* () {
     requests = []

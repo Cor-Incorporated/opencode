@@ -225,8 +225,11 @@ describe("bin/plugin-policy.js decides the allow", () => {
 
   test("the system directory is upstream's, per platform", () => {
     expect(systemDirectory({}, "darwin")).toBe("/Library/Application Support/opencode")
-    expect(systemDirectory({ ProgramData: "D:\\PD" }, "win32")).toBe(path.join("D:\\PD", "opencode"))
-    expect(systemDirectory({}, "win32")).toBe(path.join("C:\\ProgramData", "opencode"))
+    // Upstream takes ProgramData on the drive Windows runs from and ignores %ProgramData% (config/discovery.ts); the
+    // launcher follows it through %SystemRoot%. Core's own case (config.test.ts): Windows on E:, ProgramData redirected.
+    expect(systemDirectory({ SystemRoot: "E:\\Windows", ProgramData: "D:\\Redirected" }, "win32")).toBe("E:\\ProgramData\\opencode")
+    expect(systemDirectory({ ProgramData: "D:\\PD" }, "win32")).toBe("C:\\ProgramData\\opencode")
+    expect(systemDirectory({ windir: "F:\\Win" }, "win32")).toBe("F:\\ProgramData\\opencode")
     expect(systemDirectory({}, "linux")).toBe("/etc/opencode")
   })
 
@@ -513,6 +516,10 @@ describe("PAIR: the upstream lines the statements rest on", () => {
       ': policies.findLast((policy) => policy.action === "plugin.use" && matches(policy, target, operation.target))',
     )
     expect(module).toContain('?.effect === "deny"')
+    // and the matcher itself: a deny matches the resolved target or the spec as written
+    expect(module).toContain(
+      'if (policy.effect === "deny") return Wildcard.match(target, policy.resource) || Wildcard.match(spec, policy.resource)',
+    )
     expect(module).toContain('policies.some((policy) => policy.action === "plugin.use" && policy.effect === "deny")')
     expect(module).toContain("if (denied) return { blocked: true as const }")
     expect(module.indexOf("return { blocked: true as const }")).toBeLessThan(
