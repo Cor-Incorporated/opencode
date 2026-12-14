@@ -639,12 +639,12 @@ describe("PAIR: the core facts the media gate rests on", () => {
     expect(imageText).toContain('export const name = "generate_image"')
     expect(videoText).toContain('export const name = "generate_video"')
     const imageRef = imageText.indexOf('const ref = `${model.providerID}/${model.id}${variant ? `#${variant}` : ""}`')
-    const videoRef = videoText.indexOf("const ref = `${model.providerID}/${model.id}`")
+    const videoRef = videoText.indexOf('const ref = `${model.providerID}/${model.id}${variant ? `#${variant}` : ""}`')
     expect(imageRef).toBeGreaterThan(
       imageText.indexOf("const resolved = yield* resolveModel(input.model, context.sessionID"),
     )
     expect(videoRef).toBeGreaterThan(
-      videoText.indexOf("const model = yield* resolveModel(input.model, context.sessionID"),
+      videoText.indexOf("const resolved = yield* resolveModel(input.model, context.sessionID"),
     )
     expect(asksFor(imageText)).toBeGreaterThan(imageRef)
     expect(asksFor(videoText)).toBeGreaterThan(videoRef)
@@ -682,14 +682,18 @@ describe("PAIR: the core facts the media gate rests on", () => {
     expect(resolver).toContain('const id = variantID === "default" ? undefined : variantID')
     expect(resolver).toContain("body: Provider.mergeOverlay(model.body, variant.body),")
     expect(resolver).toContain(
-      "settings: Provider.mergeOverlay(provider?.settings, Provider.modelSettings(selectedVariant.settings)),",
+      "const settings = Provider.mergeOverlay(provider?.settings, Provider.modelSettings(selectedVariant.settings))",
     )
-    // A `model` among the settings travels as a provider option, and the media protocols merge those after the model.
-    expect(src("ai/src/providers/settings.ts")).toContain("{ apiKey, baseURL, body, headers, ...providerOptions }")
+    // A `model` among the settings travels as a native provider option, and the media protocols merge those after the
+    // model.
+    expect(src("ai/src/provider.ts")).toContain(
+      "const { apiKey, baseURL, headers, body, native: named, providerOptions: earlier, ...flat } = settings",
+    )
+    expect(src("ai/src/provider.ts")).toContain("const native = { ...rest, ...(isRecord(earlier) ? earlier : undefined), ...named }")
     expect(src("ai/src/protocols/openai-images.ts")).toMatch(/\{\s*model: request\.model\.id,[\s\S]*?\},\s*fields,/)
     expect(src("ai/src/protocols/openai-images.ts")).toMatch(/request\.http\?\.body,/)
     expect(src("ai/src/protocols/openrouter-video.ts")).toMatch(
-      /\{\s*model: request\.model\.id,[\s\S]*?\},\s*request\.providerOptions,\s*request\.http\?\.body,/,
+      /\{\s*model: request\.model\.id,[\s\S]*?\},\s*request\.native,\s*request\.http\?\.body,/,
     )
   })
 
@@ -704,9 +708,8 @@ describe("PAIR: the core facts the media gate rests on", () => {
     expect(permission).toMatch(
       /hooks\.trigger\("permission", "evaluate", \{\s*sessionID: input\.sessionID,\s*agent: input\.agent,\s*action: input\.action,\s*resources: input\.resources,/,
     )
-    expect(permission).toMatch(
-      /if \(result\.effect === "deny"\) \{\s*return yield\* new BlockedError\(\{[\s\S]*?reason: result\.message,/,
-    )
+    expect(permission).toContain('if (result.effect === "deny") return yield* blocked(input, result)')
+    expect(permission).toMatch(/const blocked = \([\s\S]*?new BlockedError\(\{[\s\S]*?reason: result\.message,/)
     // The promise plugin API hands the hook the evaluation object itself, so a write to `effect` is what core reads.
     expect(src("plugin/src/promise/adapter.ts")).toContain(
       "register(host.permission.hook(name, (event) => Effect.promise(() => Promise.resolve(callback(event))))),",
