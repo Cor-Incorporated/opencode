@@ -18,6 +18,7 @@ pub const FLAGS: &[&str] = &[
     "project_overlay",
     "opencode_api",
     "compaction_jobs",
+    "compaction_switch_guard",
     "session_tools",
     "sqlite_fts",
     "portkey",

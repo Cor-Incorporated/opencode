@@ -21657,10 +21657,10 @@
               "compaction_jobs": {
                 "type": "boolean"
               },
-              "session_tools": {
+              "compaction_switch_guard": {
                 "type": "boolean"
               },
-              "compaction_switch_guard": {
+              "session_tools": {
                 "type": "boolean"
               },
               "sqlite_fts": {

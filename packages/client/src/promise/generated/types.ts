@@ -3114,6 +3114,7 @@ export type ConfigEntry =
           project_overlay?: boolean
           opencode_api?: boolean
           compaction_jobs?: boolean
+          compaction_switch_guard?: boolean
           session_tools?: boolean
           sqlite_fts?: boolean
           portkey?: boolean
