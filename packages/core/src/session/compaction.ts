@@ -1,20 +1,15 @@
 export * as SessionCompaction from "./compaction.js"
 
 import {
+  AI,
   ai,
   AIError,
   type ContentPart,
-  InvalidProviderOutputError,
-  isContextOverflowFailure,
-  LLMClient,
-  LLMEvent,
   type LLMRequest,
   Message,
   type ToolEntry,
-  UnknownProviderError,
   type Usage,
 } from "@opencode/ai/effect"
-import type { StreamOptions } from "@opencode/ai/route"
 import type { SessionCompactionResult } from "@opencode/plugin/effect/session"
 import type { SessionError } from "@opencode/schema/session-error"
 import { TuiEvent } from "@opencode/schema/tui-event"
@@ -23,7 +18,7 @@ import { Cause, Clock, Context, DateTime, Effect, Exit, Fiber, Layer, Result, Sc
 import { Agent } from "../agent.js"
 import { Bus } from "../bus.js"
 import { Database } from "../database/database.js"
-import { llmClient } from "../effect/app-node-platform.js"
+import { aiClient } from "../effect/app-node-platform.js"
 import { Flag } from "../flag.js"
 import { Job } from "../job.js"
 import { Model } from "../model.js"
@@ -110,7 +105,6 @@ type Prepared = Effect.Success<ReturnType<SessionModelRequest.Interface["compact
 
 type Streamed = {
   readonly text: string
-  readonly tokens?: SessionUsage.Recorded
 }
 
 /** A summary run off the critical path: it covers only `messages`, streams no deltas, and bills into `usage`. */
@@ -174,6 +168,11 @@ const TRANSCRIPT_LEVELS = [0, OUTPUTS_CLIPPED, OUTPUTS_REMOVED, USER_ONLY, OMITT
 const TRANSCRIPT_CLIP = 2_000
 const IMAGE_TOKEN_ESTIMATE = 1_500
 const PDF_TOKEN_ESTIMATE = 2_000
+// Gemini spends about 300 tokens a second on video and 32 on audio. A 1 Mbit/s video is about 167 KB of base64 a
+// second, and 128 kbit/s audio about 21 KB, so each token is about 500 or 650 base64 characters. Uncompressed audio
+// estimates high, which only compacts early; a request past the window fails.
+const VIDEO_BASE64_PER_TOKEN = 500
+const AUDIO_BASE64_PER_TOKEN = 650
 /**
  * Tokens before the ceiling at which a background summary starts. Writing one takes 30–60 s, and in that time the
  * conversation grows by a few thousand tokens at the median but by 25k or more one time in twenty, when large file
@@ -282,7 +281,7 @@ export const layer = Layer.effect(
     const bus = yield* Bus.Service
     const flags = yield* Flag.Service
     const jobs = yield* Job.Service
-    const llm = yield* LLMClient.Service
+    const llm = yield* AI.Service
     const catalog = yield* Model.Service
     const models = yield* SessionRunnerModel.Service
     const db = (yield* Database.Service).db
@@ -435,7 +434,9 @@ export const layer = Layer.effect(
           : summarize(selected, budget, settings.keep, { rejected, destination: model.destination })
       return yield* compaction.pipe(
         Effect.matchEffect({
-          onSuccess: (result) => publish(selected, result),
+          // A window replays only on the model it is stamped with. One a hook supplied for a summary was not written by
+          // the compaction agent's model, so it belongs to the session's model.
+          onSuccess: (result) => publish(result.native === undefined ? selected : trigger, result),
           onFailure: (failure) => publish(selected, failure),
         }),
       )
@@ -656,7 +657,7 @@ export const layer = Layer.effect(
             context.model.limit,
             size && { ...size, estimated: size.estimated + Token.estimate(prompt) },
           )
-          const reply = yield* stream(context, prompted, prepared.options, background)
+          const reply = yield* stream(context, prompted, prepared, background)
           if (filled(reply.text)) return reply
 
           const nudged = fitOutput(
@@ -664,7 +665,7 @@ export const layer = Layer.effect(
             context.model.limit,
             size && { ...size, estimated: size.estimated + Token.estimate(prompt) + Token.estimate(NUDGE) },
           )
-          const retry = yield* stream(context, nudged, prepared.options, background)
+          const retry = yield* stream(context, nudged, prepared, background)
           if (filled(retry.text)) return retry
           return yield* Effect.fail<Failure>({
             error: {
@@ -740,7 +741,9 @@ export const layer = Layer.effect(
           return Effect.gen(function* () {
             const history = yield* SessionHistory.load(db, context.session.id, "local").pipe(Effect.orDie)
             const retained = recentUserMessages(history, context.model, keep)
-            const response = yield* llm.compact(request, { ...prepared.options, mechanism: "trigger" })
+            const response = yield* llm
+              .compact(request, { ...prepared.options, mechanism: "trigger" })
+              .pipe(Effect.provideContext(prepared.context ?? Context.empty()))
             return yield* toResult([...retained, Message.assistant(response.checkpoint)], response.usage)
           })
         }
@@ -749,7 +752,7 @@ export const layer = Layer.effect(
             .compact(request, { mechanism: "endpoint", http: prepared.options.http })
             .pipe(Effect.flatMap((response) => toResult(response.replacement, response.usage)))
         }
-        return unsupported(`Native compaction is not supported for ${request.model.provider}/${request.model.route.id}`)
+        return unsupported(`Native compaction is not supported for ${request.model.provider}/${request.model.api.name}`)
       }
 
       return yield* deliver(trigger, prepared, budget, send)
@@ -878,14 +881,17 @@ export const layer = Layer.effect(
           continue
         }
         const error = toSessionError(cause)
-        const tooLarge = cause.reason._tag === "InvalidRequest" && cause.reason.classification === "payload-too-large"
+        const tooLarge = cause.reason._tag === "PayloadTooLarge"
 
-        if (tooLarge && (request === prepared.request || request === shrink.history)) {
+        if (
+          (tooLarge || cause.reason._tag === "MediaLimit") &&
+          (request === prepared.request || request === shrink.history)
+        ) {
           asText = true
           continue
         }
 
-        if (tooLarge || isContextOverflowFailure(cause)) {
+        if (tooLarge || cause.reason._tag === "ContextOverflow") {
           const step = SHRINK_STEPS[rejections]
           if (step === undefined) return yield* Effect.fail<Failure>({ error })
           rejected ??= size ? total(size) : measuredEstimate(request)
@@ -904,7 +910,7 @@ export const layer = Layer.effect(
           agent: context.agent.id,
           model: context.model.ref,
           hook: prepared.retry,
-          retry: SessionRunnerRetry.isRetryable(cause),
+          retry: cause.isRetryable,
         })
         if (!decision.retry) return yield* Effect.fail<Failure>({ error })
         yield* Effect.sleep(decision.delay)
@@ -996,81 +1002,85 @@ export const layer = Layer.effect(
     const stream = (
       context: SessionContext.Loaded,
       request: LLMRequest,
-      options: StreamOptions,
+      prepared: Pick<SessionModelRequest.Prepared, "options" | "context">,
       background?: Background,
     ) => {
       const sessionID = context.session.id
       const unusable = (error: SessionError.Error) => Effect.fail<Failure>({ error })
 
-      return llm.stream(request, options).pipe(
+      return llm.stream(request, prepared.options).pipe(
+        Stream.provideContext(prepared.context ?? Context.empty()),
         Stream.runFoldEffect(
           (): Streamed => ({ text: "" }),
           (streamed, event): Effect.Effect<Streamed, AIError | Failure> => {
-            if (LLMEvent.is.textDelta(event)) {
+            if (event.type === "text-delta") {
               const next = { ...streamed, text: streamed.text + event.text }
               if (background) return Effect.succeed(next)
               return bus.publish(SessionEvent.Compaction.Delta, { sessionID, text: event.text }).pipe(Effect.as(next))
             }
 
-            if (LLMEvent.is.stepFinish(event)) {
-              const recorded = SessionUsage.record(event.usage, context.model.cost)
-              return spend(sessionID, recorded, background?.usage).pipe(Effect.as({ ...streamed, tokens: recorded }))
-            }
-
-            if (!LLMEvent.is.finish(event)) return Effect.succeed(streamed)
-            switch (event.reason.normalized) {
-              case "unknown":
-                return Effect.fail(
-                  new AIError({
-                    reason: new InvalidProviderOutputError({
-                      message: "The provider response ended with an unknown finish reason.",
-                      classification: "incomplete-stream",
-                    }),
-                  }),
-                )
-              case "error":
-                return Effect.fail(
-                  new AIError({ reason: new UnknownProviderError({ message: "Compaction generation failed" }) }),
-                )
-              case "length": {
-                // A reply that used all the output it asked for is a summary that is too long, which shrinking the
-                // transcript cannot fix. One that stopped short was cut by the provider's own window: a slot server
-                // fills its window instead of rejecting the prompt, so the estimate undersold it exactly as a
-                // rejection would, and `deliver` shrinks from the prompt the provider reports. The window as the
-                // catalog reports it is what was filled, within a little slack; a reply that stopped short of it was
-                // cut by something else, a provider's own output cap, which shrinking cannot fix either. A reply
-                // without usage reports nothing, so it fills no window and is not a cut. A model whose window the
-                // catalog does not report has no gate: every short `length` is then a cut, bounded by the steps.
-                const tokens = streamed.tokens?.tokens
-                const generated = tokens === undefined ? undefined : tokens.output + tokens.reasoning
-                const window = inputWindow(context.model.limit)
-                const filled = tokens === undefined ? 0 : promptTokens(tokens) + (generated ?? 0)
-                const near = window <= 0 || filled >= window - Math.max(1024, Math.floor(window * 0.02))
-                if (
-                  tokens !== undefined &&
-                  generated !== undefined &&
-                  request.maxTokens !== undefined &&
-                  generated < request.maxTokens &&
-                  near
-                )
-                  return Effect.fail<Failure>({
-                    error: {
+            if (event.type !== "finish") return Effect.succeed(streamed)
+            const recorded = SessionUsage.record(event.usage, context.model.cost)
+            return spend(sessionID, recorded, background?.usage).pipe(
+              Effect.andThen((): Effect.Effect<Streamed, AIError | Failure> => {
+                switch (event.reason) {
+                  case "unknown":
+                    return Effect.fail(
+                      new AIError({
+                        reason: new AIError.Provider({
+                          message: "The provider response ended with an unknown finish reason.",
+                          problem: "incomplete-stream",
+                        }),
+                      }),
+                    )
+                  case "error":
+                    return Effect.fail(
+                      new AIError({
+                        reason: new AIError.Provider({ message: "Compaction generation failed", problem: "unknown" }),
+                      }),
+                    )
+                  case "length": {
+                    // A reply that used all the output it asked for is a summary that is too long, which shrinking the
+                    // transcript cannot fix. One that stopped short was cut by the provider's own window: a slot server
+                    // fills its window instead of rejecting the prompt, so the estimate undersold it exactly as a
+                    // rejection would, and `deliver` shrinks from the prompt the provider reports. The window as the
+                    // catalog reports it is what was filled, within a little slack; a reply that stopped short of it
+                    // was cut by something else, a provider's own output cap, which shrinking cannot fix either. A
+                    // reply without usage reports nothing, so it fills no window and is not a cut. A model whose
+                    // window the catalog does not report has no gate: every short `length` is then a cut, bounded by
+                    // the steps.
+                    const tokens = event.usage === undefined ? undefined : recorded.tokens
+                    const generated = tokens === undefined ? undefined : tokens.output + tokens.reasoning
+                    const window = inputWindow(context.model.limit)
+                    const filled = tokens === undefined ? 0 : promptTokens(tokens) + (generated ?? 0)
+                    const near = window <= 0 || filled >= window - Math.max(1024, Math.floor(window * 0.02))
+                    if (
+                      tokens !== undefined &&
+                      generated !== undefined &&
+                      request.maxTokens !== undefined &&
+                      generated < request.maxTokens &&
+                      near
+                    )
+                      return Effect.fail<Failure>({
+                        error: {
+                          type: "compaction.failed",
+                          message: "Compaction summary was cut by the provider's window",
+                        },
+                        // The prompt counts the summary prompt too, a percent or two of the request: conservative.
+                        cut: { input: promptTokens(tokens), output: generated },
+                      })
+                    return unusable({
                       type: "compaction.failed",
-                      message: "Compaction summary was cut by the provider's window",
-                    },
-                    // The prompt counts the summary prompt too, a percent or two of the request: conservative.
-                    cut: { input: promptTokens(tokens), output: generated },
-                  })
-                return unusable({
-                  type: "compaction.failed",
-                  message: "Compaction summary reached the output token limit",
-                })
-              }
-              case "content-filter":
-                return unusable(contentFilterError("Compaction summary was blocked by the provider", event.reason))
-              default:
-                return Effect.succeed(streamed)
-            }
+                      message: "Compaction summary reached the output token limit",
+                    })
+                  }
+                  case "content-filter":
+                    return unusable(contentFilterError("Compaction summary was blocked by the provider", event.detail))
+                  default:
+                    return Effect.succeed(streamed)
+                }
+              }),
+            )
           },
         ),
       )
@@ -1175,6 +1185,7 @@ export const layer = Layer.effect(
           sessionID,
           reason,
           model: context.model.ref,
+          credentialID: context.model.credentialID,
           native: outcome.native,
           text: outcome.text,
           ...usage,
@@ -1211,7 +1222,7 @@ export const node = makeLocationNode({
     Database.node,
     Flag.node,
     Job.node,
-    llmClient,
+    aiClient,
     Model.node,
     SessionModelRequest.node,
     SessionRunnerModel.node,
@@ -1241,7 +1252,7 @@ const checkpointSize = (context: SessionContext.Loaded, result: Result) => {
 
 const tailLimit = (budget: number) => Math.floor(budget * PRECOMPUTED_TAIL_SHARE)
 
-const promptTokens = (tokens: { input: number; cache: { read: number; write: number } }) =>
+export const promptTokens = (tokens: { input: number; cache: { read: number; write: number } }) =>
   tokens.input + tokens.cache.read + tokens.cache.write
 
 const DURATION_UNITS = { ms: 1, s: 1_000, m: 60_000, h: 3_600_000, d: 86_400_000 }
@@ -1265,6 +1276,7 @@ const transcript = (context: SessionContext.Loaded, messages: ReadonlyArray<Sess
     tools: context.tools,
     initial: context.initial,
     messages,
+    attachmentPaths: context.attachmentPaths,
   })
 
 /**
@@ -1368,14 +1380,19 @@ const clip = (value: string) => {
 /** The newest whole, real user messages within `keep` tokens: no synthetic guidance, no half of an attachment. */
 export const recentUserMessages = (
   messages: ReadonlyArray<SessionMessage.Info>,
-  model: Pick<SessionContext.Loaded["model"], "ref" | "capabilities">,
+  model: Pick<SessionContext.Loaded["model"], "ref" | "capabilities" | "model">,
   keep: number,
 ) => {
   const users = messages
     .filter((message) => message.type === "user")
     .map((message) => ({ ...message, skills: undefined }))
-  const sendable = SessionModelRequest.boundImages(
-    SessionModelRequest.unsupportedParts(toLLMMessages(users, model.ref), model.capabilities),
+  const sendable = SessionModelRequest.boundMedia(
+    SessionModelRequest.unsupportedParts(
+      toLLMMessages(users, model.ref),
+      model.capabilities,
+      model.model.provider,
+      model.model.api.name,
+    ),
   )
   return sendable.slice(oldestToDrop(sendable, estimateMessage, keep))
 }
@@ -1392,8 +1409,13 @@ export const estimatePrompt = (context: SessionContext.Loaded): Estimate => {
   // TODO: Pass compaction history the runner has already shaped. This and `recentUserMessages` repeat the
   // runner's unsupported-media and image-budget passes; here the image budget only sees images since the anchor,
   // so image-heavy sessions can estimate high.
-  const sent = SessionModelRequest.boundImages(
-    SessionModelRequest.unsupportedParts(base.messages, context.model.capabilities),
+  const sent = SessionModelRequest.boundMedia(
+    SessionModelRequest.unsupportedParts(
+      base.messages,
+      context.model.capabilities,
+      context.model.model.provider,
+      context.model.model.api.name,
+    ),
   )
   // The anchor's usage covers its own output, but not its local tool results, which the provider never saw.
   const unmeasured = sent.filter((message) => message.role !== "assistant" || message.id !== anchor?.id)
@@ -1416,7 +1438,7 @@ export const estimatePrompt = (context: SessionContext.Loaded): Estimate => {
  * `RESERVE_MIN` when that is more. A summary request that must be shrunk is aimed at the same size. A window too small
  * to give up `RESERVE_MIN` keeps `RESERVE_SHARE`.
  */
-const calculateCeiling = (limit: SessionContext.Loaded["model"]["limit"], buffer: Settings["buffer"]) => {
+export const calculateCeiling = (limit: SessionContext.Loaded["model"]["limit"], buffer: Settings["buffer"]) => {
   // With no window at all, only a provider rejection can limit the request.
   const window = inputWindow(limit)
   if (window <= 0) return Number.POSITIVE_INFINITY
@@ -1438,7 +1460,7 @@ const summaryRoom = (limit: SessionContext.Loaded["model"]["limit"], output = RE
  * falls back to the context window. The context window also holds the reply, so an input limit above it, as some
  * catalogs and config overrides report, cannot be used in full.
  */
-const inputWindow = (limit: SessionContext.Loaded["model"]["limit"]) =>
+export const inputWindow = (limit: SessionContext.Loaded["model"]["limit"]) =>
   limit.input && limit.context ? Math.min(limit.input, limit.context) : limit.input || limit.context
 
 const sameModel = (left: Model.Ref, right: Model.Ref) =>
@@ -1460,10 +1482,12 @@ const automaticSize = (context: SessionContext.Loaded, estimate?: Estimate) => {
   if (measured <= 0) return { size, previous }
 
   // Another provider's count can include a native window this model cannot replay. Use it only for the decision.
-  const tail = SessionModelRequest.boundImages(
+  const tail = SessionModelRequest.boundMedia(
     SessionModelRequest.unsupportedParts(
       transcript(context, context.messages.slice(index + 1)).messages,
       context.model.capabilities,
+      context.model.model.provider,
+      context.model.model.api.name,
     ),
   )
   return { size: Math.max(size, measured + tail.reduce((sum, message) => sum + estimateMessage(message), 0)), previous }
@@ -1533,26 +1557,31 @@ const estimateTool = (tool: ToolEntry): number => {
 
 const estimateMessage = (message: Message) => message.content.reduce((sum, part) => sum + estimatePart(part), 0)
 
-const estimatePart = (part: ContentPart): number => {
+export const estimatePart = (part: ContentPart): number => {
   // An encrypted native compaction has no locally measurable size.
   if (part.type === "compaction") return Token.estimate(part.text ?? "")
   if (part.type === "effort") return 0
   if (part.type === "text" || part.type === "reasoning") return Token.estimate(part.text)
-  if (part.type === "media") return estimateMedia(part.media.mediaType)
+  if (part.type === "media") return estimateMedia(part.media.mediaType, SessionModelRequest.mediaBytes(part.media))
   if (part.type === "tool-call") return Token.estimate(part.name + (JSON.stringify(part.input) ?? ""))
 
   if (part.result.type === "content")
     return part.result.value.reduce(
-      (sum, content) => sum + (content.type === "text" ? Token.estimate(content.text) : estimateMedia(content.mime)),
+      (sum, content) =>
+        sum +
+        (content.type === "text" ? Token.estimate(content.text) : estimateMedia(content.mime, content.uri.length)),
       0,
     )
   const value = part.result.value
   return Token.estimate(typeof value === "string" ? value : (JSON.stringify(value) ?? ""))
 }
 
-const estimateMedia = (mime: string) => {
+// Audio and video are counted by their size; a video costs at least what one frame, an image, does.
+export const estimateMedia = (mime: string, base64Length: number) => {
   const type = mime.toLowerCase()
   if (type.startsWith("image/")) return IMAGE_TOKEN_ESTIMATE
   if (type === "application/pdf") return PDF_TOKEN_ESTIMATE
+  if (type.startsWith("video/")) return Math.max(IMAGE_TOKEN_ESTIMATE, Math.ceil(base64Length / VIDEO_BASE64_PER_TOKEN))
+  if (type.startsWith("audio/")) return Math.ceil(base64Length / AUDIO_BASE64_PER_TOKEN)
   return 0
 }

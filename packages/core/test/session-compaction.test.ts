@@ -1,19 +1,11 @@
+import { TestAI, TestLLM } from "@opencode/ai/testing"
 import { expect, test } from "bun:test"
-import {
-  AIError,
-  InvalidRequestError,
-  LLMClient,
-  LLMEvent,
-  LanguageModel,
-  Message,
-  ToolDefinition,
-  type LLMRequest,
-} from "@opencode/ai/effect"
-import { OpenAIChat } from "@opencode/ai/protocols"
-import { TestLLM } from "@opencode/ai/testing"
+import { AIError, StreamEvent, Message, ToolDefinition, type LLMRequest } from "@opencode/ai/effect"
+import { ChatCompletions } from "@opencode/ai/apis"
+import { Google } from "@opencode/ai/providers/google"
 import { Database } from "@opencode/core/database/database"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
-import { llmClient } from "@opencode/core/effect/app-node-platform"
+import { aiClient } from "@opencode/core/effect/app-node-platform"
 import { makeLocationNode } from "@opencode/util/effect/app-node"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { Bus } from "@opencode/core/bus"
@@ -23,6 +15,7 @@ import { Flag } from "@opencode/core/flag"
 import { Job } from "@opencode/core/job"
 import { SessionCompaction } from "@opencode/core/session/compaction"
 import { SessionCompactionBackground } from "@opencode/core/session/compaction-background"
+import { CodeModeAgents } from "@opencode/core/codemode/agents"
 import { SessionCompactionSubagents } from "@opencode/core/session/compaction-subagents"
 import { SessionContext } from "@opencode/core/session/context"
 import { MessageDecodeError } from "@opencode/core/session/error"
@@ -59,6 +52,7 @@ import { DateTime, Deferred, Effect, Fiber, Layer, Schema, Stream, Tracer } from
 import { TestClock } from "effect/testing"
 import { asc, eq, inArray, sql } from "drizzle-orm"
 import { testEffect } from "./lib/effect"
+import { languageModel } from "../../ai/test/lib/model"
 
 let requests: LLMRequest[] = []
 /** Runs before a request's response streams; tests hold it back to keep a background summary in flight. */
@@ -107,11 +101,8 @@ const conservativeInput = (request: LLMRequest) =>
 /** The prompt in measured units for dense text: the character estimate at its measured density. */
 const denseInput = (request: LLMRequest) => Math.ceil(characterInput(request) * DENSE_TEXT_DENSITY)
 
-const model = LanguageModel.make({
-  id: "summary-model",
-  provider: "test",
-  route: OpenAIChat.route,
-})
+const openAIChat = { baseURL: "https://api.openai.com/v1", metadataKey: "openai" }
+const model = languageModel({ id: "summary-model", provider: "test", api: ChatCompletions.with(openAIChat) })
 const cost = [
   {
     input: Money.USDPerMillionTokens.make(1),
@@ -122,7 +113,7 @@ const cost = [
     },
   },
 ]
-const client = Layer.mock(LLMClient.Service)({
+const client = TestAI.layer({
   stream: (request: LLMRequest) => {
     requests.push(request)
     if (slot !== undefined) {
@@ -131,17 +122,12 @@ const client = Layer.mock(LLMClient.Service)({
       // A prompt past the window is rejected before any token is generated; one that fits, with too little room
       // left, is generated up to the window and ends `length`.
       if (input > slot) {
-        return Stream.fail(
-          new AIError({
-            reason: new InvalidRequestError({ message: "prompt too long", classification: "context-overflow" }),
-          }),
-        )
+        return Stream.fail(new AIError({ reason: new AIError.ContextOverflow({ message: "prompt too long" }) }))
       }
       if (input + maxTokens > slot) {
         return Stream.make(
-          LLMEvent.stepFinish({
-            index: 0,
-            reason: { normalized: "length" },
+          StreamEvent.finish({
+            reason: "length",
             usage: {
               inputTokens: input,
               outputTokens: Math.max(0, slot - input),
@@ -151,22 +137,20 @@ const client = Layer.mock(LLMClient.Service)({
               reasoningTokens: 0,
             },
           }),
-          LLMEvent.finish({ reason: { normalized: "length" } }),
         )
       }
     }
     if (reject?.(request)) {
       return Stream.fail(
         new AIError({
-          reason: new InvalidRequestError({ message: "prompt too long", classification: "context-overflow" }),
+          reason: new AIError.ContextOverflow({ message: "prompt too long" }),
         }),
       )
     }
     if (exhaust !== undefined) {
       return Stream.make(
-        LLMEvent.stepFinish({
-          index: 0,
-          reason: { normalized: "length" },
+        StreamEvent.finish({
+          reason: "length",
           usage: {
             inputTokens: conservativeInput(request),
             outputTokens: Math.min(exhaust, request.maxTokens ?? exhaust),
@@ -176,18 +160,16 @@ const client = Layer.mock(LLMClient.Service)({
             reasoningTokens: 0,
           },
         }),
-        LLMEvent.finish({ reason: { normalized: "length" } }),
       )
     }
-    if (noUsage) return Stream.make(LLMEvent.finish({ reason: { normalized: "length" } }))
+    if (noUsage) return Stream.make(StreamEvent.finish({ reason: "length" }))
     return Stream.fromEffect(beforeResponse).pipe(
       Stream.drain,
       Stream.concat(
         Stream.make(
-          LLMEvent.textDelta({ id: "summary", text: "## Objective\n- manual summary" }),
-          LLMEvent.stepFinish({
-            index: 0,
-            reason: { normalized: "stop" },
+          StreamEvent.textDelta({ id: "summary", text: "## Objective\n- manual summary" }),
+          StreamEvent.finish({
+            reason: "stop",
             usage: {
               inputTokens: 15,
               outputTokens: 6,
@@ -196,9 +178,6 @@ const client = Layer.mock(LLMClient.Service)({
               cacheWriteInputTokens: 2,
               reasoningTokens: 2,
             },
-          }),
-          LLMEvent.finish({
-            reason: { normalized: "stop" },
           }),
         ),
       ),
@@ -212,11 +191,11 @@ const resolved = SessionRunnerModel.resolved(model, {
   limit: { context: 200_000, output: 32_000 },
 })
 const wideModel = SessionRunnerModel.resolved(
-  LanguageModel.make({ id: "wide-model", provider: "wide", route: OpenAIChat.route }),
+  languageModel({ id: "wide-model", provider: "wide", api: ChatCompletions.with(openAIChat) }),
   { capabilities: resolved.capabilities, cost, limit: { context: 1_000_000, output: 32_000 } },
 )
 const narrowOutputModel = SessionRunnerModel.resolved(
-  LanguageModel.make({ id: "narrow-output-model", provider: "wide", route: OpenAIChat.route }),
+  languageModel({ id: "narrow-output-model", provider: "wide", api: ChatCompletions.with(openAIChat) }),
   { capabilities: resolved.capabilities, cost, limit: { context: 1_000_000, output: 8_192 } },
 )
 const compactionModels = Layer.mock(SessionRunnerModel.Service)({
@@ -247,7 +226,7 @@ const replacements = [
   Location.node.replace(Location.boundNode({ directory: AbsolutePath.make("/project") })),
   SessionRunnerModel.node.replace(compactionModels),
 ]
-const layer = AppNodeBuilder.build(LayerNode.group(nodes), [...replacements, llmClient.replace(client)])
+const layer = AppNodeBuilder.build(LayerNode.group(nodes), [...replacements, aiClient.replace(client)])
 // Tests channels keep flags off; the subagent tests turn theirs on.
 const it = testEffect(layer)
 const flagged = testEffect(layer.pipe(Layer.provide(Layer.succeed(Flag.Overrides, "compaction_jobs"))))
@@ -409,7 +388,7 @@ it.effect("history from the latest completed compaction matches the full transcr
         0,
         all.findLastIndex((message) => message.type === "compaction" && message.status === "completed"),
       )
-      const history = yield* SessionHistory.load(db, id, resolved.ref)
+      const history = yield* SessionHistory.load(db, id, resolved)
       expect(toLLMMessages(history, resolved.ref)).toEqual(toLLMMessages(all.slice(start), resolved.ref))
     }
   }),
@@ -443,7 +422,7 @@ it.effect("history never decodes rows before the latest compaction or its kept t
     const store = yield* SessionStore.Service
     expect(yield* store.messages({ sessionID: id }).pipe(Effect.flip)).toBeInstanceOf(MessageDecodeError)
 
-    const history = yield* SessionHistory.load(db, id, resolved.ref)
+    const history = yield* SessionHistory.load(db, id, resolved)
     expect(toLLMMessages(history, resolved.ref)).toEqual(
       toLLMMessages(
         [{ ...compaction, metadata: { keepID: kept.id, recent: "[User]: Kept question" } }, tail],
@@ -643,6 +622,34 @@ it.effect("auto compaction estimates current content against the buffered prompt
       expect(SessionCompaction.estimateContext({ ...selected, messages: [user] })).toBe(fallback + 20)
     }
 
+    // On a model that takes them, audio and video count by their size, a video at least as much as an image.
+    const gemini = {
+      ...grown,
+      model: {
+        ...grown.model,
+        model: Google.google({ apiKey: "fixture" }).model("gemini-fixture"),
+        capabilities: { ...grown.model.capabilities, input: ["text", "video", "audio"] },
+      },
+    }
+    for (const [video, audio, tokens] of [
+      [100_000, 0, 1_500],
+      [3_000_000, 0, 6_000],
+      [0, 650_000, 1_000],
+      [3_000_000, 650_000, 7_000],
+    ] as const) {
+      const clip = Schema.decodeUnknownSync(SessionMessage.User)({
+        id: SessionMessage.ID.create(),
+        type: "user",
+        text: "",
+        files: [
+          ...(video ? [{ mime: "video/mp4", data: "a".repeat(video), source: { type: "inline" } }] : []),
+          ...(audio ? [{ mime: "audio/mpeg", data: "a".repeat(audio), source: { type: "inline" } }] : []),
+        ],
+        time: { created: 0 },
+      })
+      expect(SessionCompaction.estimateContext({ ...gemini, messages: [clip] })).toBe(tokens + 20)
+    }
+
     const checkpoint = Schema.decodeUnknownSync(SessionMessage.CompactionCompleted)({
       id: SessionMessage.ID.create(),
       type: "compaction",
@@ -827,8 +834,8 @@ it.effect("manual compaction summarizes short context instead of no-op", () =>
     ])
 
     expect(requests).toHaveLength(1)
-    expect(requests[0]?.promptCacheKey).toBe(parentID)
-    expect(requests[0]?.headers).toEqual({
+    expect(requests[0]?.affinity).toBe(parentID)
+    expect(requests[0]?.http?.headers).toEqual({
       "x-opencode-session-id": session.id,
       "x-opencode-parent-session-id": parentID,
       "x-session-affinity": parentID,
@@ -1618,6 +1625,84 @@ it.effect("compaction hooks can supply the summary instead of the model", () =>
   }),
 )
 
+// The compaction agent's model never sees a window a hook supplies, so the window must replay on the session's model.
+testEffect(
+  AppNodeBuilder.build(
+    LayerNode.group([
+      Database.node,
+      Bus.node,
+      Job.node,
+      SessionProjector.node,
+      SessionStore.node,
+      SessionCompaction.node,
+      SessionModelRequest.node,
+      PluginHooks.node,
+      Agent.node,
+    ]),
+    [
+      Bus.node.replace(Bus.configured({ persist: true })),
+      aiClient.replace(client),
+      Location.node.replace(Location.boundNode({ directory: AbsolutePath.make("/project") })),
+      SessionRunnerModel.node.replace(
+        Layer.succeed(
+          SessionRunnerModel.Service,
+          SessionRunnerModel.Service.of({
+            select: (session) => Effect.fail(new SessionRunnerModel.ModelNotSelectedError({ sessionID: session.id })),
+            resolve: () =>
+              Effect.succeed(
+                SessionRunnerModel.resolved(
+                  languageModel({
+                    id: "compaction-model",
+                    provider: "test",
+                    api: ChatCompletions.with({ baseURL: "https://api.openai.com/v1", metadataKey: "openai" }),
+                  }),
+                  {
+                    capabilities: { tools: true, input: ["text"], output: ["text"] },
+                    cost: [],
+                    limit: { context: 200_000, output: 32_000 },
+                  },
+                ),
+              ),
+          }),
+        ),
+      ),
+    ],
+  ),
+).effect("a window supplied by a compaction hook replays on the session's model", () =>
+  Effect.gen(function* () {
+    requests = []
+    const db = (yield* Database.Service).db
+    const hooks = yield* PluginHooks.Service
+    yield* Agent.Service.use((agents) =>
+      agents.transform((editor) => {
+        editor.update(Agent.ID.make("compaction"), (agent) => {
+          agent.model = { providerID: Provider.ID.make("test"), id: Model.ID.make("compaction-model") }
+        })
+      }),
+    )
+    const sessionID = Session.ID.make("ses_hooked_window")
+    const session = yield* insertSession(sessionID)
+    yield* hooks.register("session", "compaction", (event) =>
+      Effect.sync(() => {
+        event.result = {
+          summary: "hooked summary",
+          native: { messages: [{ role: "user", content: [{ type: "text", text: "hooked window" }] }] },
+        }
+      }),
+    )
+
+    const messages = [textUser("old conversation")]
+    yield* storeMessages(sessionID, messages)
+    expect(yield* compactManually(session, messages)).toEqual({ status: "completed" })
+
+    expect(requests).toEqual([])
+    const history = yield* SessionHistory.load(db, sessionID, resolved)
+    const sent = JSON.stringify(toLLMMessages(history, resolved.ref))
+    expect(sent).toContain("hooked window")
+    expect(sent).not.toContain("old conversation")
+  }),
+)
+
 it.effect("native compaction fails without a model call on a route that cannot compact", () =>
   Effect.gen(function* () {
     requests = []
@@ -1641,7 +1726,7 @@ it.effect("native compaction fails without a model call on a route that cannot c
       status: "failed",
       error: {
         type: "provider.unsupported-operation",
-        message: "Native compaction is not supported for test/openai-chat",
+        message: "Native compaction is not supported for test/chat-completions",
       },
     })
     expect(requests).toHaveLength(0)
@@ -1670,7 +1755,7 @@ it.effect("forked session compaction reuses the fork root prompt cache key", () 
     })
 
     expect(requests).toHaveLength(1)
-    expect(requests[0]?.promptCacheKey).toBe(rootID)
+    expect(requests[0]?.affinity).toBe(rootID)
   }),
 )
 
@@ -1687,7 +1772,7 @@ const measured = (text: string, input: number, created = 0) =>
 
 const switchTarget = { ...resolved, limit: { context: 16_000, output: 1_000 } }
 const priorModel = (id: string, context: number) =>
-  SessionRunnerModel.resolved(LanguageModel.make({ id, provider: "test", route: OpenAIChat.route }), {
+  SessionRunnerModel.resolved(languageModel({ id, provider: "test", api: ChatCompletions.with(openAIChat) }), {
     capabilities: resolved.capabilities,
     cost,
     limit: { context, output: 1_000 },
@@ -1721,6 +1806,7 @@ const switchContext = makeLocationNode({
           ),
         resolveModel: () => Effect.succeed(switchTarget),
         selectTitle: () => Effect.undefined,
+        attachmentPaths: () => Effect.undefined,
         request,
       })
     }),
@@ -1730,8 +1816,8 @@ const switchContext = makeLocationNode({
 
 const switchLayer = AppNodeBuilder.build(LayerNode.group([...nodes, SessionRunnerLLM.node]), [
   ...replacements,
-  llmClient.replace(
-    Layer.mock(LLMClient.Service, {
+  aiClient.replace(
+    TestAI.layer({
       stream: (request) => {
         requests.push(request)
         return Stream.fromIterable(TestLLM.text("## Objective\n- summary", "switch-text"))
@@ -2786,6 +2872,27 @@ flagged.effect("compaction lists an automation run's child only while the parent
     expect(yield* subagentsOf(parent.id)).toMatchObject([
       { id: "ses_aut_continued_1", status: "running" },
       { id: "ses_sub_real", status: "idle" },
+    ])
+  }),
+)
+
+flagged.effect("compaction lists a Code Mode agent() child only while the parent continues it as a subagent", () =>
+  Effect.gen(function* () {
+    const parent = yield* insertSession(Session.ID.make("ses_subagents_codemode"))
+    yield* child(parent.id, "ses_sub_real_cm", 1)
+    const marker = (id: string) => ({ [CodeModeAgents.METADATA_KEY]: { childID: id, structured: false } })
+    yield* Effect.forEach(Array.from({ length: SessionCompactionSubagents.MAX_IDLE }), (_, index) => {
+      const id = `ses_cm_idle_${index}`
+      return child(parent.id, id, 10 + index, { metadata: marker(id) })
+    })
+    yield* child(parent.id, "ses_cm_continued_1", 100, { metadata: marker("ses_cm_continued_1") })
+    yield* runningSubagent(parent.id, Session.ID.make("ses_cm_continued_1"))
+    const messages = [textUser("Question")]
+    yield* storeMessages(parent.id, messages)
+    expect(yield* compactManually(parent, messages)).toEqual({ status: "completed" })
+    expect(yield* subagentsOf(parent.id)).toMatchObject([
+      { id: "ses_cm_continued_1", status: "running" },
+      { id: "ses_sub_real_cm", status: "idle" },
     ])
   }),
 )
