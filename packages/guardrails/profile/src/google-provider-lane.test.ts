@@ -61,8 +61,13 @@ describe("google (Gemini API)", () => {
       expect(policy.provider.google?.whitelist.length).toBeGreaterThan(0)
     })
 
-    test(`${name}: every Gemini 4 model the catalog offers is admitted`, async () => {
-      const gemini4 = (await offered).models.map((model) => model.id).filter((id) => id.startsWith("gemini-4"))
+    // Chat models only: the catalog now also offers `realtime` models (gemini-4-live, 2026-12), a modality the request
+    // and media gates have not been assessed for, so sync-model-whitelist.py (TOOL_TYPES) leaves them out on purpose.
+    test(`${name}: every Gemini 4 chat model the catalog offers is admitted`, async () => {
+      const gemini4 = (await offered).models
+        .filter((model) => model.type === "chat")
+        .map((model) => model.id)
+        .filter((id) => id.startsWith("gemini-4"))
       expect(gemini4.length).toBeGreaterThan(0)
       expect(gemini4.filter((id) => !policy.provider.google?.whitelist.includes(id))).toEqual([])
     })
