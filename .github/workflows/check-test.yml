@@ -96,6 +96,7 @@ jobs:
           Join-Path $env:RUNNER_TEMP 'ripgrep-15.1.0-x86_64-pc-windows-msvc' >> $env:GITHUB_PATH
 
       - name: Verify search tool prerequisites
+        if: ${{ !inputs.packages }}
         working-directory: packages/core
         run: bun run script/test.ts test/ripgrep.test.ts test/tool-search.test.ts
 

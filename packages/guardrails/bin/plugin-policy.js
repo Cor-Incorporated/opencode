@@ -101,7 +101,14 @@ export function trustedTargets(env, givenDirs) {
 /** Upstream's platform system config directory (config/discovery.ts `systemDirectory`), an administrator's to write. */
 export function systemDirectory(env, platform = process.platform) {
   if (platform === "darwin") return "/Library/Application Support/opencode"
-  if (platform === "win32") return path.join(env.ProgramData || "C:\\ProgramData", "opencode")
+  // Upstream takes ProgramData on the drive Windows runs from, never `%ProgramData%` (2026-12): it reads Windows' own
+  // directory from the kernel. Node cannot call GetSystemWindowsDirectoryW, so the drive comes from `%SystemRoot%`,
+  // which Windows sets for every process. Only a launcher whose `%SystemRoot%` was rewritten differs from core, and then
+  // core's system plugins are simply not allowed (closed), while `%ProgramData%` no longer moves the directory at all.
+  if (platform === "win32") {
+    const windows = env.SystemRoot || env.windir || "C:\\Windows"
+    return path.win32.join(path.win32.parse(windows).root, "ProgramData", "opencode")
+  }
   return "/etc/opencode"
 }
 

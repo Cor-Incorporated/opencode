@@ -963,6 +963,9 @@ describe("F5 relative paths are judged at ctx.location.directory, not at the ser
     expect(src("file-access.ts")).toContain("yield* place(input.path, input.base, enabled, workingDirectory)")
     expect(src("file-access.ts")).toContain("const from = base ?? workingDirectory")
     // A typed environment path (only with `machines`, which both profiles keep off) starts at the Location's directory.
+    expect(src("file-access.ts")).toContain('const enabled = yield* flags.enabled("machines")')
+    expect(src("file-access.ts")).toContain("const crossEnvironment = enabled && isServerLocation")
+    expect(src("file-access.ts")).toContain("!base && crossEnvironment")
     expect(src("file-access.ts")).toContain("const origin = sameEnvironment && parsed ? location.directory : from.absolute")
     expect(src("file-access.ts")).toContain("absolute: AbsolutePath.make(resolvePath(origin, written)),")
     expect(src("tool/plugin/read.ts")).toContain("access.authorizeRead(input.path, context)")
