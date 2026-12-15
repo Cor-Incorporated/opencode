@@ -23,7 +23,7 @@
  * prove the actual order without ever touching the real opencode binary or
  * network (OPENCODE_DISABLE_MODELS_FETCH=1, stub never fetches).
  */
-import { describe, expect, test } from "bun:test"
+import { beforeAll, describe, expect, test } from "bun:test"
 import { spawnSync } from "node:child_process"
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
@@ -51,6 +51,32 @@ function withTmpDir<T>(prefix: string, fn: (dir: string) => T): T {
 // the production ACL probe. The first test's two starts took 3.2-6.0 s on the windows runner and exceeded bun's 5 s
 // default in 5 of 17 runs (dev 98256dbc89, run 41999813160); the next test took up to 3.4 s. Elsewhere: milliseconds.
 const POWERSHELL_TIMEOUT = 30_000
+const WINDOWS_POWERSHELL = path.join(
+  process.env.SystemRoot || "C:\\Windows",
+  "System32",
+  "WindowsPowerShell",
+  "v1.0",
+  "powershell.exe",
+)
+
+// On a fresh windows runner the first starts of Windows PowerShell took 20 s and more: (d)'s helper was killed at its
+// 20 s limit and (e) took 20.2 s, then each test took about 1 s (run 49433268139, attempt 3). Start it once here, to
+// completion and with the same kind of ACL command the tests run, outside every test's budget. A failed warm-up is
+// only reported: the tests below still judge PowerShell themselves.
+beforeAll(() => {
+  if (process.platform !== "win32") return
+  const started = performance.now()
+  const result = spawnSync(
+    WINDOWS_POWERSHELL,
+    ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", "Get-Acl -LiteralPath $env:SystemRoot | Out-Null"],
+    { timeout: 120_000, windowsHide: true, shell: false, stdio: "ignore" },
+  )
+  if (result.status === 0) return
+  const elapsed = Math.round(performance.now() - started)
+  process.stderr.write(
+    `Windows PowerShell warm-up: status ${result.status}, signal ${result.signal}, error ${result.error?.message}, ${elapsed} ms\n`,
+  )
+}, 130_000)
 
 // Windows chmod does not set a private DACL: create the actual ACL used by the production probe.
 function keyPermissions(filePath: string, mode: number) {
@@ -68,23 +94,19 @@ if ($env:OPENCODE_COR_LOCAL_TEST_PUBLIC -eq '1') {
 }
 Set-Acl -LiteralPath $env:OPENCODE_COR_LOCAL_TEST_PATH -AclObject $acl
 `
-  const result = spawnSync(
-    path.join(process.env.SystemRoot || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
-    ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script],
-    {
-      env: {
-        ...process.env,
-        OPENCODE_COR_LOCAL_TEST_PATH: filePath,
-        OPENCODE_COR_LOCAL_TEST_PUBLIC: mode === 0o600 ? "0" : "1",
-      },
-      encoding: "utf8",
-      // a cold start can take seconds; the test's POWERSHELL_TIMEOUT is the budget (helper 20 s + probe 5 s + node)
-      timeout: 20_000,
-      windowsHide: true,
-      shell: false,
-      stdio: ["ignore", "pipe", "pipe"],
+  const result = spawnSync(WINDOWS_POWERSHELL, ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], {
+    env: {
+      ...process.env,
+      OPENCODE_COR_LOCAL_TEST_PATH: filePath,
+      OPENCODE_COR_LOCAL_TEST_PUBLIC: mode === 0o600 ? "0" : "1",
     },
-  )
+    encoding: "utf8",
+    // a cold start can take seconds; the test's POWERSHELL_TIMEOUT is the budget (helper 20 s + probe 5 s + node)
+    timeout: 20_000,
+    windowsHide: true,
+    shell: false,
+    stdio: ["ignore", "pipe", "pipe"],
+  })
   expect(result.status, `${result.signal ?? ""} ${result.stderr}`).toBe(0)
 }
 

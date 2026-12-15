@@ -76,12 +76,25 @@ jobs:
 
       # Core tests intentionally reject implicit HTTP calls. Clean hosted images need the runtime's rg dependency
       # on PATH before the isolated test HOME is created, so RipgrepBinary selects it instead of downloading it.
+      # The verified archive is cached, and a download is retried: on 2026-12-01 GitHub's release download answered
+      # `618 jwt:expired` and failed five Windows runs. A restored archive that fails the checksum is downloaded again,
+      # and the checksum is checked once more before the archive is used, whichever way it arrived.
+      - name: Restore ripgrep archive
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ runner.temp }}/ripgrep-archive
+          key: ripgrep-15.1.0-${{ runner.os }}
+
       - name: Prepare ripgrep (Linux)
         if: runner.os == 'Linux'
         run: |
-          archive="$RUNNER_TEMP/ripgrep.tar.gz"
-          curl -fsSL --proto '=https' https://github.com/BurntSushi/ripgrep/releases/download/15.1.0/ripgrep-15.1.0-x86_64-unknown-linux-musl.tar.gz -o "$archive"
-          printf '%s  %s\n' 1c9297be4a084eea7ecaedf93eb03d058d6faae29bbc57ecdaf5063921491599 "$archive" | sha256sum -c -
+          checksum=1c9297be4a084eea7ecaedf93eb03d058d6faae29bbc57ecdaf5063921491599
+          archive="$RUNNER_TEMP/ripgrep-archive/ripgrep.tar.gz"
+          mkdir -p "$RUNNER_TEMP/ripgrep-archive"
+          if ! printf '%s  %s\n' "$checksum" "$archive" | sha256sum -c --status - 2>/dev/null; then
+            curl -fsSL --proto '=https' --retry 5 --retry-all-errors --retry-delay 5 https://github.com/BurntSushi/ripgrep/releases/download/15.1.0/ripgrep-15.1.0-x86_64-unknown-linux-musl.tar.gz -o "$archive"
+          fi
+          printf '%s  %s\n' "$checksum" "$archive" | sha256sum -c -
           tar -xzf "$archive" -C "$RUNNER_TEMP"
           echo "$RUNNER_TEMP/ripgrep-15.1.0-x86_64-unknown-linux-musl" >> "$GITHUB_PATH"
 
@@ -89,11 +102,51 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $archive = Join-Path $env:RUNNER_TEMP 'ripgrep.zip'
-          Invoke-WebRequest 'https://github.com/BurntSushi/ripgrep/releases/download/15.1.0/ripgrep-15.1.0-x86_64-pc-windows-msvc.zip' -OutFile $archive
-          if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne '124510b94b6baa3380d051fdf4650eaa80a302c876d611e9dba0b2e18d87493a') { throw 'ripgrep checksum mismatch' }
+          $checksum = '124510b94b6baa3380d051fdf4650eaa80a302c876d611e9dba0b2e18d87493a'
+          $directory = Join-Path $env:RUNNER_TEMP 'ripgrep-archive'
+          $archive = Join-Path $directory 'ripgrep.zip'
+          New-Item -ItemType Directory -Force -Path $directory | Out-Null
+          $restored = (Test-Path -LiteralPath $archive) -and ((Get-FileHash $archive -Algorithm SHA256).Hash -eq $checksum)
+          if (-not $restored) {
+            foreach ($attempt in 1..5) {
+              try {
+                Invoke-WebRequest 'https://github.com/BurntSushi/ripgrep/releases/download/15.1.0/ripgrep-15.1.0-x86_64-pc-windows-msvc.zip' -OutFile $archive
+                break
+              } catch {
+                if ($attempt -eq 5) { throw }
+                Write-Warning "ripgrep download attempt $attempt failed: $_"
+                Start-Sleep -Seconds (5 * $attempt)
+              }
+            }
+          }
+          if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne $checksum) { throw 'ripgrep checksum mismatch' }
           Expand-Archive $archive -DestinationPath $env:RUNNER_TEMP
           Join-Path $env:RUNNER_TEMP 'ripgrep-15.1.0-x86_64-pc-windows-msvc' >> $env:GITHUB_PATH
+
+      # On a fresh windows runner the first starts of Windows PowerShell took 20 s and more. The guardrails key-file
+      # checks start it under a 20 s budget: one start was killed at that budget and the next took 20.2 s (run
+      # 49433268139, attempt 3). Start it here, to completion, with the same kind of ACL command, and log each start's
+      # time. Core's shells start pwsh, which the ripgrep step above has already started once. The warm-up never fails
+      # the job: a start that fails or hangs is only logged, and the suites still judge PowerShell themselves.
+      - name: Warm up Windows PowerShell
+        if: runner.os == 'Windows' && github.repository != 'anomalyco/opencode'
+        continue-on-error: true
+        timeout-minutes: 5
+        shell: pwsh
+        run: |
+          "PSModuleAnalysisCachePath=$env:PSModuleAnalysisCachePath"
+          $powershell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+          foreach ($start in 1..3) {
+            try {
+              $time = Measure-Command {
+                & $powershell -NoLogo -NoProfile -NonInteractive -Command 'Get-Acl -LiteralPath $env:SystemRoot | Out-Null'
+              }
+              "Windows PowerShell start {0}: {1:N0} ms, exit {2}" -f $start, $time.TotalMilliseconds, $LASTEXITCODE
+            } catch {
+              Write-Warning "Windows PowerShell start $start failed: $_"
+            }
+          }
+          exit 0
 
       - name: Verify search tool prerequisites
         if: ${{ !inputs.packages }}

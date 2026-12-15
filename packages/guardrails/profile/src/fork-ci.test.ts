@@ -22,6 +22,8 @@ type Job = {
     with?: Record<string, string | number>
     env?: Record<string, string>
     "timeout-minutes"?: number | string
+    "continue-on-error"?: boolean | string
+    shell?: string
   }[]
 }
 
@@ -50,7 +52,16 @@ function evaluate(
   if (!value.includes("${{") && !value.includes("github.")) return value
   const expression = value.replace(/^\$\{\{\s*|\s*\}\}$/g, "")
   const runner = { os: name === "windows" ? "Windows" : name === "macos" ? "macOS" : "Linux" }
-  return new Function("github", "matrix", "steps", "inputs", "fromJSON", "cancelled", "runner", `return (${expression})`)(
+  return new Function(
+    "github",
+    "matrix",
+    "steps",
+    "inputs",
+    "fromJSON",
+    "cancelled",
+    "runner",
+    `return (${expression})`,
+  )(
     {
       repository,
       event_name: event,
@@ -85,7 +96,9 @@ function triggers(config: Workflow, event: "pull_request" | "push") {
 // Expand the matrix the way GitHub does for these workflows: every axis value, plus explicit include rows.
 function matrixRows(matrix: unknown, repository: string, event: string): Record<string, unknown>[] {
   if (!matrix || typeof matrix !== "object" || Array.isArray(matrix)) return [{}]
-  const entries = Object.entries(matrix as Record<string, unknown>).filter(([key]) => key !== "include" && key !== "exclude")
+  const entries = Object.entries(matrix as Record<string, unknown>).filter(
+    ([key]) => key !== "include" && key !== "exclude",
+  )
   const rows = entries.reduce<Record<string, unknown>[]>(
     (rows, [key, value]) =>
       rows.flatMap((row) =>
@@ -111,6 +124,25 @@ function matrixRows(matrix: unknown, repository: string, event: string): Record<
     }
   }
   return rows
+}
+
+// A switch for the fork's Windows rows only: `on` there, `off` for the fork's Linux and every upstream row, on pushes
+// and pull requests alike. Returns the rows that disagree, each with both values.
+function forkWindowsOnly(value: unknown, on: unknown = true, off: unknown = false) {
+  const rows = [fork, upstream].flatMap((repository) =>
+    ["windows", "linux"].flatMap((os) => ["push", "pull_request"].map((event) => ({ repository, os, event }))),
+  )
+  return rows
+    .map((row) => ({
+      ...row,
+      expected: row.repository === fork && row.os === "windows" ? on : off,
+      actual: evaluate(value, row.repository, row.os, row.event),
+    }))
+    .filter(({ expected, actual }) => actual !== expected)
+    .map(
+      ({ repository, os, event, expected, actual }) =>
+        `${repository} / ${os} / ${event}: expected ${expected}, got ${actual}`,
+    )
 }
 
 function runsInFork(job: Job, event: string, matrix: Record<string, unknown>) {
@@ -151,6 +183,75 @@ describe("fork CI runner eligibility", () => {
     const verify = steps.find((step) => step.name === "Verify search tool prerequisites")
     expect(verify?.run).toContain("script/test.ts test/ripgrep.test.ts test/tool-search.test.ts")
     expect(steps.indexOf(verify!)).toBeLessThan(steps.findIndex((step) => step.name === "Run unit tests"))
+  })
+  // GitHub's release download answered `618 jwt:expired` and failed five Windows runs on 2026-12-01.
+  test("the ripgrep archive is cached under its version, downloads are retried, and the checksum guards every use", () => {
+    const steps = workflow("check-test.yml", "test.yml").jobs.unit.steps ?? []
+    const cache = steps.find((step) => step.name === "Restore ripgrep archive")
+    expect(cache?.uses).toStartWith("actions/cache@")
+    expect(String(cache?.with?.["path"])).toBe("${{ runner.temp }}/ripgrep-archive")
+    const installs = ["Linux", "Windows"].map((os) => steps.find((step) => step.name === `Prepare ripgrep (${os})`))
+    const versions = installs.map((step) => step?.run?.match(/ripgrep\/releases\/download\/([^/]+)\//)?.[1])
+    // A version bump must change the cache key too, or every restored archive of the old version is downloaded again.
+    expect(versions[1]).toBe(versions[0])
+    expect(String(cache?.with?.["key"])).toBe(`ripgrep-${versions[0]}-\${{ runner.os }}`)
+    for (const install of installs) {
+      expect(steps.indexOf(cache!)).toBeLessThan(steps.indexOf(install!))
+      expect(install?.run).toContain("ripgrep-archive")
+    }
+    // A restored archive that fails the checksum is downloaded again, and nothing is unpacked before the final check.
+    // Each check is matched as a whole command line, so commenting one out fails here.
+    const linux = (installs[0]?.run ?? "").split("\n")
+    expect(linux).toContainEqual(expect.stringMatching(/^checksum=[a-f0-9]{64}$/))
+    expect(linux).toContain(
+      String.raw`if ! printf '%s  %s\n' "$checksum" "$archive" | sha256sum -c --status - 2>/dev/null; then`,
+    )
+    const linuxCheck = linux.indexOf(String.raw`printf '%s  %s\n' "$checksum" "$archive" | sha256sum -c -`)
+    expect(linuxCheck).toBeGreaterThan(-1)
+    expect(linuxCheck).toBeLessThan(linux.findIndex((line) => line.startsWith("tar -xzf")))
+    // The downloads are command lines too, each with its retry.
+    expect(linux.map((line) => line.trim())).toContainEqual(
+      expect.stringMatching(
+        /^curl -fsSL --proto '=https' --retry 5 --retry-all-errors --retry-delay 5 https:\/\/\S+ -o "\$archive"$/,
+      ),
+    )
+    expect(installs[1]?.shell).toBe("pwsh")
+    const windows = (installs[1]?.run ?? "").split("\n")
+    expect(windows.map((line) => line.trim())).toContainEqual(
+      expect.stringMatching(/^Invoke-WebRequest 'https:\/\/\S+' -OutFile \$archive$/),
+    )
+    expect(windows).toContainEqual(expect.stringMatching(/^\$checksum = '[a-f0-9]{64}'$/))
+    expect(windows).toContain(
+      "$restored = (Test-Path -LiteralPath $archive) -and ((Get-FileHash $archive -Algorithm SHA256).Hash -eq $checksum)",
+    )
+    expect(windows).toContain("if (-not $restored) {")
+    const windowsCheck = windows.indexOf(
+      "if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne $checksum) { throw 'ripgrep checksum mismatch' }",
+    )
+    expect(windowsCheck).toBeGreaterThan(-1)
+    expect(windowsCheck).toBeLessThan(windows.findIndex((line) => line.startsWith("Expand-Archive")))
+    expect(installs[1]?.run).toMatch(/foreach \(\$attempt in 1\.\.5\)/)
+    expect(installs[1]?.run).toMatch(/Invoke-WebRequest \S+ -OutFile \$archive\n\s+break\n/)
+    expect(installs[1]?.run).toContain("Start-Sleep -Seconds (5 * $attempt)")
+  })
+  test("the fork's Windows unit runners start Windows PowerShell three times, to completion, before the suites", () => {
+    const steps = workflow("check-test.yml", "test.yml").jobs.unit.steps ?? []
+    const warm = steps.find((step) => step.name === "Warm up Windows PowerShell")
+    const lines = (warm?.run ?? "").split("\n")
+    expect(lines).toContain(
+      String.raw`$powershell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'`,
+    )
+    expect(lines).toContain("foreach ($start in 1..3) {")
+    expect(lines.map((line) => line.trim())).toContain(
+      "& $powershell -NoLogo -NoProfile -NonInteractive -Command 'Get-Acl -LiteralPath $env:SystemRoot | Out-Null'",
+    )
+    expect(warm?.shell).toBe("pwsh")
+    // A warm-up that fails or hangs never fails the job; the suites still judge PowerShell.
+    expect(warm?.["continue-on-error"]).toBe(true)
+    expect(warm?.["timeout-minutes"]).toBe(5)
+    expect(lines.filter((line) => line.trim()).at(-1)).toBe("exit 0")
+    expect(forkWindowsOnly(warm?.if)).toEqual([])
+    expect(steps.indexOf(warm!)).toBeLessThan(steps.findIndex((step) => step.name === "Run unit tests"))
   })
   test("guardrails installs the frozen workspace before importing the native normalizer", () => {
     const steps = workflow("guardrails.yml").jobs.test.steps ?? []
@@ -197,7 +298,8 @@ describe("fork workflow runners", () => {
             if (!runsInFork(job, event, matrix)) continue
             const runner = evaluate(job["runs-on"], fork, "linux", event, "", undefined, matrix)
             for (const name of Array.isArray(runner) ? runner : [runner]) {
-              if (typeof name === "string" && name.startsWith("blacksmith")) violations.push(`${file} / ${id} / ${name}`)
+              if (typeof name === "string" && name.startsWith("blacksmith"))
+                violations.push(`${file} / ${id} / ${name}`)
             }
           }
         }
