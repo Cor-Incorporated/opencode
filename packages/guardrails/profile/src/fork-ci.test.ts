@@ -434,9 +434,11 @@ describe("retry-on-bun-crash.sh", () => {
 
   // A change to the wrapper alone must still run the suites it wraps and the tests that run it.
   test("a change to the wrapper alone runs every unit suite and the guardrails workflow", () => {
-    const turbo = readFileSync(path.join(root, "turbo.json"), "utf8")
-    const globals = turbo.match(/"globalDependencies":\s*\[([^\]]*)\]/)?.[1] ?? ""
-    expect(globals).toContain('".github/scripts/retry-on-bun-crash.sh"')
+    // Parsed as turbo reads it (JSONC), so an entry that is commented out does not count.
+    const turbo = Bun.JSONC.parse(readFileSync(path.join(root, "turbo.json"), "utf8")) as {
+      globalDependencies?: string[]
+    }
+    expect(turbo.globalDependencies).toContain(".github/scripts/retry-on-bun-crash.sh")
     const on = workflow("guardrails.yml").on as Record<string, { paths?: string[] }>
     expect([on.pull_request?.paths, on.push?.paths].map((paths) => paths?.includes(".github/scripts/**"))).toEqual([
       true,
@@ -559,7 +561,7 @@ describe("retry-on-bun-crash.sh", () => {
   const failedTests: [string, string][] = [
     ["a failed test", "(fail) a > b [1.00ms]"],
     ["a coloured failed test", `${esc}[31m(fail)${esc}[0m a > b [1.00ms]`],
-    ["a line that ends in (fail)", "a > b (fail)"],
+    ["a line that ends in the fail marker", "a > b (fail)"],
     ["a fail summary", " 0 pass\n 1 fail"],
     ["an error summary", " 3 pass\n 0 fail\n 1 error"],
   ]
@@ -597,6 +599,15 @@ describe("retry-on-bun-crash.sh", () => {
     ["no summary", [panic, task("core", 3)]],
     ["no failed task", [panic, summary("@opencode/core#test")]],
     ["a second crash", [panic, panic, task("core", 3), summary("@opencode/core#test")]],
+    [
+      "two crash messages on one line",
+      [`${panic.split("\n")[1]} ${panic.split("\n")[1]}`, task("core", 3), summary("@opencode/core#test")],
+    ],
+    // A task line with more after its result is not the line turbo prints.
+    [
+      "a task line that goes on after its result",
+      [panic, `${task("core", 3)} then more`, summary("@opencode/core#test")],
+    ],
   ]
   for (const [name, lines] of otherShapes) {
     behaviour(`a crash with ${name} is not retried`, () => {
@@ -638,5 +649,18 @@ describe("retry-on-bun-crash.sh", () => {
     const result = Bun.spawnSync([bash, script])
     expect(result.exitCode).toBe(2)
     expect(result.stderr.toString()).toContain("usage:")
+  })
+
+  // The wrapper reads the whole log, and bun prints every test title into it: a title carrying a marker would block
+  // the rerun of any run it passes in, as the title "a line that ends in (fail)" did.
+  test("no test title in this file carries a marker the wrapper reads", () => {
+    const source = readFileSync(import.meta.path, "utf8")
+    const titles = [
+      ...[...source.matchAll(/\b(?:test|behaviour)\(\s*(["`])((?:(?!\1)[^\\]|\\.)*)\1/g)].map((match) => match[2]),
+      ...failedTests.map(([name]) => name),
+      ...otherShapes.map(([name]) => name),
+    ]
+    expect(titles.length).toBeGreaterThan(30)
+    expect(titles.filter((title) => /\(fail\)|Bun has crashed/.test(title))).toEqual([])
   })
 })

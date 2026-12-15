@@ -12,7 +12,9 @@
 #   - no test failed or errored ("(fail)", or a " N fail" / " N error" summary with N > 0),
 #   - exactly one turbo task failed, a #test task that exited (3), and turbo's "Failed:" summary names it alone.
 # Left over: core runs its suites in shards and reports the first non-zero shard; a second shard that died without
-# printing a failure, beside a crashed one, is not told apart.
+# printing a failure, beside a crashed one, is not told apart. The checks read the whole log, so a test title that
+# contains "(fail)" or "Bun has crashed" blocks every rerun of a run it passes in (fork-ci.test.ts keeps its own
+# titles free of both).
 #
 # Usage: retry-on-bun-crash.sh <command> [args...]
 set -uo pipefail
@@ -48,6 +50,20 @@ count() {
   fi
 }
 
+# occurrences <fixed string>: sets `matches` to how often the string occurs in the cleaned output, two on one line
+# counting as two; a grep error ends the run.
+occurrences() {
+  local found
+  found="$(grep -oF "$1" "$clean")"
+  if [ "$?" -gt 1 ]; then
+    keep "the captured output could not be read"
+  fi
+  matches=0
+  if [ -n "$found" ]; then
+    matches="$(printf '%s\n' "$found" | wc -l | tr -d ' ')"
+  fi
+}
+
 if [ "${statuses[1]:-1}" -ne 0 ]; then
   keep "the output was not captured whole"
 fi
@@ -56,7 +72,7 @@ if ! sed "s/${esc}\[[0-9;]*m//g" "$log" > "$clean"; then
   keep "the captured output could not be read"
 fi
 
-count -F 'Bun has crashed'
+occurrences 'Bun has crashed'
 if [ "$matches" -eq 0 ]; then
   exit "$status"
 fi
