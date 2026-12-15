@@ -171,9 +171,6 @@ jobs:
         run: |
           # Each Bun process performs concurrent work on four-vCPU runners. The fork's Windows suites
           # include ACL subprocess checks, so run packages serially within their existing five-second budget.
-          # On the fork's Windows rows (BUN_CRASH_RETRY=1), retry-on-bun-crash.sh runs the suites once more only for a
-          # run shaped like the recorded Bun crashes: one crash, no failed test, one #test task and turbo exiting 3.
-          # Elsewhere it only runs the command.
           if [ -n "$PACKAGES" ]; then
             if [[ "$PACKAGES" == *$'\n'* ]]; then
               echo "::error::packages input must be a single line of space-separated package names" >&2
@@ -192,18 +189,17 @@ jobs:
               fi
               filters+=(--filter="$pkg")
             done
-            GITHUB_ACTIONS=false bash .github/scripts/retry-on-bun-crash.sh bun turbo test "${filters[@]}" --concurrency=3
+            GITHUB_ACTIONS=false bun turbo test "${filters[@]}" --concurrency=3
             exit 0
           fi
           if [ "$AFFECTED" = "true" ]; then
-            GITHUB_ACTIONS=false bash .github/scripts/retry-on-bun-crash.sh bun turbo test --affected --concurrency=${{ runner.os == 'Windows' && github.repository != 'anomalyco/opencode' && 1 || 3 }}
+            GITHUB_ACTIONS=false bun turbo test --affected --concurrency=${{ runner.os == 'Windows' && github.repository != 'anomalyco/opencode' && 1 || 3 }}
             exit 0
           fi
-          GITHUB_ACTIONS=false bash .github/scripts/retry-on-bun-crash.sh bun turbo test --concurrency=${{ runner.os == 'Windows' && github.repository != 'anomalyco/opencode' && 1 || 3 }}
+          GITHUB_ACTIONS=false bun turbo test --concurrency=${{ runner.os == 'Windows' && github.repository != 'anomalyco/opencode' && 1 || 3 }}
         env:
           OPENCODE_EXPERIMENTAL_DISABLE_FILEWATCHER: ${{ runner.os == 'Windows' && 'true' || 'false' }}
           PACKAGES: ${{ inputs.packages }}
-          BUN_CRASH_RETRY: ${{ runner.os == 'Windows' && github.repository != 'anomalyco/opencode' && '1' || '0' }}
 
       - name: Run model-based tests
         if: runner.os == 'Linux' && !inputs.packages
