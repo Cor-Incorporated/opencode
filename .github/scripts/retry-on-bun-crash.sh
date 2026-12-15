@@ -1,16 +1,18 @@
 #!/usr/bin/env bash
-# Runs a turbo test command, and runs it once more only when Bun itself crashed and no test failed.
+# Runs a turbo test command, and runs it once more only when Bun itself crashed and nothing else failed.
 #
-# Bun segfaults on the fork's Windows runners: 3 of 28 failed Windows unit attempts from 2026-11-30 to 2026-12-15
-# printed "oh no: Bun has crashed", had 0 failed tests, and their one failed turbo task exited (3), the code abort()
-# leaves on Windows. The 21 failed tasks of the other attempts all exited (1). A crash is not a verdict on the code,
-# so it gets one more run. Nothing else does: the command is run once more only when
+# In the 60 latest check-test runs before this script (2026-11-30 to 2026-12-15), unit (windows) failed in 28 of 57
+# attempts. 3 of them printed "oh no: Bun has crashed" once, had no failed test, had one failed turbo task that
+# exited (3), the code abort() leaves on Windows, and turbo itself exited 3. The other failed attempts' failed tasks,
+# 19 on Windows and 3 on Linux, all exited (1). A crash is not a verdict on the code, so it gets one more run; the
+# second run's exit status is the verdict. The command is run once more only when its first run has exactly that shape:
 #   - BUN_CRASH_RETRY is 1 (the workflow sets it on the fork's Windows rows only),
-#   - the whole output was captured,
-#   - the output says "Bun has crashed",
-#   - no test failed or errored ("(fail)", or a " N fail" / " N error" summary with N > 0), and
-#   - every failed turbo task exited (3).
-# The second run's exit status is the verdict.
+#   - the whole output was captured, and the command exited 3,
+#   - the output, colours removed, says "Bun has crashed" exactly once,
+#   - no test failed or errored ("(fail)", or a " N fail" / " N error" summary with N > 0),
+#   - exactly one turbo task failed, a #test task that exited (3), and turbo's "Failed:" summary names it alone.
+# Left over: core runs its suites in shards and reports the first non-zero shard; a second shard that died without
+# printing a failure, beside a crashed one, is not told apart.
 #
 # Usage: retry-on-bun-crash.sh <command> [args...]
 set -uo pipefail
@@ -38,14 +40,12 @@ keep() {
   exit "$status"
 }
 
-# found <grep args...>: 0 when the pattern is in the cleaned output, 1 when it is not; a grep error ends the run.
-found() {
-  grep -q "$@" "$clean"
-  local code=$?
-  if [ "$code" -gt 1 ]; then
+# count <grep args...>: sets `matches` to the number of matching lines of the cleaned output; a grep error ends the run.
+count() {
+  matches="$(grep -c "$@" "$clean")"
+  if [ "$?" -gt 1 ]; then
     keep "the captured output could not be read"
   fi
-  return "$code"
 }
 
 if [ "${statuses[1]:-1}" -ne 0 ]; then
@@ -55,15 +55,35 @@ esc=$'\033'
 if ! sed "s/${esc}\[[0-9;]*m//g" "$log" > "$clean"; then
   keep "the captured output could not be read"
 fi
-if ! found -F 'Bun has crashed'; then
+
+count -F 'Bun has crashed'
+if [ "$matches" -eq 0 ]; then
   exit "$status"
 fi
-if found -F '(fail)' || found -E '^[[:space:]]*[1-9][0-9]* (fail|error)s?[[:space:]]*$'; then
+if [ "$matches" -ne 1 ]; then
+  keep "Bun crashed $matches times"
+fi
+if [ "$status" -ne 3 ]; then
+  keep "Bun crashed, but the command exited $status, not 3"
+fi
+count -F '(fail)'
+failed=$matches
+count -E '^[[:space:]]*[1-9][0-9]* (fail|error)s?[[:space:]]*$'
+if [ "$failed" -ne 0 ] || [ "$matches" -ne 0 ]; then
   keep "Bun crashed, and a test failed"
 fi
-exits="$(grep -oE 'ERROR +[^ ]+#[^ :]+: command .* exited \([0-9]+\)' "$clean" | grep -oE '[0-9]+\)$' | tr -d ')' | sort -u)"
-if [ "$exits" != 3 ]; then
-  keep "Bun crashed, but the failed tasks exited (${exits//$'\n'/,})"
+
+tasks="$(grep -oE 'ERROR +[^ ]+: command .* exited \([0-9]+\)' "$clean")" || keep "no failed task could be read"
+task_re='^ERROR +([^ ]+#test): command .* exited \(3\)$'
+if [[ "$tasks" == *$'\n'* ]] || ! [[ "$tasks" =~ $task_re ]]; then
+  keep "Bun crashed, but the failed tasks are not one #test task that exited (3): ${tasks//$'\n'/; }"
 fi
-echo "::warning::Bun crashed with no failed test, and every failed task exited (3); running the tests once more" >&2
+task="${BASH_REMATCH[1]}"
+summary="$(grep -E '^[[:space:]]*Failed:' "$clean")" || keep "turbo's Failed: summary could not be read"
+summary_re='^[[:space:]]*Failed:[[:space:]]+([^[:space:]]+)[[:space:]]*$'
+if [[ "$summary" == *$'\n'* ]] || ! [[ "$summary" =~ $summary_re ]] || [ "${BASH_REMATCH[1]}" != "$task" ]; then
+  keep "Bun crashed in $task, but turbo's summary says: ${summary//$'\n'/; }"
+fi
+
+echo "::warning::Bun crashed in $task with no failed test; running the tests once more" >&2
 "$@"

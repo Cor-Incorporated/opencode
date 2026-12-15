@@ -171,8 +171,9 @@ jobs:
         run: |
           # Each Bun process performs concurrent work on four-vCPU runners. The fork's Windows suites
           # include ACL subprocess checks, so run packages serially within their existing five-second budget.
-          # On the fork's Windows rows (BUN_CRASH_RETRY=1), retry-on-bun-crash.sh runs the suites once more only when
-          # Bun crashed, no test failed, and every failed task exited (3). Elsewhere it only runs the command.
+          # On the fork's Windows rows (BUN_CRASH_RETRY=1), retry-on-bun-crash.sh runs the suites once more only for a
+          # run shaped like the recorded Bun crashes: one crash, no failed test, one #test task and turbo exiting 3.
+          # Elsewhere it only runs the command.
           if [ -n "$PACKAGES" ]; then
             if [[ "$PACKAGES" == *$'\n'* ]]; then
               echo "::error::packages input must be a single line of space-separated package names" >&2
