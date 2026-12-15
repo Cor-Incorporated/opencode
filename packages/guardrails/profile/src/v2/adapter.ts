@@ -435,7 +435,15 @@ export async function bridge(ctx: Ctx, hooks: V1Hooks, opts: { input: V1Input & 
         const selected = resource.slice(listed.length).replace(/^#/, "")
         const variant =
           selected && selected !== "default" ? (model.variants ?? []).find((item: any) => item.id === selected) : undefined
-        const provider = await Promise.resolve(ctx.provider?.get?.({ providerID: model.providerID })).catch(() => undefined)
+        // A provider whose settings cannot be read could carry a model name in them: refuse rather than judge without.
+        let provider: any
+        try {
+          provider = await ctx.provider?.get?.({ providerID: model.providerID })
+        } catch {
+          return {
+            reason: `${asked}, and the settings of provider ${model.providerID} could not be read, so provider policy cannot tell which model would run`,
+          }
+        }
         // The 2.x call answers `{ location, data }`.
         const providerSettings = (provider?.data ?? provider)?.settings
         // Settings merge variant over model over provider (model-resolver.ts `prepare`). The provider package then
