@@ -211,19 +211,10 @@ authoritative wording remains the payload-managed contract above.
 | `planner` | `/plan`, complex feature requests | Read-only planning agent. Produces phased plans with risk assessment without modifying code. |
 | `investigate` | `/investigate`, debugging tasks | Deep exploration subagent. Reads code, traces data flow, and identifies root causes without edits. |
 | `security` | `/review` (security scope), OWASP checks | Security-focused review subagent. Scans for OWASP Top 10 vulnerabilities, credential leaks, and injection risks. |
-| `code-reviewer` | `/code-review`, PR review pipeline | Read-only review agent. Analyzes diffs for quality, correctness, and style issues. |
+| `code-reviewer` | PR review pipeline | Read-only review agent. Analyzes diffs for quality, correctness, and style issues. |
 | `ship` | `/ship` command | Ship agent for merge execution. Verifies CI status and executes `gh pr merge`. Write-restricted except for merge commands. |
-| `terraform-engineer` | Infrastructure-as-code tasks | Terraform specialist for module design, state management, and multi-cloud provisioning. Write-capable with safe Terraform CLI commands only. |
-| `cloud-architect` | Architecture design, Well-Architected reviews | Read-only cloud architecture analyst for system design, scalability, and compliance. |
-| `deployment-engineer` | CI/CD pipeline, container deployments | Write-capable deployment specialist for zero-downtime releases with Docker and Kubernetes read commands. |
-| `api-designer` | API design, OpenAPI specs | API design specialist for REST, GraphQL, and OpenAPI specification creation. Write-capable with ask-mode curl. |
 | `python-pro` | Python development tasks | Python specialist for modern 3.10+ patterns, async services, and data pipelines. Write-capable with Python toolchain commands. |
-| `swift-expert` | Swift/iOS/macOS development | Swift specialist for SwiftUI, async/await concurrency, and protocol-oriented design. Write-capable with Swift and Xcode CLI commands. |
-| `websocket-engineer` | Real-time communication tasks | WebSocket and Socket.IO specialist for bidirectional protocols, scaling, and reconnection patterns. Write-capable with Node/Bun runtime. |
 | `backend-developer` | Server-side application tasks | Backend specialist for APIs, microservices, auth, caching, and message queues. Write-capable with ask-mode curl. |
-| `sql-pro` | SQL and database schema tasks | SQL specialist for query optimization, schema design, migrations, and cross-platform SQL. Write-capable with no direct DB execution. |
-| `architect` | System design, architecture decisions | Read-only architecture specialist for system design, scalability, and technical decision-making. |
-| `technical-writer` | Documentation, guides, content | Write-capable documentation specialist for README, API docs, ADRs, and tutorials. |
-| `doc-updater` | Codemap and doc maintenance | Write-capable specialist for keeping docs in sync with code changes and updating codemaps. |
-| `e2e-runner` | End-to-end testing, Playwright | Write-capable E2E testing specialist for Playwright test generation, artifact capture, and flaky test management. |
-| `build-error-resolver` | Build failures, type errors | Write-capable build fix specialist. Minimal surgical fixes to get builds green — no refactoring. |
+| `typescript-pro` | TypeScript development tasks | TypeScript specialist for type-safe APIs, generics, and build tooling. Write-capable with the TypeScript toolchain. |
+
+Retired on 2026-12-15 because no OpenCode session used them in the 90 days before (1.x and 2.x session data): the agents api-designer, architect, build-error-resolver, cloud-architect, database-administrator, database-optimizer, deployment-engineer, doc-updater, e2e-runner, golang-pro, incident-responder, mobile-developer, refactor-cleaner, security-engineer, security-reviewer, sql-pro, swift-expert, tdd-guide, technical-writer, terraform-engineer and websocket-engineer, and the commands /auto, /blog, /bugfix, /build-fix, /code-review, /e2e, /explain-project, /gemini, /learn, /plan-to-checklist, /refactor-clean, /tdd, /test-coverage, /test-report, /ui-skills, /update-codemaps and /update-docs. A project that needs one defines it in its own `.opencode/agents/` or `.opencode/commands/`. The model tiers in `src/guardrail-context.ts` still apply to an agent of those names.
