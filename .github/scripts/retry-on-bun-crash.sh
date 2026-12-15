@@ -73,9 +73,10 @@ if [ "$failed" -ne 0 ] || [ "$matches" -ne 0 ]; then
   keep "Bun crashed, and a test failed"
 fi
 
-tasks="$(grep -oE 'ERROR +[^ ]+: command .* exited \([0-9]+\)' "$clean")" || keep "no failed task could be read"
-task_re='^ERROR +([^ ]+#test): command .* exited \(3\)$'
-if [[ "$tasks" == *$'\n'* ]] || ! [[ "$tasks" =~ $task_re ]]; then
+# Whole lines. Two task results, on two lines or on one, are two "exited (": not one task.
+tasks="$(grep -E 'ERROR +[^ ]+: command .* exited \([0-9]+\)' "$clean")" || keep "no failed task could be read"
+task_re='^[[:space:]]*ERROR +([^ ]+#test): command .* exited \(3\)[[:space:]]*$'
+if [[ "$tasks" == *"exited ("*"exited ("* ]] || ! [[ "$tasks" =~ $task_re ]]; then
   keep "Bun crashed, but the failed tasks are not one #test task that exited (3): ${tasks//$'\n'/; }"
 fi
 task="${BASH_REMATCH[1]}"

@@ -11,6 +11,8 @@ on:
       # touches packages/core must run them too.
       - "packages/core/src/**"
       - ".github/workflows/**"
+      # fork-ci.test.ts runs the workflows' scripts (retry-on-bun-crash.sh) as well as reading the workflows.
+      - ".github/scripts/**"
   push:
     branches: [dev]
     paths:
@@ -20,6 +22,8 @@ on:
       # touches packages/core must run them too.
       - "packages/core/src/**"
       - ".github/workflows/**"
+      # fork-ci.test.ts runs the workflows' scripts (retry-on-bun-crash.sh) as well as reading the workflows.
+      - ".github/scripts/**"
 
 permissions:
   contents: read

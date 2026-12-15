@@ -26,6 +26,7 @@ type Job = {
     "continue-on-error"?: boolean | string
     shell?: string
   }[]
+  defaults?: { run?: { shell?: string } }
 }
 
 type Workflow = { on?: unknown; jobs: Record<string, Job> }
@@ -431,6 +432,17 @@ describe("retry-on-bun-crash.sh", () => {
     summary("@opencode/core#test"),
   ].join("\n")
 
+  // A change to the wrapper alone must still run the suites it wraps and the tests that run it.
+  test("a change to the wrapper alone runs every unit suite and the guardrails workflow", () => {
+    const turbo = readFileSync(path.join(root, "turbo.json"), "utf8")
+    const globals = turbo.match(/"globalDependencies":\s*\[([^\]]*)\]/)?.[1] ?? ""
+    expect(globals).toContain('".github/scripts/retry-on-bun-crash.sh"')
+    const on = workflow("guardrails.yml").on as Record<string, { paths?: string[] }>
+    expect([on.pull_request?.paths, on.push?.paths].map((paths) => paths?.includes(".github/scripts/**"))).toEqual([
+      true,
+      true,
+    ])
+  })
   test("only the fork's Windows rows let the wrapper run the suites again", () => {
     const step = workflow("check-test.yml", "test.yml").jobs.unit.steps?.find((step) => step.name === "Run unit tests")
     expect(forkWindowsOnly(step?.env?.BUN_CRASH_RETRY, "1", "0")).toEqual([])
@@ -448,26 +460,30 @@ describe("retry-on-bun-crash.sh", () => {
       ),
     ).toEqual([])
   })
-  // The step's own script under GitHub's bash (`-eo pipefail`), its expressions filled in and the wrapped command
-  // replaced by one that fails with 17: each branch must end the step with that status, whatever follows the call.
+  // The step's own script under the shell its job gives it (bash, which GitHub runs as `bash --noprofile --norc -eo
+  // pipefail`), its expressions filled in and the wrapped command replaced by a stand-in that prints its arguments and
+  // fails with 17: each branch must run its own turbo command and end the step with that status.
   test("a failing test command fails the unit step on each of its three branches", () => {
-    const step = workflow("check-test.yml", "test.yml").jobs.unit.steps?.find((step) => step.name === "Run unit tests")
+    const job = workflow("check-test.yml", "test.yml").jobs.unit
+    const step = job.steps?.find((step) => step.name === "Run unit tests")
+    expect(step?.shell ?? job.defaults?.run?.shell).toBe("bash")
     const body = (step?.run ?? "")
       .replace(/\$\{\{.*?\}\}/g, "1")
       .replaceAll("bash .github/scripts/retry-on-bun-crash.sh bun turbo test", "fails")
     expect(body.match(/GITHUB_ACTIONS=false fails /g)?.length).toBe(3)
     const branches = [
-      { PACKAGES: "@opencode/core", AFFECTED: "true" },
-      { PACKAGES: "", AFFECTED: "true" },
-      { PACKAGES: "", AFFECTED: "false" },
+      { env: { PACKAGES: "@opencode/core", AFFECTED: "true" }, args: "--filter=@opencode/core --concurrency=3" },
+      { env: { PACKAGES: "", AFFECTED: "true" }, args: "--affected --concurrency=1" },
+      { env: { PACKAGES: "", AFFECTED: "false" }, args: "--concurrency=1" },
     ]
-    const statuses = branches.map(
-      (branch) =>
-        Bun.spawnSync([bash, "--noprofile", "--norc", "-eo", "pipefail", "-c", `fails() { return 17; }\n${body}`], {
-          env: { ...process.env, ...branch },
-        }).exitCode,
-    )
-    expect(statuses).toEqual([17, 17, 17])
+    const results = branches.map(({ env }) => {
+      const result = Bun.spawnSync(
+        [bash, "--noprofile", "--norc", "-eo", "pipefail", "-c", `fails() { echo "fails $*"; return 17; }\n${body}`],
+        { env: { ...process.env, ...env } },
+      )
+      return { code: result.exitCode, ran: result.stdout.toString().trim() }
+    })
+    expect(results).toEqual(branches.map(({ args }) => ({ code: 17, ran: `fails ${args}` })))
   }, 30_000)
 
   // Each run of the stand-in suite prints its planned stdout and stderr and exits with its planned code.
@@ -502,8 +518,9 @@ describe("retry-on-bun-crash.sh", () => {
       rmSync(dir, { recursive: true, force: true })
     }
   }
-  // Each case starts Git Bash a few times; Windows starts it slowly, so the cases are one test each with room.
+  // Each test runs one input: Git Bash starts slowly on Windows, so every input has its own 30 s.
   const behaviour = (name: string, fn: () => void) => test(name, fn, 30_000)
+  const esc = "\u001b"
 
   behaviour("a crash of exactly the recorded shape runs the suites once more, and a pass then passes", () => {
     expect(
@@ -513,13 +530,15 @@ describe("retry-on-bun-crash.sh", () => {
       ]),
     ).toMatchObject({ code: 0, runs: 2 })
   })
-  behaviour("the second run decides: a second crash or a failed test fails the step", () => {
+  behaviour("the second run decides: a second crash fails the step", () => {
     expect(
       suite([
         { out: crash, code: 3 },
         { out: crash, code: 3 },
       ]),
     ).toMatchObject({ code: 3, runs: 2 })
+  })
+  behaviour("the second run decides: a failed test fails the step", () => {
     expect(
       suite([
         { out: crash, code: 3 },
@@ -528,7 +547,6 @@ describe("retry-on-bun-crash.sh", () => {
     ).toMatchObject({ code: 1, runs: 2 })
   })
   behaviour("a crash of the recorded shape is recognised through turbo's colours", () => {
-    const esc = "\u001b"
     const coloured = crash
       .replace("  ERROR  @opencode/core#test", `  ${esc}[31mERROR${esc}[0m  @opencode/core#test`)
       .replace("Failed:    @opencode/core#test", `${esc}[1mFailed:${esc}[0m    ${esc}[31m@opencode/core#test${esc}[0m`)
@@ -537,55 +555,77 @@ describe("retry-on-bun-crash.sh", () => {
   behaviour("a crash reported on stderr is seen", () => {
     expect(suite([{ err: crash, code: 3 }, { code: 0 }])).toMatchObject({ code: 0, runs: 2 })
   })
-  behaviour("a crash in a run with a failed or errored test is not retried, colours or not", () => {
-    const esc = "\u001b"
-    for (const failed of [
-      "(fail) a > b [1.00ms]",
-      `${esc}[31m(fail)${esc}[0m a > b [1.00ms]`,
-      " 0 pass\n 1 fail",
-      " 3 pass\n 0 fail\n 1 error",
-    ]) {
+
+  const failedTests: [string, string][] = [
+    ["a failed test", "(fail) a > b [1.00ms]"],
+    ["a coloured failed test", `${esc}[31m(fail)${esc}[0m a > b [1.00ms]`],
+    ["a line that ends in (fail)", "a > b (fail)"],
+    ["a fail summary", " 0 pass\n 1 fail"],
+    ["an error summary", " 3 pass\n 0 fail\n 1 error"],
+  ]
+  for (const [name, failed] of failedTests) {
+    behaviour(`a crash beside ${name} is not retried`, () => {
       expect(suite([{ out: `${failed}\n${crash}`, code: 3 }])).toMatchObject({ code: 3, runs: 1 })
-    }
-  })
-  behaviour("a crash beside a task that failed otherwise, or of another shape, is not retried", () => {
-    const shapes = [
-      // A task that failed for another reason, alone or beside the crashed one.
-      [panic, task("cli", 1), summary("@opencode/cli#test")],
+    })
+  }
+
+  const otherShapes: [string, string[]][] = [
+    ["a task that exited (1)", [panic, task("cli", 1), summary("@opencode/cli#test")]],
+    [
+      "the crashed task and a task that exited (1)",
       [panic, task("core", 3), task("cli", 1), summary("@opencode/core#test, @opencode/cli#test")],
-      [panic, task("cli", 137), summary("@opencode/cli#test")],
-      // Two tasks that both exited (3), or a task that is not a test task.
+    ],
+    ["a task that exited (137)", [panic, task("cli", 137), summary("@opencode/cli#test")]],
+    [
+      "two tasks that exited (3)",
       [panic, task("core", 3), task("cli", 3), summary("@opencode/core#test, @opencode/cli#test")],
-      [panic, task("core", 3, "build"), summary("@opencode/core#build")],
-      // A summary that names another task, or no summary, or no failed task at all.
-      [panic, task("core", 3), summary("@opencode/cli#test")],
-      [panic, task("core", 3)],
-      [panic, summary("@opencode/core#test")],
-      // Two crashes.
-      [panic, panic, task("core", 3), summary("@opencode/core#test")],
-    ]
-    for (const lines of shapes) {
-      expect({ lines, ...suite([{ out: lines.join("\n"), code: 3 }]) }).toMatchObject({ code: 3, runs: 1 })
-    }
-    // The recorded shape, but the command did not exit 3.
+    ],
+    [
+      "the same task named twice, with one summary",
+      [panic, task("core", 3), task("core", 3), summary("@opencode/core#test")],
+    ],
+    [
+      "two task results on one line",
+      [panic, `${task("core", 1)} ${task("core", 3).trim()}`, summary("@opencode/core#test")],
+    ],
+    ["a #build task", [panic, task("core", 3, "build"), summary("@opencode/core#build")]],
+    ["a summary that names another task", [panic, task("core", 3), summary("@opencode/cli#test")]],
+    [
+      "a second Failed: line from a test's output",
+      [panic, task("core", 3), "Failed: a line a test printed", summary("@opencode/core#test")],
+    ],
+    ["no summary", [panic, task("core", 3)]],
+    ["no failed task", [panic, summary("@opencode/core#test")]],
+    ["a second crash", [panic, panic, task("core", 3), summary("@opencode/core#test")]],
+  ]
+  for (const [name, lines] of otherShapes) {
+    behaviour(`a crash with ${name} is not retried`, () => {
+      expect(suite([{ out: lines.join("\n"), code: 3 }])).toMatchObject({ code: 3, runs: 1 })
+    })
+  }
+  behaviour("the recorded shape is not retried when the command did not exit 3", () => {
     expect(suite([{ out: crash, code: 1 }])).toMatchObject({ code: 1, runs: 1 })
   })
-  behaviour(
-    "a failed test, another error, or a task that exited (3) without Bun's crash message is not retried",
-    () => {
-      expect(suite([{ out: ["(fail) a > b [1.00ms]", task("cli", 1)].join("\n"), code: 1 }])).toMatchObject({
-        code: 1,
-        runs: 1,
-      })
-      expect(suite([{ out: 'error: script "test" exited with code 2', code: 2 }])).toMatchObject({ code: 2, runs: 1 })
-      const quiet = suite([{ out: [task("core", 3), summary("@opencode/core#test")].join("\n"), code: 3 }])
-      expect(quiet).toMatchObject({ code: 3, runs: 1 })
-      // Without a crash there is nothing to explain: no notice about a rerun.
-      expect(quiet.stderr).not.toContain("not running the tests again")
-    },
-  )
-  behaviour("outside the fork's Windows rows the wrapper only runs the command", () => {
+
+  behaviour("a failed test without a crash is not retried", () => {
+    expect(suite([{ out: ["(fail) a > b [1.00ms]", task("cli", 1)].join("\n"), code: 1 }])).toMatchObject({
+      code: 1,
+      runs: 1,
+    })
+  })
+  behaviour("another error without a crash is not retried", () => {
+    expect(suite([{ out: 'error: script "test" exited with code 2', code: 2 }])).toMatchObject({ code: 2, runs: 1 })
+  })
+  behaviour("a task that exited (3) without Bun's crash message is not retried, and says nothing", () => {
+    const quiet = suite([{ out: [task("core", 3), summary("@opencode/core#test")].join("\n"), code: 3 }])
+    expect(quiet).toMatchObject({ code: 3, runs: 1 })
+    // Without a crash there is nothing to explain: no notice about a rerun.
+    expect(quiet.stderr).not.toContain("not running the tests again")
+  })
+  behaviour("with BUN_CRASH_RETRY unset the wrapper only runs the command", () => {
     expect(suite([{ out: crash, code: 3 }], null)).toMatchObject({ code: 3, runs: 1 })
+  })
+  behaviour("with BUN_CRASH_RETRY=0 the wrapper only runs the command", () => {
     expect(suite([{ out: crash, code: 3 }], "0")).toMatchObject({ code: 3, runs: 1 })
   })
   behaviour("a passing suite runs once and its stdout and stderr pass through", () => {
