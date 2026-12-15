@@ -54,6 +54,11 @@ const outside = [
   "options-remapped",
   "extra-remapped",
   "native-back",
+  "options-back",
+  "native-over-options",
+  "options-under-native",
+  "body-over-extra",
+  "vid-var",
   "variant-flip",
   "default-flip",
   "dup",
@@ -91,6 +96,17 @@ const catalog = [
   image("extra-remapped", { settings: { extraBody: { model: "gpt-image-2-pro" } } }),
   // `native` wins over the flat key, as core spreads it: a flat remap that `native` names back is the public id.
   image("native-back", { settings: { model: "gpt-image-2-pro", native: { model: "native-back" } } }),
+  // Each precedence on its own: providerOptions over flat, native over providerOptions, body over extraBody.
+  image("options-back", { settings: { model: "gpt-image-2-pro", providerOptions: { model: "options-back" } } }),
+  image("native-over-options", {
+    settings: { providerOptions: { model: "gpt-image-2-pro" }, native: { model: "native-over-options" } },
+  }),
+  image("options-under-native", {
+    settings: { providerOptions: { model: "options-under-native" }, native: { model: "gpt-image-2-pro" } },
+  }),
+  image("body-over-extra", { body: { model: "body-over-extra" }, settings: { extraBody: { model: "gpt-image-2-pro" } } }),
+  // A video model with a variant: upstream names the variant for video too.
+  { id: "vid-var", providerID: "google", type: "video", status: "active", cost: [perToken], variants: [{ id: "hq" }] },
   // A variant's overlay wins over the model's, and `#default` selects no variant at all.
   image("variant-flip", {
     body: { model: "gpt-image-2-pro" },
@@ -112,6 +128,7 @@ function fakeCtx(
   opts: {
     read?: (types?: string[]) => unknown[] | Promise<unknown[]>
     providerSettings?: Record<string, unknown>
+    providerFails?: boolean
   } = {},
 ) {
   const directory = mkdtempSync(join(tmpdir(), "guardrails-media-"))
@@ -143,10 +160,10 @@ function fakeCtx(
     },
     provider: {
       // The 2.x call answers `{ location, data }`.
-      get: async (input: { providerID: string }) => ({
-        location: {},
-        data: { id: input.providerID, settings: opts.providerSettings?.[input.providerID] },
-      }),
+      get: async (input: { providerID: string }) => {
+        if (opts.providerFails) throw new Error("provider service unavailable")
+        return { location: {}, data: { id: input.providerID, settings: opts.providerSettings?.[input.providerID] } }
+      },
     },
     permission: { hook: reg("permission") },
     tool: { hook: reg("tool"), transform: async () => ({ dispose: async () => {} }) },
@@ -230,6 +247,13 @@ describe("F8 media gate: generate_image and generate_video go through the whitel
     expect(modelRefs(model, "image")).toEqual(["p/a#b", "p/a#b#v"])
     // upstream 2026-12: video-generate.ts names the resolved variant too, so a video variant must be matched, not refused
     expect(modelRefs(model, "video")).toEqual(["p/a#b", "p/a#b#v"])
+  })
+
+  test("a video variant is matched to its one catalog model and judged by provider policy", async () => {
+    // Matched (not "does not list as one video model"), then refused because the fixture keeps it out of the whitelist.
+    const e = await evaluate(f, "generate_video", "google/vid-var#hq")
+    expect(e.effect).toBe("deny")
+    expect(e.message).toMatch(/google\/vid-var is not admitted by provider policy/)
     expect(modelRefs({ providerID: "openai", id: "gpt-image-2.6-sunburst" }, "image")).toEqual([
       "openai/gpt-image-2.6-sunburst",
     ])
@@ -332,6 +356,35 @@ describe("F8 media gate: generate_image and generate_video go through the whitel
           `^Guardrail policy blocked this action: openai/${id} is mapped to "gpt-image-2-pro" by configuration, so provider policy cannot tell which model the provider would run$`,
         ),
       )
+    }
+    // Each precedence decides alone: the winning channel names the public id (passes the mapping check and meets
+    // the whitelist), or names another model (refused as mapped).
+    for (const id of ["options-back", "native-over-options", "body-over-extra"])
+      expect((await evaluate(f, "generate_image", `openai/${id}`)).message, id).toMatch(
+        new RegExp(`openai/${id} is not admitted by provider policy`),
+      )
+    expect((await evaluate(f, "generate_image", "openai/options-under-native")).message).toMatch(
+      /is mapped to "gpt-image-2-pro" by configuration/,
+    )
+    // A provider-level `native.model` is a name the provider would be sent too.
+    const n = fakeCtx({ providerSettings: { openrouter: { native: { model: "gpt-image-2-pro" } } } })
+    const stopN = await guardrailV2.setup(n.ctx)
+    try {
+      expect((await evaluate(n, "generate_image", "openrouter/meta/muse-image")).message).toMatch(
+        /openrouter\/meta\/muse-image is mapped to "gpt-image-2-pro" by configuration/,
+      )
+    } finally {
+      await stopN()
+    }
+    // Settings that cannot be read are not judged as empty.
+    const x = fakeCtx({ providerFails: true })
+    const stopX = await guardrailV2.setup(x.ctx)
+    try {
+      const e = await evaluate(x, "generate_image", "openrouter/meta/muse-image")
+      expect(e.effect).toBe("deny")
+      expect(e.message).toMatch(/the settings of provider openrouter could not be read/)
+    } finally {
+      await stopX()
     }
     // `native` is spread over the flat keys: naming the public id there sends the public id.
     expect((await evaluate(f, "generate_image", "openai/native-back")).message).toMatch(
@@ -690,7 +743,9 @@ describe("PAIR: the core facts the media gate rests on", () => {
     )
     // The media builder itself (not only the chat builder of the same spelling) sends `modelID`.
     const resolverText = src("core/src/model-resolver.ts")
-    const media = resolverText.slice(resolverText.indexOf("const fromCatalogMedia"))
+    const mediaStart = resolverText.indexOf("const fromCatalogMedia")
+    const mediaEnd = resolverText.indexOf("\nconst ", mediaStart + 1)
+    const media = resolverText.slice(mediaStart, mediaEnd === -1 ? undefined : mediaEnd)
     expect(media.indexOf("const fromCatalogMedia")).toBe(0)
     expect(media).toContain("try: (): LanguageModel | MediaModel => module.model(resolved.modelID ?? resolved.id, settings),")
     // `extraBody` reaches the request body under `body` (the channel the gate reads as body.model after extraBody.model).
