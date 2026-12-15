@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test"
-import { existsSync, readFileSync, readdirSync } from "node:fs"
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
 import path from "node:path"
 
 const root = path.resolve(import.meta.dir, "../../../..")
@@ -50,7 +51,16 @@ function evaluate(
   if (!value.includes("${{") && !value.includes("github.")) return value
   const expression = value.replace(/^\$\{\{\s*|\s*\}\}$/g, "")
   const runner = { os: name === "windows" ? "Windows" : name === "macos" ? "macOS" : "Linux" }
-  return new Function("github", "matrix", "steps", "inputs", "fromJSON", "cancelled", "runner", `return (${expression})`)(
+  return new Function(
+    "github",
+    "matrix",
+    "steps",
+    "inputs",
+    "fromJSON",
+    "cancelled",
+    "runner",
+    `return (${expression})`,
+  )(
     {
       repository,
       event_name: event,
@@ -85,7 +95,9 @@ function triggers(config: Workflow, event: "pull_request" | "push") {
 // Expand the matrix the way GitHub does for these workflows: every axis value, plus explicit include rows.
 function matrixRows(matrix: unknown, repository: string, event: string): Record<string, unknown>[] {
   if (!matrix || typeof matrix !== "object" || Array.isArray(matrix)) return [{}]
-  const entries = Object.entries(matrix as Record<string, unknown>).filter(([key]) => key !== "include" && key !== "exclude")
+  const entries = Object.entries(matrix as Record<string, unknown>).filter(
+    ([key]) => key !== "include" && key !== "exclude",
+  )
   const rows = entries.reduce<Record<string, unknown>[]>(
     (rows, [key, value]) =>
       rows.flatMap((row) =>
@@ -152,6 +164,44 @@ describe("fork CI runner eligibility", () => {
     expect(verify?.run).toContain("script/test.ts test/ripgrep.test.ts test/tool-search.test.ts")
     expect(steps.indexOf(verify!)).toBeLessThan(steps.findIndex((step) => step.name === "Run unit tests"))
   })
+  // GitHub's release download answered `618 jwt:expired` and failed five Windows runs on 2026-12-01.
+  test("the ripgrep archive is cached under its version, downloads are retried, and every path checks the checksum", () => {
+    const steps = workflow("check-test.yml", "test.yml").jobs.unit.steps ?? []
+    const cache = steps.find((step) => step.name === "Restore ripgrep archive")
+    expect(cache?.uses).toStartWith("actions/cache@")
+    const installs = ["Linux", "Windows"].map((os) => steps.find((step) => step.name === `Prepare ripgrep (${os})`))
+    const versions = installs.map((step) => step?.run?.match(/ripgrep\/releases\/download\/([^/]+)\//)?.[1])
+    // A version bump must change the cache key too, or a restored archive of the old version fails the checksum.
+    expect(versions[1]).toBe(versions[0])
+    expect(String(cache?.with?.["key"])).toBe(`ripgrep-${versions[0]}-\${{ runner.os }}`)
+    for (const install of installs) {
+      expect(steps.indexOf(cache!)).toBeLessThan(steps.indexOf(install!))
+      // The checksum line sits outside the download's conditional, so a restored archive is checked as well.
+      const checksum = install?.run?.split("\n").find((line) => /[a-f0-9]{64}/.test(line))
+      expect(checksum).toMatch(/^\S/)
+    }
+    expect(installs[0]?.run).toContain("--retry 5 --retry-all-errors")
+    expect(installs[1]?.run).toMatch(/foreach \(\$attempt in 1\.\.5\)/)
+    expect(installs[1]?.run).toContain("Start-Sleep")
+  })
+  test("the fork's Windows unit runners start Windows PowerShell once, to completion, before the suites", () => {
+    const steps = workflow("check-test.yml", "test.yml").jobs.unit.steps ?? []
+    const warm = steps.find((step) => step.name === "Warm up Windows PowerShell")
+    expect(warm?.run).toContain("WindowsPowerShell\\v1.0\\powershell.exe")
+    expect(warm?.run).toContain("Get-Acl")
+    const rows = [
+      { repository: fork, os: "windows", expected: true },
+      { repository: fork, os: "linux", expected: false },
+      { repository: upstream, os: "windows", expected: false },
+      { repository: upstream, os: "linux", expected: false },
+    ]
+    const mismatches = rows
+      .map((row) => ({ ...row, actual: evaluate(warm?.if, row.repository, row.os) }))
+      .filter(({ expected, actual }) => actual !== expected)
+      .map(({ repository, os, expected, actual }) => `${repository} / ${os}: expected ${expected}, got ${actual}`)
+    expect(mismatches).toEqual([])
+    expect(steps.indexOf(warm!)).toBeLessThan(steps.findIndex((step) => step.name === "Run unit tests"))
+  })
   test("guardrails installs the frozen workspace before importing the native normalizer", () => {
     const steps = workflow("guardrails.yml").jobs.test.steps ?? []
     const install = steps.find((step) => step.run === "bun install --frozen-lockfile")
@@ -197,7 +247,8 @@ describe("fork workflow runners", () => {
             if (!runsInFork(job, event, matrix)) continue
             const runner = evaluate(job["runs-on"], fork, "linux", event, "", undefined, matrix)
             for (const name of Array.isArray(runner) ? runner : [runner]) {
-              if (typeof name === "string" && name.startsWith("blacksmith")) violations.push(`${file} / ${id} / ${name}`)
+              if (typeof name === "string" && name.startsWith("blacksmith"))
+                violations.push(`${file} / ${id} / ${name}`)
             }
           }
         }
@@ -297,4 +348,85 @@ describe("upstream-only automation", () => {
       }
     })
   }
+})
+
+// Bun segfaults on the fork's Windows runners ("oh no: Bun has crashed"): 3 of 28 failed Windows unit attempts from
+// 2026-11-30 to 2026-12-15, each with 0 failed tests. The wrapper reruns only such a crash; a failed test is the verdict.
+describe("retry-on-bun-crash.sh", () => {
+  const script = path.join(root, ".github/scripts/retry-on-bun-crash.sh")
+  const crash =
+    "panic(thread 5936): Segmentation fault at address 0xFFFFFFFFFFFFFFFF\noh no: Bun has crashed. This indicates a bug in Bun, not your code."
+
+  test("every unit test command of check-test.yml runs through the wrapper", () => {
+    const step = workflow("check-test.yml", "test.yml").jobs.unit.steps?.find((step) => step.name === "Run unit tests")
+    const commands = (step?.run ?? "").split("\n").filter((line) => /\bbun turbo test(?!:)/.test(line))
+    expect(commands.length).toBe(3)
+    expect(
+      commands.filter((line) => !line.includes("bash .github/scripts/retry-on-bun-crash.sh bun turbo test")),
+    ).toEqual([])
+  })
+
+  // Each run of the stand-in suite prints its planned output and exits with its planned code.
+  function suite(plan: { out: string; code: number }[]) {
+    const dir = mkdtempSync(path.join(tmpdir(), "bun-crash-retry-"))
+    try {
+      plan.forEach((run, index) => {
+        writeFileSync(path.join(dir, `${index + 1}.out`), `${run.out}\n`)
+        writeFileSync(path.join(dir, `${index + 1}.code`), `${run.code}\n`)
+      })
+      writeFileSync(
+        path.join(dir, "suite.sh"),
+        [
+          'n=$(( $(cat "$SUITE/runs" 2>/dev/null || echo 0) + 1 ))',
+          'echo "$n" > "$SUITE/runs"',
+          '[ -f "$SUITE/$n.code" ] || { echo "unplanned run $n"; exit 99; }',
+          'cat "$SUITE/$n.out"',
+          'exit "$(cat "$SUITE/$n.code")"',
+          "",
+        ].join("\n"),
+      )
+      const result = Bun.spawnSync(["bash", script, "bash", path.join(dir, "suite.sh")], {
+        env: { ...process.env, SUITE: dir },
+      })
+      const runs = existsSync(path.join(dir, "runs")) ? Number(readFileSync(path.join(dir, "runs"), "utf8").trim()) : 0
+      return { code: result.exitCode, runs, stdout: result.stdout.toString(), stderr: result.stderr.toString() }
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  }
+
+  // The script is plain bash; on the Windows runners the workflow step itself exercises it.
+  const unix = test.skipIf(process.platform === "win32")
+
+  unix("a crash with no failed test runs the suite once more, and that run is the verdict", () => {
+    expect(
+      suite([
+        { out: crash, code: 3 },
+        { out: "(pass) a [1.00ms]", code: 0 },
+      ]),
+    ).toMatchObject({ code: 0, runs: 2 })
+    expect(
+      suite([
+        { out: crash, code: 3 },
+        { out: crash, code: 4 },
+      ]),
+    ).toMatchObject({ code: 4, runs: 2 })
+  })
+  unix("a crash in a run with a failed test is not retried", () => {
+    expect(suite([{ out: `(fail) a > b [1.00ms]\n${crash}`, code: 1 }])).toMatchObject({ code: 1, runs: 1 })
+  })
+  unix("a failed test or another error is not retried", () => {
+    expect(suite([{ out: "(fail) a > b [1.00ms]", code: 1 }])).toMatchObject({ code: 1, runs: 1 })
+    expect(suite([{ out: 'error: script "test" exited with code 2', code: 2 }])).toMatchObject({ code: 2, runs: 1 })
+  })
+  unix("a passing suite runs once and its output passes through", () => {
+    const result = suite([{ out: "(pass) a [1.00ms]", code: 0 }])
+    expect(result).toMatchObject({ code: 0, runs: 1 })
+    expect(result.stdout).toContain("(pass) a [1.00ms]")
+  })
+  unix("no command is a usage error", () => {
+    const result = Bun.spawnSync(["bash", script])
+    expect(result.exitCode).toBe(2)
+    expect(result.stderr.toString()).toContain("usage:")
+  })
 })
