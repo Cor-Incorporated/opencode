@@ -61,13 +61,20 @@ const WINDOWS_POWERSHELL = path.join(
 
 // On a fresh windows runner the first starts of Windows PowerShell took 20 s and more: (d)'s helper was killed at its
 // 20 s limit and (e) took 20.2 s, then each test took about 1 s (run 49433268139, attempt 3). Start it once here, to
-// completion and with the same kind of ACL command the tests run, outside every test's budget.
+// completion and with the same kind of ACL command the tests run, outside every test's budget. A failed warm-up is
+// only reported: the tests below still judge PowerShell themselves.
 beforeAll(() => {
   if (process.platform !== "win32") return
-  spawnSync(
+  const started = performance.now()
+  const result = spawnSync(
     WINDOWS_POWERSHELL,
     ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", "Get-Acl -LiteralPath $env:SystemRoot | Out-Null"],
     { timeout: 120_000, windowsHide: true, shell: false, stdio: "ignore" },
+  )
+  if (result.status === 0) return
+  const elapsed = Math.round(performance.now() - started)
+  process.stderr.write(
+    `Windows PowerShell warm-up: status ${result.status}, signal ${result.signal}, error ${result.error?.message}, ${elapsed} ms\n`,
   )
 }, 130_000)
 

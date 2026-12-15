@@ -23,6 +23,7 @@ type Job = {
     with?: Record<string, string | number>
     env?: Record<string, string>
     "timeout-minutes"?: number | string
+    "continue-on-error"?: boolean | string
   }[]
 }
 
@@ -125,6 +126,25 @@ function matrixRows(matrix: unknown, repository: string, event: string): Record<
   return rows
 }
 
+// A switch for the fork's Windows rows only: `on` there, `off` for the fork's Linux and every upstream row, on pushes
+// and pull requests alike. Returns the rows that disagree, each with both values.
+function forkWindowsOnly(value: unknown, on: unknown = true, off: unknown = false) {
+  const rows = [fork, upstream].flatMap((repository) =>
+    ["windows", "linux"].flatMap((os) => ["push", "pull_request"].map((event) => ({ repository, os, event }))),
+  )
+  return rows
+    .map((row) => ({
+      ...row,
+      expected: row.repository === fork && row.os === "windows" ? on : off,
+      actual: evaluate(value, row.repository, row.os, row.event),
+    }))
+    .filter(({ expected, actual }) => actual !== expected)
+    .map(
+      ({ repository, os, event, expected, actual }) =>
+        `${repository} / ${os} / ${event}: expected ${expected}, got ${actual}`,
+    )
+}
+
 function runsInFork(job: Job, event: string, matrix: Record<string, unknown>) {
   try {
     return evaluate(job.if, fork, "linux", event, "", undefined, matrix) !== false
@@ -165,41 +185,62 @@ describe("fork CI runner eligibility", () => {
     expect(steps.indexOf(verify!)).toBeLessThan(steps.findIndex((step) => step.name === "Run unit tests"))
   })
   // GitHub's release download answered `618 jwt:expired` and failed five Windows runs on 2026-12-01.
-  test("the ripgrep archive is cached under its version, downloads are retried, and every path checks the checksum", () => {
+  test("the ripgrep archive is cached under its version, downloads are retried, and the checksum guards every use", () => {
     const steps = workflow("check-test.yml", "test.yml").jobs.unit.steps ?? []
     const cache = steps.find((step) => step.name === "Restore ripgrep archive")
     expect(cache?.uses).toStartWith("actions/cache@")
+    expect(String(cache?.with?.["path"])).toBe("${{ runner.temp }}/ripgrep-archive")
     const installs = ["Linux", "Windows"].map((os) => steps.find((step) => step.name === `Prepare ripgrep (${os})`))
     const versions = installs.map((step) => step?.run?.match(/ripgrep\/releases\/download\/([^/]+)\//)?.[1])
-    // A version bump must change the cache key too, or a restored archive of the old version fails the checksum.
+    // A version bump must change the cache key too, or every restored archive of the old version is downloaded again.
     expect(versions[1]).toBe(versions[0])
     expect(String(cache?.with?.["key"])).toBe(`ripgrep-${versions[0]}-\${{ runner.os }}`)
     for (const install of installs) {
       expect(steps.indexOf(cache!)).toBeLessThan(steps.indexOf(install!))
-      // The checksum line sits outside the download's conditional, so a restored archive is checked as well.
-      const checksum = install?.run?.split("\n").find((line) => /[a-f0-9]{64}/.test(line))
-      expect(checksum).toMatch(/^\S/)
+      expect(install?.run).toContain("ripgrep-archive")
     }
-    expect(installs[0]?.run).toContain("--retry 5 --retry-all-errors")
+    // A restored archive that fails the checksum is downloaded again, and nothing is unpacked before the final check.
+    // Each check is matched as a whole command line, so commenting one out fails here.
+    const linux = (installs[0]?.run ?? "").split("\n")
+    expect(linux).toContainEqual(expect.stringMatching(/^checksum=[a-f0-9]{64}$/))
+    expect(linux).toContain(
+      String.raw`if ! printf '%s  %s\n' "$checksum" "$archive" | sha256sum -c --status - 2>/dev/null; then`,
+    )
+    const linuxCheck = linux.indexOf(String.raw`printf '%s  %s\n' "$checksum" "$archive" | sha256sum -c -`)
+    expect(linuxCheck).toBeGreaterThan(-1)
+    expect(linuxCheck).toBeLessThan(linux.findIndex((line) => line.startsWith("tar -xzf")))
+    expect(installs[0]?.run).toContain("curl -fsSL --proto '=https' --retry 5 --retry-all-errors --retry-delay 5 ")
+    const windows = (installs[1]?.run ?? "").split("\n")
+    expect(windows).toContainEqual(expect.stringMatching(/^\$checksum = '[a-f0-9]{64}'$/))
+    expect(windows).toContain(
+      "$restored = (Test-Path -LiteralPath $archive) -and ((Get-FileHash $archive -Algorithm SHA256).Hash -eq $checksum)",
+    )
+    expect(windows).toContain("if (-not $restored) {")
+    const windowsCheck = windows.indexOf(
+      "if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne $checksum) { throw 'ripgrep checksum mismatch' }",
+    )
+    expect(windowsCheck).toBeGreaterThan(-1)
+    expect(windowsCheck).toBeLessThan(windows.findIndex((line) => line.startsWith("Expand-Archive")))
     expect(installs[1]?.run).toMatch(/foreach \(\$attempt in 1\.\.5\)/)
-    expect(installs[1]?.run).toContain("Start-Sleep")
+    expect(installs[1]?.run).toMatch(/Invoke-WebRequest \S+ -OutFile \$archive\n\s+break\n/)
+    expect(installs[1]?.run).toContain("Start-Sleep -Seconds (5 * $attempt)")
   })
-  test("the fork's Windows unit runners start Windows PowerShell once, to completion, before the suites", () => {
+  test("the fork's Windows unit runners start Windows PowerShell three times, to completion, before the suites", () => {
     const steps = workflow("check-test.yml", "test.yml").jobs.unit.steps ?? []
     const warm = steps.find((step) => step.name === "Warm up Windows PowerShell")
-    expect(warm?.run).toContain("WindowsPowerShell\\v1.0\\powershell.exe")
-    expect(warm?.run).toContain("Get-Acl")
-    const rows = [
-      { repository: fork, os: "windows", expected: true },
-      { repository: fork, os: "linux", expected: false },
-      { repository: upstream, os: "windows", expected: false },
-      { repository: upstream, os: "linux", expected: false },
-    ]
-    const mismatches = rows
-      .map((row) => ({ ...row, actual: evaluate(warm?.if, row.repository, row.os) }))
-      .filter(({ expected, actual }) => actual !== expected)
-      .map(({ repository, os, expected, actual }) => `${repository} / ${os}: expected ${expected}, got ${actual}`)
-    expect(mismatches).toEqual([])
+    const lines = (warm?.run ?? "").split("\n")
+    expect(lines).toContain(
+      String.raw`$powershell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'`,
+    )
+    expect(lines).toContain("foreach ($start in 1..3) {")
+    expect(lines.map((line) => line.trim())).toContain(
+      "& $powershell -NoLogo -NoProfile -NonInteractive -Command 'Get-Acl -LiteralPath $env:SystemRoot | Out-Null'",
+    )
+    // A warm-up that fails or hangs never fails the job; the suites still judge PowerShell.
+    expect(warm?.["continue-on-error"]).toBe(true)
+    expect(warm?.["timeout-minutes"]).toBe(5)
+    expect(lines.filter((line) => line.trim()).at(-1)).toBe("exit 0")
+    expect(forkWindowsOnly(warm?.if)).toEqual([])
     expect(steps.indexOf(warm!)).toBeLessThan(steps.findIndex((step) => step.name === "Run unit tests"))
   })
   test("guardrails installs the frozen workspace before importing the native normalizer", () => {
@@ -350,28 +391,58 @@ describe("upstream-only automation", () => {
   }
 })
 
-// Bun segfaults on the fork's Windows runners ("oh no: Bun has crashed"): 3 of 28 failed Windows unit attempts from
-// 2026-11-30 to 2026-12-15, each with 0 failed tests. The wrapper reruns only such a crash; a failed test is the verdict.
+// Bun segfaults on the fork's Windows runners: 3 of 28 failed Windows unit attempts from 2026-11-30 to 2026-12-15 said
+// "oh no: Bun has crashed", had no failed test, and their one failed turbo task exited (3); the 21 failed tasks of the
+// other attempts all exited (1). The wrapper runs the suites once more only for such a crash, on the fork's Windows rows.
 describe("retry-on-bun-crash.sh", () => {
-  const script = path.join(root, ".github/scripts/retry-on-bun-crash.sh")
-  const crash =
-    "panic(thread 5936): Segmentation fault at address 0xFFFFFFFFFFFFFFFF\noh no: Bun has crashed. This indicates a bug in Bun, not your code."
+  const script = path.join(root, ".github/scripts/retry-on-bun-crash.sh").replaceAll("\\", "/")
+  // Shaped like those three attempts' logs.
+  const task = (name: string, code: number) =>
+    String.raw`  ERROR  @opencode/${name}#test: command (D:\a\opencode\opencode\packages\${name}) C:\Users\runneradmin\.bun\bin\bun.exe run test exited (${code})`
+  const panic = [
+    "panic(thread 5936): Segmentation fault at address 0xFFFFFFFFFFFFFFFF",
+    "oh no: Bun has crashed. This indicates a bug in Bun, not your code.",
+  ].join("\n")
+  const crash = [
+    panic,
+    'error: script "test" exited with code 3',
+    task("core", 3),
+    "  ERROR  run failed: command  exited (3)",
+  ].join("\n")
 
-  test("every unit test command of check-test.yml runs through the wrapper", () => {
+  test("only the fork's Windows rows let the wrapper run the suites again", () => {
+    const step = workflow("check-test.yml", "test.yml").jobs.unit.steps?.find((step) => step.name === "Run unit tests")
+    expect(forkWindowsOnly(step?.env?.BUN_CRASH_RETRY, "1", "0")).toEqual([])
+  })
+  test("every unit test command of check-test.yml runs through the wrapper and keeps its exit status", () => {
     const step = workflow("check-test.yml", "test.yml").jobs.unit.steps?.find((step) => step.name === "Run unit tests")
     const commands = (step?.run ?? "").split("\n").filter((line) => /\bbun turbo test(?!:)/.test(line))
     expect(commands.length).toBe(3)
     expect(
-      commands.filter((line) => !line.includes("bash .github/scripts/retry-on-bun-crash.sh bun turbo test")),
+      commands.filter(
+        (line) =>
+          !/^GITHUB_ACTIONS=false bash \.github\/scripts\/retry-on-bun-crash\.sh bun turbo test [^|;&]*$/.test(
+            line.trim().replace(/\$\{\{.*?\}\}/g, ""),
+          ),
+      ),
     ).toEqual([])
   })
 
-  // Each run of the stand-in suite prints its planned output and exits with its planned code.
-  function suite(plan: { out: string; code: number }[]) {
+  // Git Bash, named by path: `bash` on a Windows PATH can be WSL's launcher.
+  const bash =
+    process.platform === "win32"
+      ? path.join(process.env.ProgramFiles ?? "C:\\Program Files", "Git", "bin", "bash.exe")
+      : "bash"
+  const behaviour = test.skipIf(process.platform === "win32" && !existsSync(bash))
+
+  // Each run of the stand-in suite prints its planned stdout and stderr and exits with its planned code.
+  function suite(plan: { out?: string; err?: string; code: number }[], retry: string | null = "1") {
     const dir = mkdtempSync(path.join(tmpdir(), "bun-crash-retry-"))
+    const shared = dir.replaceAll("\\", "/")
     try {
       plan.forEach((run, index) => {
-        writeFileSync(path.join(dir, `${index + 1}.out`), `${run.out}\n`)
+        writeFileSync(path.join(dir, `${index + 1}.out`), run.out === undefined ? "" : `${run.out}\n`)
+        writeFileSync(path.join(dir, `${index + 1}.err`), run.err === undefined ? "" : `${run.err}\n`)
         writeFileSync(path.join(dir, `${index + 1}.code`), `${run.code}\n`)
       })
       writeFileSync(
@@ -381,12 +452,14 @@ describe("retry-on-bun-crash.sh", () => {
           'echo "$n" > "$SUITE/runs"',
           '[ -f "$SUITE/$n.code" ] || { echo "unplanned run $n"; exit 99; }',
           'cat "$SUITE/$n.out"',
+          'cat "$SUITE/$n.err" >&2',
           'exit "$(cat "$SUITE/$n.code")"',
           "",
         ].join("\n"),
       )
-      const result = Bun.spawnSync(["bash", script, "bash", path.join(dir, "suite.sh")], {
-        env: { ...process.env, SUITE: dir },
+      const { BUN_CRASH_RETRY: _, ...env } = process.env
+      const result = Bun.spawnSync([bash, script, "bash", `${shared}/suite.sh`], {
+        env: { ...env, ...(retry === null ? {} : { BUN_CRASH_RETRY: retry }), SUITE: shared },
       })
       const runs = existsSync(path.join(dir, "runs")) ? Number(readFileSync(path.join(dir, "runs"), "utf8").trim()) : 0
       return { code: result.exitCode, runs, stdout: result.stdout.toString(), stderr: result.stderr.toString() }
@@ -395,37 +468,74 @@ describe("retry-on-bun-crash.sh", () => {
     }
   }
 
-  // The script is plain bash; on the Windows runners the workflow step itself exercises it.
-  const unix = test.skipIf(process.platform === "win32")
-
-  unix("a crash with no failed test runs the suite once more, and that run is the verdict", () => {
-    expect(
-      suite([
-        { out: crash, code: 3 },
-        { out: "(pass) a [1.00ms]", code: 0 },
-      ]),
-    ).toMatchObject({ code: 0, runs: 2 })
-    expect(
-      suite([
-        { out: crash, code: 3 },
-        { out: crash, code: 4 },
-      ]),
-    ).toMatchObject({ code: 4, runs: 2 })
+  behaviour(
+    "a crash with no failed test, whose failed task exited (3), runs the suites once more; that run decides",
+    () => {
+      expect(
+        suite([
+          { out: crash, code: 3 },
+          { out: "(pass) a [1.00ms]", code: 0 },
+        ]),
+      ).toMatchObject({ code: 0, runs: 2 })
+      expect(
+        suite([
+          { out: crash, code: 3 },
+          { out: crash, code: 4 },
+        ]),
+      ).toMatchObject({ code: 4, runs: 2 })
+      expect(
+        suite([
+          { out: crash, code: 3 },
+          { out: "(fail) a > b [1.00ms]", code: 1 },
+        ]),
+      ).toMatchObject({ code: 1, runs: 2 })
+      // The crash reaches the wrapper on stderr as well as on stdout.
+      expect(suite([{ err: crash, code: 3 }, { code: 0 }])).toMatchObject({ code: 0, runs: 2 })
+    },
+  )
+  behaviour("a crash in a run with a failed or errored test is not retried, colours or not", () => {
+    const esc = "\u001b"
+    for (const failed of [
+      "(fail) a > b [1.00ms]",
+      `${esc}[31m(fail)${esc}[0m a > b [1.00ms]`,
+      " 0 pass\n 1 fail",
+      " 3 pass\n 0 fail\n 1 error",
+    ]) {
+      expect(suite([{ out: `${failed}\n${crash}`, code: 1 }])).toMatchObject({ code: 1, runs: 1 })
+    }
   })
-  unix("a crash in a run with a failed test is not retried", () => {
-    expect(suite([{ out: `(fail) a > b [1.00ms]\n${crash}`, code: 1 }])).toMatchObject({ code: 1, runs: 1 })
+  behaviour("a crash is not retried unless every failed turbo task exited (3)", () => {
+    // A crash marker beside a task that failed otherwise (a timeout, an unhandled error) is that task's verdict.
+    expect(suite([{ out: [panic, task("cli", 1)].join("\n"), code: 1 }])).toMatchObject({ code: 1, runs: 1 })
+    expect(suite([{ out: [panic, task("core", 3), task("cli", 1)].join("\n"), code: 1 }])).toMatchObject({
+      code: 1,
+      runs: 1,
+    })
+    expect(suite([{ out: [panic, task("cli", 137)].join("\n"), code: 1 }])).toMatchObject({ code: 1, runs: 1 })
+    // No failed task named at all: nothing ties the failure to the crash.
+    expect(suite([{ out: panic, code: 2 }])).toMatchObject({ code: 2, runs: 1 })
   })
-  unix("a failed test or another error is not retried", () => {
-    expect(suite([{ out: "(fail) a > b [1.00ms]", code: 1 }])).toMatchObject({ code: 1, runs: 1 })
+  behaviour("a failed test or another error without a crash is not retried", () => {
+    expect(suite([{ out: ["(fail) a > b [1.00ms]", task("cli", 1)].join("\n"), code: 1 }])).toMatchObject({
+      code: 1,
+      runs: 1,
+    })
     expect(suite([{ out: 'error: script "test" exited with code 2', code: 2 }])).toMatchObject({ code: 2, runs: 1 })
+    // A task that exited (3) for another reason: without Bun's own crash message it is that task's verdict.
+    expect(suite([{ out: task("core", 3), code: 1 }])).toMatchObject({ code: 1, runs: 1 })
   })
-  unix("a passing suite runs once and its output passes through", () => {
-    const result = suite([{ out: "(pass) a [1.00ms]", code: 0 }])
+  behaviour("outside the fork's Windows rows the wrapper only runs the command", () => {
+    expect(suite([{ out: crash, code: 3 }], null)).toMatchObject({ code: 3, runs: 1 })
+    expect(suite([{ out: crash, code: 3 }], "0")).toMatchObject({ code: 3, runs: 1 })
+  })
+  behaviour("a passing suite runs once and its stdout and stderr pass through", () => {
+    const result = suite([{ out: "(pass) a [1.00ms]", err: "a warning", code: 0 }])
     expect(result).toMatchObject({ code: 0, runs: 1 })
     expect(result.stdout).toContain("(pass) a [1.00ms]")
+    expect(`${result.stdout}${result.stderr}`).toContain("a warning")
   })
-  unix("no command is a usage error", () => {
-    const result = Bun.spawnSync(["bash", script])
+  behaviour("no command is a usage error", () => {
+    const result = Bun.spawnSync([bash, script])
     expect(result.exitCode).toBe(2)
     expect(result.stderr.toString()).toContain("usage:")
   })
