@@ -225,8 +225,11 @@ describe("bin/plugin-policy.js decides the allow", () => {
 
   test("the system directory is upstream's, per platform", () => {
     expect(systemDirectory({}, "darwin")).toBe("/Library/Application Support/opencode")
-    expect(systemDirectory({ ProgramData: "D:\\PD" }, "win32")).toBe(path.join("D:\\PD", "opencode"))
-    expect(systemDirectory({}, "win32")).toBe(path.join("C:\\ProgramData", "opencode"))
+    // Upstream takes ProgramData on the drive Windows runs from and ignores %ProgramData% (config/discovery.ts); the
+    // launcher follows it through %SystemRoot%. Core's own case (config.test.ts): Windows on E:, ProgramData redirected.
+    expect(systemDirectory({ SystemRoot: "E:\\Windows", ProgramData: "D:\\Redirected" }, "win32")).toBe("E:\\ProgramData\\opencode")
+    expect(systemDirectory({ ProgramData: "D:\\PD" }, "win32")).toBe("C:\\ProgramData\\opencode")
+    expect(systemDirectory({ windir: "F:\\Win" }, "win32")).toBe("F:\\ProgramData\\opencode")
     expect(systemDirectory({}, "linux")).toBe("/etc/opencode")
   })
 
@@ -507,10 +510,18 @@ describe("PAIR: the upstream lines the statements rest on", () => {
 
   test("plugin.use is judged on that target before the module is read, and a deny returns blocked", () => {
     const module = source(join(core, "plugin/module.ts"))
+    expect(module).toContain("const policies = ManagedPolicy.statements(yield* config.entries())")
+    // A deny matches the resolved target or the spec as written; a spec npm cannot parse is blocked by any deny.
     expect(module).toContain(
-      'ManagedPolicy.decision(ManagedPolicy.statements(yield* config.entries()), "plugin.use", target) === "deny"',
+      ': policies.findLast((policy) => policy.action === "plugin.use" && matches(policy, target, operation.target))',
     )
-    expect(module).toContain("return { blocked: true as const }")
+    expect(module).toContain('?.effect === "deny"')
+    // and the matcher itself: a deny matches the resolved target or the spec as written
+    expect(module).toContain(
+      'if (policy.effect === "deny") return Wildcard.match(target, policy.resource) || Wildcard.match(spec, policy.resource)',
+    )
+    expect(module).toContain('policies.some((policy) => policy.action === "plugin.use" && policy.effect === "deny")')
+    expect(module).toContain("if (denied) return { blocked: true as const }")
     expect(module.indexOf("return { blocked: true as const }")).toBeLessThan(
       module.indexOf("return yield* load(operation, sources, watch, options)"),
     )
@@ -522,8 +533,9 @@ describe("PAIR: the upstream lines the statements rest on", () => {
     expect(discovery).toContain(
       'if (platform === "darwin") return AbsolutePath.make("/Library/Application Support/opencode")',
     )
+    // On Windows the root of the drive Windows runs from, never `%ProgramData%`, which the launching user controls.
     expect(discovery).toContain(
-      'return AbsolutePath.make(path.join(env.ProgramData || "C:\\\\ProgramData", "opencode"))',
+      'return AbsolutePath.make(path.win32.join(path.win32.parse(windowsDirectory()).root, "ProgramData", "opencode"))',
     )
     expect(discovery).toContain("explicit: options?.file ? AbsolutePath.make(path.resolve(options.file)) : undefined")
     const config = source(join(core, "config.ts"))
@@ -550,10 +562,11 @@ describe("PAIR: the upstream lines the statements rest on", () => {
     const policy = source(join(core, "managed-policy.ts"))
     expect(policy).toContain(".toReversed()")
     expect(policy).toContain(
-      "return policies.findLast((policy) => policy.action === action && Wildcard.match(resource, policy.resource))",
+      "(policy) => policy.action === action && Wildcard.match(resource, policy.resource, options?.ignoreCase),",
     )
+    expect(policy).toContain("return policies.findLast(")
     const config = source(join(core, "config.ts"))
-    expect(config).toContain("// in reverse load order, so managed policies split off and load first")
+    expect(config).toContain("// Policies evaluate in reverse load order, so managed policies split")
     // the global directory (OPENCODE_CONFIG_DIR, the profile) is loaded before the explicit file, the project's
     // opencode.json files and its .opencode directories
     const below = config.slice(config.indexOf("const below = ["), config.indexOf("const above = ["))
@@ -565,8 +578,8 @@ describe("PAIR: the upstream lines the statements rest on", () => {
 
   test("{env:NAME} is replaced from the environment before the document is parsed, empty when unset; `*` spans everything", () => {
     const variable = source(join(core, "config/variable.ts"))
-    expect(variable).toContain("input.text.replace(/\\{env:([^}]+)\\}/g")
-    expect(variable).toContain('(input.env?.[name] ?? process.env[name]) || ""')
+    expect(variable).toContain("text.replace(/\\{env:([^}]+)\\}/g")
+    expect(variable).toContain('(env?.[name] ?? process.env[name]) || ""')
     // the reason no allow carries a `*`: the wildcard would match `/../` and climb out of a trusted directory
     expect(source(join(core, "util/wildcard.ts"))).toContain('.replace(/\\*/g, ".*")')
   })

@@ -154,16 +154,16 @@ export type ModelRef = { providerID: string; id: string; variant?: string }
 
 /**
  * Every `providerID/modelID[#variant]` core writes for a catalog model of a type: the model itself, then one per
- * variant (an image tool names a variant, a video tool never does). A permission request is matched on the whole
- * string against these, which tells a model id that itself contains a `#` from a variant (core's own Model.Ref.parse
- * cannot).
+ * variant. Both media tools name the variant they resolved (video since upstream 2026-12, video-generate.ts `ref`).
+ * A permission request is matched on the whole string against these, which tells a model id that itself contains a
+ * `#` from a variant (core's own Model.Ref.parse cannot).
  */
 export function modelRefs(
   model: { providerID: string; id: string; variants?: readonly { id: string }[] },
-  type: string,
+  _type: string,
 ) {
   const base = `${model.providerID}/${model.id}`
-  return [base, ...(type === "image" ? model.variants ?? [] : []).map((variant) => `${base}#${variant.id}`)]
+  return [base, ...(model.variants ?? []).map((variant) => `${base}#${variant.id}`)]
 }
 
 /** The 1.x `server(input)` argument built from a 2.x ctx; `events` must be fed by `bridge` (shared store). */
@@ -435,13 +435,31 @@ export async function bridge(ctx: Ctx, hooks: V1Hooks, opts: { input: V1Input & 
         const selected = resource.slice(listed.length).replace(/^#/, "")
         const variant =
           selected && selected !== "default" ? (model.variants ?? []).find((item: any) => item.id === selected) : undefined
-        const provider = await Promise.resolve(ctx.provider?.get?.({ providerID: model.providerID })).catch(() => undefined)
+        // A provider whose settings cannot be read could carry a model name in them: refuse rather than judge without.
+        let provider: any
+        try {
+          provider = await ctx.provider?.get?.({ providerID: model.providerID })
+        } catch {
+          return {
+            reason: `${asked}, and the settings of provider ${model.providerID} could not be read, so provider policy cannot tell which model would run`,
+          }
+        }
         // The 2.x call answers `{ location, data }`.
         const providerSettings = (provider?.data ?? provider)?.settings
+        // Settings merge variant over model over provider (model-resolver.ts `prepare`). The provider package then
+        // spreads them into the request's native options with `native` over the earlier `providerOptions` over the
+        // flat keys, and into the body with `body` over `extraBody` (ai/src/provider.ts, model-resolver.ts
+        // `loadCatalogPackage`); the media protocols merge both after the model id (openai-images.ts,
+        // openrouter-video.ts). A model name in any of those channels is a name the provider would be sent.
+        const layers = [variant?.settings, model.settings, providerSettings]
+        const pick = (...path: string[]) =>
+          layers
+            .map((layer: any) => path.reduce((value: any, key) => (value && typeof value === "object" ? value[key] : undefined), layer))
+            .find((value: unknown) => value !== undefined)
         const sent = [
           model.modelID,
-          variant?.body?.model ?? model.body?.model,
-          variant?.settings?.model ?? model.settings?.model ?? providerSettings?.model,
+          variant?.body?.model ?? model.body?.model ?? pick("extraBody", "model"),
+          pick("native", "model") ?? pick("providerOptions", "model") ?? pick("model"),
         ].filter((value: unknown) => typeof value === "string")
         const other = sent.find((value: string) => value !== model.id)
         if (other !== undefined)

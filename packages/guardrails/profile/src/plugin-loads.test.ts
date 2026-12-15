@@ -196,7 +196,7 @@ describe("PAIR: v2 entry が前提にする 2.x loader の判定がソースに�
   })
 
   test("host.ts: directory の entrypoint は server か index", () => {
-    expect(readFileSync(host, "utf-8")).toContain(`server: entry(["server", ""])`)
+    expect(readFileSync(host, "utf-8")).toContain(`const server = entry(["server", ""])`)
   })
 
   test("config/plugin/source.ts: './' 相対パスは config file のディレクトリ基準で解決される", () => {

@@ -953,16 +953,20 @@ describe("F5 relative paths are judged at ctx.location.directory, not at the ser
     // A bare path is resolved against the session's working directory: the Location's directory unless the `cd` tool
     // moved it under the `machines` flag (upstream #65445, #65633: one `place` for every caller of file access). The
     // guardrail judges at the Location's directory, so both profiles deny `cd` (native-config.test.ts).
-    expect(src("environment/environment.ts")).toContain(
+    expect(src("environment/index.ts")).toContain(
       "const fallback = { absolute: location.directory, environment }",
     )
-    expect(src("environment/environment.ts")).toContain(
+    expect(src("environment/index.ts")).toContain(
       "return Effect.map(CurrentWorkingDirectory, (cwd) => cwd ?? fallback)",
     )
     expect(src("file-access.ts")).toContain("const workingDirectory = yield* currentWorkingDirectory")
     expect(src("file-access.ts")).toContain("yield* place(input.path, input.base, enabled, workingDirectory)")
     expect(src("file-access.ts")).toContain("const from = base ?? workingDirectory")
-    expect(src("file-access.ts")).toContain("const origin = parsed ? location.directory : from.absolute")
+    // A typed environment path (only with `machines`, which both profiles keep off) starts at the Location's directory.
+    expect(src("file-access.ts")).toContain('const enabled = yield* flags.enabled("machines")')
+    expect(src("file-access.ts")).toContain("const crossEnvironment = enabled && isServerLocation")
+    expect(src("file-access.ts")).toContain("!base && crossEnvironment")
+    expect(src("file-access.ts")).toContain("const origin = sameEnvironment && parsed ? location.directory : from.absolute")
     expect(src("file-access.ts")).toContain("absolute: AbsolutePath.make(resolvePath(origin, written)),")
     expect(src("tool/plugin/read.ts")).toContain("access.authorizeRead(input.path, context)")
     expect(src("tool/plugin/edit.ts")).toContain("fileWrite.target(input.path, context)")
