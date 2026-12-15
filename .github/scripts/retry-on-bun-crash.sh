@@ -9,12 +9,12 @@
 #   - BUN_CRASH_RETRY is 1 (the workflow sets it on the fork's Windows rows only),
 #   - the whole output was captured, and the command exited 3,
 #   - the output, colours removed, says "Bun has crashed" exactly once,
-#   - no test failed or errored ("(fail)", or a " N fail" / " N error" summary with N > 0),
+#   - no test failed or errored ("(fail)", "Unhandled error", or a " N fail" / " N error" summary with N > 0),
 #   - exactly one turbo task failed, a #test task that exited (3), and turbo's "Failed:" summary names it alone.
 # Left over: core runs its suites in shards and reports the first non-zero shard; a second shard that died without
 # printing a failure, beside a crashed one, is not told apart. The checks read the whole log, so a test title that
-# contains "(fail)" or "Bun has crashed" blocks every rerun of a run it passes in (fork-ci.test.ts keeps its own
-# titles free of both).
+# contains "(fail)", "Unhandled error" or "Bun has crashed" blocks every rerun of a run it passes in
+# (fork-ci.test.ts keeps its own titles free of all three).
 #
 # Usage: retry-on-bun-crash.sh <command> [args...]
 set -uo pipefail
@@ -84,8 +84,12 @@ if [ "$status" -ne 3 ]; then
 fi
 count -F '(fail)'
 failed=$matches
+# A test file that fails while it loads prints "# Unhandled error between tests" and no "(fail)" (Bun 1.4.4); a crash
+# before the summary would leave that the only trace.
+count -F 'Unhandled error'
+unhandled=$matches
 count -E '^[[:space:]]*[1-9][0-9]* (fail|error)s?[[:space:]]*$'
-if [ "$failed" -ne 0 ] || [ "$matches" -ne 0 ]; then
+if [ "$failed" -ne 0 ] || [ "$unhandled" -ne 0 ] || [ "$matches" -ne 0 ]; then
   keep "Bun crashed, and a test failed"
 fi
 

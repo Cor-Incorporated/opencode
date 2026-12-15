@@ -564,6 +564,19 @@ describe("retry-on-bun-crash.sh", () => {
     ["a line that ends in the fail marker", "a > b (fail)"],
     ["a fail summary", " 0 pass\n 1 fail"],
     ["an error summary", " 3 pass\n 0 fail\n 1 error"],
+    // What Bun 1.4.4 prints for a test file that fails while it loads: no "(fail)", and the crash can cut the summary.
+    [
+      "a test file that failed while it loaded",
+      [
+        "a.test.ts:",
+        "",
+        "# Unhandled error between tests",
+        "-------------------------------",
+        "2 | expect(1).toBe(2)",
+        "error: expect(received).toBe(expected)",
+        "-------------------------------",
+      ].join("\n"),
+    ],
   ]
   for (const [name, failed] of failedTests) {
     behaviour(`a crash beside ${name} is not retried`, () => {
@@ -661,6 +674,6 @@ describe("retry-on-bun-crash.sh", () => {
       ...otherShapes.map(([name]) => name),
     ]
     expect(titles.length).toBeGreaterThan(30)
-    expect(titles.filter((title) => /\(fail\)|Bun has crashed/.test(title))).toEqual([])
+    expect(titles.filter((title) => /\(fail\)|Unhandled error|Bun has crashed/.test(title))).toEqual([])
   })
 })
