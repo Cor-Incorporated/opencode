@@ -3,7 +3,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises"
 import { tmpdir as osTmpdir } from "node:os"
 import path from "node:path"
 import { afterAll, beforeAll, describe, expect } from "bun:test"
-import { AI, ai } from "@opencode/ai/effect"
+import { AI, ai, Media } from "@opencode/ai/effect"
 import { App } from "@opencode/core/app"
 import { Config } from "@opencode/core/config"
 import { ConfigPluginSource } from "@opencode/core/config/plugin/source"
@@ -242,7 +242,7 @@ const openProject = (location: string) =>
           yield* llm.image.generate({ model: image, prompt: "a circle" }).pipe(Effect.exit)
           yield* llm.speech.generate({ model: speech, text: "hello", voice: "Kore" }).pipe(Effect.exit)
           yield* llm.transcription
-            .generate({ model: transcription, audio: new Uint8Array([0]) })
+            .generate({ model: transcription, audio: Media.bytes(new Uint8Array([0]), "audio/wav") })
             .pipe(Effect.exit)
         }),
       ).pipe(Effect.provide(AI.layerWith(capture)), Effect.exit)
