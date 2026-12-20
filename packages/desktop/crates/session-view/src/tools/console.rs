@@ -1,10 +1,19 @@
 //! Shell: "Shell" and its command; open, Desktop's console card (`ConsoleOutput`) of the command
 //! over its output, which Execute's output row opens too.
 
+mod shell_notice;
+mod slot;
+pub(crate) use shell_notice::{
+    FinishedShellStamp, ResolvedShellOutput, finished_stamp as finished_shell_stamp,
+    item_key_visible as shell_event_key_visible, lookup_finished as lookup_finished_shell,
+    resolve_output as resolve_shell_output, shell_console,
+};
+
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use rune::{Color, El, GrowthSpec, Span, Tx, col, el, row, text};
 
@@ -30,7 +39,10 @@ pub fn job_result<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, c: &Call) -> El {
         ..Default::default()
     };
     let line = trigger(s, p, cx, c, d, t, Press::Toggle(super::key(c.id)), None);
-    disclosure(s, line, d, || body(console(s, p, cx.session, c.id, None, &output(c)), false, GAP))
+    disclosure(s, line, d, || {
+        let stack = col().key("bash-body").w_full();
+        body(output_console(s, p, cx.session, c.id, (&output(c), c.payload.output_arc(c.status)), stack, ConsoleFold::Job(d)), false, GAP)
+    })
 }
 
 /// A shell call: "Shell" and its command on one line; open, the console. It opens while it
@@ -39,7 +51,7 @@ pub fn shell<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, c: &Call) -> El {
     let d = Display::of(s, cx, c, true);
     let sum = c.summary();
     let command = sum.command().unwrap_or("");
-    let out_len = current_output_len(s, c);
+    let out_len = shell_notice::current_output_len(s, Some(cx.session), c);
     // packages/session-ui/src/timeline-next/tools/shell.tsx:46: while open with
     // an inline console, the command moves from the trigger into the console.
     let inline = out_len <= log::INLINE;
@@ -59,7 +71,7 @@ pub fn shell<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, c: &Call) -> El {
         let action = large_output_action_face(p, partial).on_press(move |s: &mut S, tx: &mut Tx| {
             if partial { if let Some(value) = super::raw_output(s, &session, &id) { tx.copy(value); } } else { s.save_tool_output(&session, &id, tx) }
         });
-        let excerpt = d.mounted().then(|| large_output_excerpt(p, s.knobs(), &current_output(s, c), d.shutting)).flatten();
+        let excerpt = d.mounted().then(|| large_output_excerpt(p, s.knobs(), &shell_notice::current_output(s, Some(cx.session), c), d.shutting)).flatten();
         let card = large_output_card(p, out_len, partial, action, excerpt);
         return shell_hover_wrap(trigger(s, p, cx, c, d, t, Press::Toggle(super::key(c.id)), None), card);
     }
@@ -68,13 +80,14 @@ pub fn shell<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, c: &Call) -> El {
     let (line, decorated) = super::trigger_line(s, p, cx, c, d, t, Press::Toggle(super::key(c.id)), None);
     if command.is_empty() {
         return disclosure(s, line, d, || {
-            body(console(s, p, cx.session, c.id, None, &current_output(s, c)), false, GAP)
+            let out = shell_notice::current_output_shared(s, Some(cx.session), c);
+            body(console(s, p, cx.session, c.id, None, out.as_str(), out.arc()), false, GAP)
         });
     }
     // Keep the command's path through the viewport even when folded. Only the open
     // or closing card needs output, scrolling, copy buttons or a ring.
-    let out = if d.mounted() { current_output(s, c) } else { Cow::Borrowed("") };
-    let card = console(s, p, cx.session, c.id, Some((command, d, decorated)), &out);
+    let out = if d.mounted() { shell_notice::current_output_shared(s, Some(cx.session), c) } else { shell_notice::SharedOutput::EMPTY };
+    let card = console(s, p, cx.session, c.id, Some((command, d, decorated)), out.as_str(), out.arc());
     let slot = crate::disclosure::body_slot(crate::disclosure::reveal(s.knobs(), body(card, false, GAP)), !d.open());
     // The moving viewport crosses the trigger. Keep the trigger clickable for a reversal.
     shell_hover_wrap(line.paint_order(1), slot)
@@ -92,7 +105,7 @@ fn large_output_action_face(p: &Pal, partial: bool) -> El {
 fn large_output_excerpt(p: &Pal, knobs: &rune_knobs::Knobs, out: &str, shutting: bool) -> Option<El> {
     let Excerpt::Ends { first, last, .. } = Excerpt::new(out) else { return None };
     let (head, tail) = (super::plain::clean(first), super::plain::clean(last));
-    let excerpt = readable(p, text(format!("{head}\n…\n{tail}")).font(TOOL_CODE).color(p.muted).wrap_anywhere()).key("excerpt").w_full().pt(4.0);
+    let excerpt = readable(p, rune::el::text_fmt(format_args!("{head}\n…\n{tail}")).font(TOOL_CODE).color(p.muted).wrap_anywhere()).key("excerpt").w_full().pt(4.0);
     // The size and its action stay; only the excerpt folds away, with top padding inside
     // the slot so a zero-height closing wrapper leaves no flex gap behind.
     Some(crate::disclosure::body_slot(crate::disclosure::reveal(knobs, excerpt), shutting))
@@ -108,7 +121,7 @@ fn large_output_card(p: &Pal, out_len: usize, partial: bool, action: El, excerpt
 
 #[inline(never)]
 fn shell_hover_wrap(first: El, second: El) -> El {
-    col().w_full().hover_group_focus().hover_motion(INSTANT, INSTANT).child(first).child(second)
+    col().w_full().hover_group_focus().child(first).child(second)
 }
 
 const GAP: f32 = crate::timeline::rhythm::S - 6.0;
@@ -134,17 +147,6 @@ impl CommandFold {
             top - (28.0 + GAP + crate::scroller::border_width(RING) + PAD_Y)
         };
         Self { dy, motion, display }
-    }
-
-    // The LTR console spans the line, but actions can inset the button on
-    // the left in RTL. Read both rectangles before testing either for a miss.
-    fn measured_slot(id: &str, area_key: &str) -> Option<(f32, f32, f32)> {
-        let tool = format!("tool-{id}");
-        let slot = rune::memo::layout_in_with(&tool, "command-slot", |r| (r[0], r[2]));
-        let area = rune::memo::layout_with(area_key, |r| (r[0], r[2]));
-        let (x, w) = slot?;
-        let (left, width) = area?;
-        Some((x - left, w, width))
     }
 
     #[inline(never)]
@@ -174,22 +176,23 @@ impl CommandFold {
             clip = clip.h(TOOL_CODE.line_px());
             // Ordinary folded rows must not subscribe to their own layout:
             // that rebuilds each virtual row a second time on entry.
-            let measure = decorated || self.display.busy() || (self.display.shutting && virtualized);
-            dx = if measure && let Some((offset, w, width)) = Self::measured_slot(id, &area_key) {
-                clip = clip.w(w);
-                ink = ink.w(width);
-                offset
-            } else {
-                // The trigger mirrors but the console and its offset are physical.
-                // Give the ink back both end insets so it wraps at the open width.
-                let title_gap = rune::text::measure(opencode_i18n::t!("ui.tool.shell"), &[], crate::style::UI, None).0 + 6.0;
-                let arrow_gap = 16.0 + 6.0;
-                let inset = PAD_X + crate::scroller::border_width(RING);
-                let trim = (title_gap + arrow_gap - 2.0 * inset).max(0.0);
-                clip = clip.self_stretch().mr(trim);
-                ink = ink.self_stretch().mr(-trim);
-                let start = if opencode_i18n::direction() == opencode_i18n::Direction::Rtl { arrow_gap } else { title_gap };
-                start - inset
+            let shutting_virt = self.display.shutting && virtualized;
+            let layout = if decorated || shutting_virt { slot::measure(id, &area_key, shutting_virt) } else { None };
+            dx = match layout {
+                Some(slot::SlotLayout::Exact { offset, w, width }) => { clip = clip.w(w); ink = ink.w(width); offset }
+                Some(slot::SlotLayout::Flex { offset, trim }) => { clip = clip.self_stretch().mr(trim); ink = ink.self_stretch().mr(-trim); offset }
+                None => {
+                    // The trigger mirrors but the console and its offset are physical.
+                    // Give the ink back both end insets so it wraps at the open width.
+                    let title_gap = rune::text::measure(opencode_i18n::t!("ui.tool.shell"), &[], crate::style::UI, None).0 + 6.0;
+                    let arrow_gap = 16.0 + 6.0;
+                    let inset = PAD_X + crate::scroller::border_width(RING);
+                    let trim = (title_gap + arrow_gap - 2.0 * inset).max(0.0);
+                    clip = clip.self_stretch().mr(trim);
+                    ink = ink.self_stretch().mr(-trim);
+                    let start = if opencode_i18n::direction() == opencode_i18n::Direction::Rtl { arrow_gap } else { title_gap };
+                    start - inset
+                }
             };
             if let Some(m) = measure_node {
                 // Keep the result at its natural position while the clip closes.
@@ -258,7 +261,7 @@ pub fn follow<'a>(c: &Call<'a>, running: impl Fn(&str) -> bool) -> Option<(&'a s
 /// Whether shell call `c`'s console shows: Desktop reads a shell's output only while its
 /// console is mounted, as its card is open.
 pub fn console_open<S: TimelineHost>(s: &S, c: &Call) -> bool {
-    crate::disclosure::is_open(s, &super::key(c.id), super::default_open(s, c))
+    crate::disclosure::is_open(s, &super::key(c.id), super::default_open(s, c)) || shell_notice::event_open(s, c)
 }
 
 /// Shell output inset (`timeline-next.css:745`, `opencode#67341`): `padding: 10px 12px`.
@@ -278,8 +281,15 @@ const VIRTUAL_CONSOLE_LINES: usize = 120;
 const VIRTUAL_CHUNK_BYTES: usize = 1024;
 const VIRTUAL_CHUNK_LINES: usize = 4;
 
+#[derive(Clone, Copy)]
+enum ConsoleFold {
+    Static,
+    Command(CommandFold),
+    Job(Display),
+}
+
 #[inline(never)]
-fn console_shell(p: &Pal, mut stack: El, fold: Option<CommandFold>) -> El {
+fn console_shell(p: &Pal, mut stack: El, fold: ConsoleFold, fade: bool) -> El {
     // A terminal reads left to right in any window; its Copy buttons stay at its right.
     // `border: 0.5px solid border-base` (`message-part.css:806`) takes its device pixel in layout, as
     // Chromium's does, so the sections' fills never round onto it at a fractional offset.
@@ -289,8 +299,11 @@ fn console_shell(p: &Pal, mut stack: El, fold: Option<CommandFold>) -> El {
     // no scroll bar (`message-part.css:727-730,815-824`, `tool-renderer.tsx:1988`, `opencode#65785`):
     // click-focusable for keyboard scrolling (`tab_index(-1)`), not a Tab stop, and draws no ring.
     let mut viewport = col().key("scroll").w_full().max_h(MAX_H).shrink().min_h(0.0);
+    if fade {
+        viewport = viewport.scroll_edge_fade(24.0);
+    }
     let mut shell = col().key("console").dir(rune::Direction::Ltr).w_full();
-    if let Some(f) = fold {
+    if let ConsoleFold::Command(f) = fold {
         // Fold the viewport and its border to the padded first line while the
         // output is still mounted. Releasing it at rest must change neither height.
         if !f.display.open() {
@@ -299,18 +312,29 @@ fn console_shell(p: &Pal, mut stack: El, fold: Option<CommandFold>) -> El {
         viewport = f.shift(viewport.reflow_motion(f.motion), 0.0, f.dy);
         shell = shell.reflow_motion(f.motion);
         stack = f.shift(stack, 0.0, -f.dy);
-    }
-    if fold.is_some_and(|f| !f.display.mounted()) {
-        return shell.padding(ring).inert().child(viewport.child(stack));
+        if !f.display.mounted() {
+            return shell.padding(ring).inert().child(viewport.child(stack));
+        }
+    } else if let ConsoleFold::Job(d) = fold {
+        // Only standalone results end at calls_row's trigger inset. Keep both
+        // arcs on that edge, fading the ink inside the stationary surface.
+        let inset = crate::style::TRIGGER_INSET;
+        shell = shell.growth_card(inset, 0.0);
+        viewport = viewport.growth_card(inset + ring, 0.0).fill(p.layer1)
+            .clip_fade(0.0, 0.0, 0.0, PAD_Y).clip_fade_while_moving();
+        if d.shutting {
+            // Keep the scroller mounted for a reversal without accepting input.
+            shell = shell.inert();
+        }
     }
     let viewport = viewport.corners([inner; 4]).clip_corners([inner; 4]);
-    let viewport = if fold.is_some_and(|f| f.display.shutting) {
+    let viewport = if matches!(fold, ConsoleFold::Command(f) if f.display.shutting) {
         // Return the first line, even if the reader scrolled down into the output.
         viewport.inert().child(stack)
     } else {
         crate::scroller::scroller("scroll").hidden(
-            viewport.focusable(true).tab_index(-1).no_focus_ring().role("region")
-                .label_static(opencode_i18n::t!("ui.scrollView.ariaLabel")),
+            viewport.focusable(true).tab_index(-1).no_focus_ring().role("group")
+                .label_static(opencode_i18n::t!("ui.tool.execute.output")),
             stack,
         )
     };
@@ -364,10 +388,11 @@ pub(super) fn highlight_cache_bytes() -> usize {
                     .saturating_add(c.iter().map(HighlightEntry::retained_bytes).sum::<usize>())
             })
             .unwrap_or(0)
-    })
+    }).saturating_add(slot::cache_bytes()).saturating_add(shell_notice::cache_bytes())
 }
 
 pub(super) fn rest_trim(full_rest: bool) {
+    if full_rest { slot::clear_on_rest(); shell_notice::clear_on_rest(); }
     HIGHLIGHT_CACHE.with(|cell| {
         let Ok(mut cache) = cell.try_borrow_mut() else { return };
         if full_rest {
@@ -562,11 +587,14 @@ fn highlighted_code<S: TimelineHost>(p: &Pal, raw: &str, lang: &'static str, lim
 /// result, each with a copy button, scrolling together inside one region capped at [`MAX_H`]
 /// (`bash-scroll`, no scroll bar). The ring stays whole round all four corners, the scroll
 /// viewport clipped concentrically inside it.
-pub fn console<S: TimelineHost>(s: &S, p: &Pal, session: &str, id: &str, command: Option<(&str, Display, bool)>, out: &str) -> El {
+pub fn console<S: TimelineHost>(s: &S, p: &Pal, session: &str, id: &str, command: Option<(&str, Display, bool)>, out: &str, shared: Option<Arc<str>>) -> El {
     let mut stack = col().key("bash-body").w_full();
     let fold = command.map(|(_, d, _)| CommandFold::new(crate::disclosure::springing(s), s.knobs(), d));
     if let (Some((cmd, _, decorated)), Some(f)) = (command, fold) {
-        let words = f.words::<S>(p, id, cmd, decorated);
+        // A shimmering Shell title has the ordinary label width. Its static
+        // replacement uses a heavier font, so keep measuring that case.
+        let bold = f.display.busy() && (s.reduced_motion() || s.software_decorative_reduced());
+        let words = f.words::<S>(p, id, cmd, decorated || bold);
         let section = if f.display.mounted() {
             let (sess, cid) = (session.to_owned(), id.to_owned());
             let copy = move |s: &mut S| with_call(s, &sess, &cid, |c| c.summary().command().unwrap_or("").to_owned());
@@ -576,18 +604,25 @@ pub fn console<S: TimelineHost>(s: &S, p: &Pal, session: &str, id: &str, command
         };
         stack = stack.child(section);
     }
+    let fold = fold.map_or(ConsoleFold::Static, ConsoleFold::Command);
+    output_console(s, p, session, id, (out, shared), stack, fold)
+}
+
+fn output_console<S: TimelineHost>(s: &S, p: &Pal, session: &str, id: &str, (out, shared): (&str, Option<Arc<str>>), mut stack: El, fold: ConsoleFold) -> El {
     if !out.is_empty() {
         // A line break that ends the output opens no empty line, as in a `pre`.
-        let words = output_view::<S>(p, session, id, out, true);
+        let words = output_view_opt::<S>(p, session, Some(id), out, shared, true);
         let (sess, cid) = (session.to_owned(), id.to_owned());
-        let copy = move |s: &mut S| with_call(s, &sess, &cid, |c| super::plain::clean(&current_output(s, &c)).into_owned());
-        stack = stack.child(section(s, p, id, Part { name: "result", fill: p.layer1, label: opencode_i18n::t!("ui.message.copyOutput"), rule: command.is_some() }, words, copy));
+        let copy = move |s: &mut S| with_call(s, &sess, &cid, |c| super::plain::clean(&shell_notice::current_output(s, Some(&sess), &c)).into_owned());
+        let rule = matches!(fold, ConsoleFold::Command(_));
+        let result = section(s, p, id, Part { name: "result", fill: p.layer1, label: opencode_i18n::t!("ui.message.copyOutput"), rule }, words, copy);
+        stack = stack.child(if matches!(fold, ConsoleFold::Job(_)) { result.fill(Color::TRANSPARENT) } else { result });
     }
-    console_shell(p, stack, fold)
+    console_shell(p, stack, fold, false)
 }
 
 /// Reuses [`console`]'s card, hairline border, scroll viewport, and hover-reveal copy buttons
-/// to display an expanded background Code Mode script's JS code over its returned output or error
+/// to display an expanded background Code Mode script. Errors precede the code; successful output follows it
 /// (with JS/JSON syntax highlighting and JSON pretty-printing from `details`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn script_console<S: TimelineHost>(
@@ -601,15 +636,15 @@ pub(crate) fn script_console<S: TimelineHost>(
     copy_code: impl Fn(&mut S) -> Option<String> + 'static,
     copy_result: impl Fn(&mut S) -> Option<String> + 'static,
 ) -> El {
-    let mut stack = col().key("bash-body").w_full();
-    if let Some(src) = code {
+    let failed = matches!(result, Some((_, true)));
+    let code = code.map(|src| {
         let words = highlighted_code::<S>(p, src, "js", src.len());
-        stack = stack.child(section(s, p, notice_id, Part { name: "code", fill: p.bg_base, label: opencode_i18n::t!("ui.tool.execute.copyCode"), rule: false }, words, copy_code));
-    }
-    if let Some((raw, is_error)) = result {
+        section(s, p, notice_id, Part { name: "code", fill: p.bg_base, label: opencode_i18n::t!("ui.tool.execute.copyCode"), rule: failed }, words, copy_code)
+    });
+    let result = result.map(|(raw, is_error)| {
         let (fill, label, words) = if is_error {
             let tint = opencode_ui::palette::over(p.layer1, p.danger, if p.dark { 0.08 } else { 0.05 });
-            let w = log::visible::<S>(p, raw, TOOL_CODE, p.danger, true, 20.0);
+            let w = super::execute::report::<S>(p, raw);
             (tint, opencode_i18n::t!("ui.toolErrorCard.copyError"), w)
         } else {
             let (formatted, json_len) = if raw.len() <= MAX_JSON_FORMAT_BYTES {
@@ -620,13 +655,16 @@ pub(crate) fn script_console<S: TimelineHost>(
             let shown = if formatted.is_empty() { raw } else { formatted.as_str() };
             let w = match json_len {
                 Some(n) if shown.len() <= MAX_SYNTAX_BYTES => highlighted_code::<S>(p, shown, "json", n),
-                _ => output_view_opt::<S>(p, session, call_id, shown, true),
+                _ => output_view_opt::<S>(p, session, call_id, shown, None, true),
             };
             (p.layer1, opencode_i18n::t!("ui.tool.execute.copyOutput"), w)
         };
-        stack = stack.child(section(s, p, notice_id, Part { name: "result", fill, label, rule: code.is_some() }, words, copy_result));
-    }
-    console_shell(p, stack, None)
+        let part = Part { name: "result", fill, label, rule: !is_error && code.is_some() };
+        section(s, p, notice_id, part, words, copy_result)
+    });
+    let stack = col().key("bash-body").w_full();
+    let stack = if failed { stack.children(result).children(code) } else { stack.children(code).children(result) };
+    console_shell(p, stack, ConsoleFold::Static, failed)
 }
 
 /// Resolve by identity on a user action; mounting the card never clones a whole raw output.
@@ -646,22 +684,16 @@ pub fn with_call<S: TimelineHost, R>(s: &S, session: &str, id: &str, f: impl FnO
 }
 
 pub fn current_output<'a, S: TimelineHost>(s: &'a S, c: &Call<'a>) -> Cow<'a, str> {
-    match follow(c, |_| false).and_then(|(id, _)| s.shell_output(id)).filter(|s| !s.is_empty()) {
-        Some(live) => Cow::Borrowed(live),
-        None => output(c),
-    }
+    shell_notice::current_output(s, s.active_session_id(), c)
 }
 
-/// O(1) uncompressed byte length of [`current_output`] without decompressing cold payloads.
+/// Uncompressed byte length of [`current_output`] without decompressing cold payloads.
 pub fn current_output_len<S: TimelineHost>(s: &S, c: &Call<'_>) -> usize {
-    match follow(c, |_| false).and_then(|(id, _)| s.shell_output(id)).filter(|s| !s.is_empty()) {
-        Some(live) => live.len(),
-        None => super::output_len(c),
-    }
+    shell_notice::current_output_len(s, s.active_session_id(), c)
 }
 
 pub fn output_view<S: TimelineHost>(p: &Pal, session: &str, id: &str, raw: &str, shell: bool) -> El {
-    output_view_opt::<S>(p, session, Some(id), raw, shell)
+    output_view_opt::<S>(p, session, Some(id), raw, None, shell)
 }
 
 #[inline(never)]
@@ -679,17 +711,16 @@ fn excerpt_card_frame(p: &Pal, bytes: usize, save_btn: Option<El>, body_el: El) 
     col().w_full().padding(12.0).radius(6.0).fill(p.bg_base).border(0.5, p.ring).gap(4.0).child(head).child(body_el)
 }
 
-fn output_view_opt<S: TimelineHost>(p: &Pal, session: &str, id: Option<&str>, raw: &str, shell: bool) -> El {
+fn output_view_opt<S: TimelineHost>(p: &Pal, session: &str, id: Option<&str>, raw: &str, shared: Option<Arc<str>>, shell: bool) -> El {
     let (font, ink, lh) = if shell { (TOOL_CODE, p.muted, 20.0) } else { (crate::style::MD, p.text, 22.4) };
-    let view = |t: &str| log::visible::<S>(p, t, font, ink, shell, lh);
     match Excerpt::new(raw) {
-        Excerpt::Whole(t) => view(t),
+        Excerpt::Whole(t) => log::visible_shared::<S>(p, t, shared, font, ink, shell, lh),
         Excerpt::Ends { first, last, bytes } => {
             let save_btn = id.map(|id| {
                 let (session, id) = (session.to_owned(), id.to_owned());
                 save_raw_button_face(p).on_press(move |s: &mut S, tx: &mut Tx| s.save_tool_output(&session, &id, tx))
             });
-            excerpt_card_frame(p, bytes, save_btn, view(&format!("{first}\n…\n{last}")))
+            excerpt_card_frame(p, bytes, save_btn, log::visible::<S>(p, &format!("{first}\n…\n{last}"), font, ink, shell, lh))
         }
     }
 }
@@ -706,8 +737,8 @@ pub fn capped(content: El) -> El {
             .focusable(true)
             .tab_index(-1)
             .no_focus_ring()
-            .role("region")
-            .label_static(opencode_i18n::t!("ui.scrollView.ariaLabel")),
+            .role("group")
+            .label_static(opencode_i18n::t!("ui.tool.execute.output")),
         content,
     )
 }

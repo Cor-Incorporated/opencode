@@ -8,8 +8,16 @@ use super::*;
 /// `Tracked` state it reads, but the palette, the chrome, the language (its direction) and the
 /// plugins' sidebar items and measured scrollbar gutters, which are shared with its inner regions.
 pub(super) fn sidebar_region(s: &App, p: &Pal) -> El {
-    let inputs = sidebar::region_inputs(s, p);
-    rune::region_with("sidebar", inputs, || sidebar(s, p))
+    let perf_spans = crate::shell::perf::active_span_handle(s);
+    crate::shell::perf::spans::record_opt(
+        perf_spans.as_ref(),
+        crate::shell::perf::spans::VIEW_SIDEBAR,
+        Some("view.sidebar"),
+        || {
+            let inputs = sidebar::region_inputs(s, p);
+            rune::region_with("sidebar", inputs, || sidebar(s, p))
+        },
+    )
 }
 
 pub(super) fn pin_to_main(
@@ -67,7 +75,7 @@ pub(super) fn project_servers_stamp() -> impl std::hash::Hash {
     (crate::plugin_host::server_sources::version(), opencode_kit::model::project_sandboxes_version())
 }
 
-/// Top-level `Route::Home` cached region (tracks all `Tracked` / `StateSlots` reads automatically).
+/// Top-level Home cached region (tracks all `Tracked` / `StateSlots` reads automatically).
 pub(super) fn home_region(s: &App, p: &Pal, panel_sz: [f32; 2], win_sz: [f32; 2]) -> El {
     let inputs = (
         home::shared_stamp(s, p),
@@ -144,6 +152,7 @@ pub(super) fn settings_region(s: &App, p: &Pal, settings_sz: (f32, f32)) -> El {
         crate::speech::listening(s),
         (updater_rev, about_others, shortcuts_ver, active_renderer, project_servers_stamp()),
         crate::plugin_host::ui::view::settings_surfaces_version(s),
+        s.kernel.slots.version(&crate::settings::SETTINGS_SPLIT),
         [
             "settings",
             "settings-nav-groups",
@@ -153,5 +162,5 @@ pub(super) fn settings_region(s: &App, p: &Pal, settings_sz: (f32, f32)) -> El {
         ]
         .map(|k| opencode_ui::scroller::gutter(k) > 0.0),
     );
-    rune::region_with("settings-page", inputs, || crate::settings::page(s, p, settings_sz))
+    rune::region_with("settings-page", inputs, || crate::settings::render_page_lazy(s, p, settings_sz))
 }

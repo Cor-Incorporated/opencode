@@ -84,6 +84,7 @@ struct TabGridCache {
     vis: TabVis,
     style_sig: Option<RowStyleSig>,
     last_gen: u64,
+    last_row_offset: usize,
     last_snap: Weak<TerminalSnapshot>,
     /// Viewport-indexed rows from the previous build (`len <= slot_rows`).
     slots: Vec<SlotRow>,
@@ -123,6 +124,7 @@ fn pane_owns_tab(pane: &TerminalPane, tab_id: &str) -> bool {
 /// Drops cached `GRID_ROWS` for every tab where `is_visible(tab_id)` returns `false`,
 /// keeping active visible tabs 100% warm. Returns the number of evicted tab caches.
 pub fn trim_hidden_rows(is_visible: impl Fn(&str) -> bool) -> usize {
+    super::hover_cache::retain_tabs(&is_visible);
     GRID_ROWS.with_borrow_mut(|cache| {
         let before = cache.len();
         cache.retain(|tab_id, _| is_visible(tab_id));
@@ -142,6 +144,7 @@ pub fn clear_idle_rows(keep_tab: Option<&str>) -> usize {
 
 /// Immediately drops cached `GRID_ROWS` for a closed, exited, or LRU-evicted tab.
 pub(crate) fn evict_tab_rows(tab_id: &str) {
+    super::hover_cache::evict_tab(tab_id);
     GRID_ROWS.with_borrow_mut(|cache| {
         if cache.remove(tab_id).is_some() {
             shrink_outer(cache);
@@ -186,17 +189,31 @@ pub(crate) fn is_tab_active_in_grid(tab_id: &str) -> bool {
 /// Drops cached `GRID_ROWS` for `tab_id` unless another window or narrow view currently shows it.
 pub(crate) fn evict_tab_rows_if_hidden(tab_id: &str) {
     let now = Instant::now();
-    GRID_ROWS.with_borrow_mut(|cache| {
-        if cache.get(tab_id).is_some_and(|e| !vis_is_active(e.vis, now)) {
-            cache.remove(tab_id);
+    let evict = GRID_ROWS.with_borrow_mut(|cache| {
+        let active = cache.get(tab_id).is_some_and(|e| vis_is_active(e.vis, now));
+        if !active && cache.remove(tab_id).is_some() {
             shrink_outer(cache);
         }
+        !active
     });
+    if evict {
+        super::hover_cache::evict_tab(tab_id);
+    }
 }
 
 /// Whether `GRID_ROWS` currently retains any cached tab rows.
 pub(crate) fn has_cached_rows() -> bool {
     GRID_ROWS.with_borrow(|cache| !cache.is_empty())
+}
+
+/// Whether `GRID_ROWS` holds only `tab_id` and it is already marked wide/story-visible.
+pub(crate) fn only_cached_tab_is_shown(tab_id: &str) -> bool {
+    GRID_ROWS.with_borrow(|cache| {
+        cache.len() == 1
+            && cache
+                .get(tab_id)
+                .is_some_and(|e| matches!(e.vis, TabVis::Shown { narrow: false, .. }))
+    })
 }
 
 /// Zero-allocation visibility scan across tabs owned by `pane` (tabs owned by other windows in a
@@ -245,11 +262,15 @@ pub(crate) fn evict_expired_rows(pane: &TerminalPane, now: Instant, delay: Durat
             if !pane_owns_tab(pane, tab_id) {
                 return true;
             }
-            match entry.vis {
+            let keep = match entry.vis {
                 TabVis::Shown { narrow: false, .. } => true,
                 TabVis::Shown { at, narrow: true } => now < at + delay,
                 TabVis::Hidden { since } => now < since + delay,
+            };
+            if !keep {
+                super::hover_cache::evict_tab(tab_id);
             }
+            keep
         });
         let dropped = before.saturating_sub(cache.len());
         if dropped > 0 {
@@ -259,9 +280,9 @@ pub(crate) fn evict_expired_rows(pane: &TerminalPane, now: Instant, delay: Durat
     })
 }
 
-/// Approximate heap bytes retained by thread-local `GRID_ROWS` caches on the UI thread.
+/// Approximate heap bytes retained by thread-local `GRID_ROWS` and hover caches on the UI thread.
 pub(crate) fn estimated_bytes() -> usize {
-    GRID_ROWS.with_borrow(|cache| {
+    let rows_bytes = GRID_ROWS.with_borrow(|cache| {
         let mut total = cache
             .capacity()
             .saturating_mul(std::mem::size_of::<(String, TabGridCache)>() + 8);
@@ -289,7 +310,8 @@ pub(crate) fn estimated_bytes() -> usize {
             }
         }
         total
-    })
+    });
+    rows_bytes.saturating_add(super::hover_cache::estimated_bytes())
 }
 
 #[inline]
@@ -310,6 +332,7 @@ pub(super) fn build_rows(
     cell_h: f32,
     scale: f32,
     slot_rows: usize,
+    row_offset: usize,
     shown: bool,
     narrow: bool,
 ) -> Vec<Rc<GridRow>> {
@@ -328,6 +351,7 @@ pub(super) fn build_rows(
                 },
                 style_sig: None,
                 last_gen: u64::MAX,
+                last_row_offset: 0,
                 last_snap: Weak::new(),
                 slots: Vec::with_capacity(slot_rows),
                 scratch: Vec::with_capacity(slot_rows),
@@ -341,9 +365,10 @@ pub(super) fn build_rows(
             tab_cache.vis = TabVis::Hidden { since: now };
         }
 
-        // Tier 0: identical live snapshot Arc (via Weak to prevent ABA reuse) + generation + style + row count.
+        // Tier 0: identical live snapshot Arc (via Weak to prevent ABA reuse) + generation + offset + style + row count.
         if tab_cache.style_sig == Some(style_sig)
             && tab_cache.last_gen == snap_gen
+            && tab_cache.last_row_offset == row_offset
             && tab_cache.last_snap.upgrade().is_some_and(|prev| Arc::ptr_eq(&prev, snap))
             && tab_cache.slots.len() == slot_rows
         {
@@ -367,7 +392,7 @@ pub(super) fn build_rows(
         let mut rows = Vec::with_capacity(slot_rows);
 
         for idx in 0..slot_rows {
-            let Some(row_data) = snap.screen_rows.get(idx) else {
+            let Some(row_data) = snap.screen_rows.get(row_offset.saturating_add(idx)) else {
                 let blank = empty_row.get_or_insert_with(|| CachedGridRow {
                     row: Rc::new(GridRow::new(String::new(), Vec::new(), style)),
                     est_bytes: std::mem::size_of::<GridRow>(),
@@ -430,6 +455,7 @@ pub(super) fn build_rows(
             lookup.shrink_to(0);
         }
         tab_cache.last_gen = snap_gen;
+        tab_cache.last_row_offset = row_offset;
         tab_cache.last_snap = Arc::downgrade(snap);
         rows
     })

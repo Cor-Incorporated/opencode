@@ -201,7 +201,15 @@ impl opencode_ui::popup::PopupHost for App {
     }
 
     fn menu_footer(&self, p: &Pal, menu: &Menu) -> Vec<El> {
-        let Some(rest) = menu.tag_str().and_then(|t| t.strip_prefix("session.message\0")) else {
+        let Some(tag) = menu.tag_str() else {
+            return Vec::new();
+        };
+        if let Some(rest) = tag.strip_prefix("session.location\0")
+            && let Some((session, dir)) = rest.split_once('\0')
+        {
+            return crate::plugin_host::location_menu_slots(self, p, session, dir);
+        }
+        let Some(rest) = tag.strip_prefix("session.message\0") else {
             return Vec::new();
         };
         let Some((session, message)) = rest.split_once('\0') else {
@@ -224,11 +232,25 @@ pub(crate) fn modal_open_below_popup(s: &App) -> bool {
     s.kernel.overlays.entries().iter().any(|e| e.id != crate::settings::OVERLAY_ID)
         || s.composer_ext.attach.store.viewing.is_some()
         || s.timeline_fx.diagram.is_open()
-        || s.kernel.slots.get(&crate::files::FILES).has_fullscreen_video()
+        || crate::files::split::ready_module(s).is_some_and(|m| (m.has_fullscreen_video)(s))
         || session_view::tools::details_open(s)
         || (!s.narrow() && !s.picker_uses_presets() && s.pickers().open() == Some(crate::pickers::Kind::Model))
         || s.pickers().manage.is_some()
         || crate::surfaces::automations::delete_modal_open(s)
+        || crate::surfaces::automations::edit_modal_open(s)
         || crate::background_notice::is_open(s)
         || crate::deep_links::asking(s)
+}
+
+/// The drawn popup for the window's `CHROME_POPUP` layer. A hover-peeking sidebar is `.raise()`d
+/// over the panel (`view::sidebar`), and a raised subtree paints and hit-tests above the
+/// unraised overlay layers, so a row's context menu opened from the peek would sit under it
+/// (opencode#73986). Raise the popup too while the sidebar peeks; over a modal the popup is
+/// already lifted in its own raised modal scope.
+pub(crate) fn layer(s: &App, p: &Pal) -> Vec<El> {
+    let layer = view(s, p);
+    if !s.peek_state().shown() || modal_open_below_popup(s) {
+        return layer;
+    }
+    layer.into_iter().map(El::raise).collect()
 }

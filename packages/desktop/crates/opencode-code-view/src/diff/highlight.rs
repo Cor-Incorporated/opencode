@@ -2,7 +2,7 @@
 //! [`DiffHighlightProvider`] and byte-budgeted `Arc<str>` attached full-text LRU for [`DiffDocState`].
 
 use std::cell::RefCell;
-use std::collections::{HashMap, hash_map::Entry};
+use std::collections::{HashMap, HashSet, hash_map::Entry};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -37,6 +37,41 @@ pub const ACTIVE_FULL_TEXT_BYTES: usize = MAX_FULL_TEXT_BYTES;
 /// diffs pass `MAX_FULL_TEXT_BYTES` to preserve revision-exact snapshots.
 pub const MAX_DEFERRED_FULL_TEXT_BYTES: usize = 256 * 1024;
 const MAX_SPARSE_DIFF_LINES: u32 = 16_384;
+const SMALL_SET_MAX: usize = 16;
+type ChunkKey = (u32, Side, u32);
+
+/// Small-size linear set (0 B heap for `<= SMALL_SET_MAX` entries) promoting to a `HashSet` above it.
+enum SeenChunks {
+    Inline { buf: [ChunkKey; SMALL_SET_MAX], len: usize },
+    Heap(HashSet<ChunkKey>),
+}
+
+impl SeenChunks {
+    fn new() -> Self {
+        Self::Inline { buf: [(0, Side::Old, 0); SMALL_SET_MAX], len: 0 }
+    }
+
+    fn insert(&mut self, key: ChunkKey) -> bool {
+        match self {
+            Self::Inline { buf, len } => {
+                if buf[..*len].contains(&key) {
+                    return false;
+                }
+                if *len < SMALL_SET_MAX {
+                    buf[*len] = key;
+                    *len += 1;
+                    return true;
+                }
+                let mut set = HashSet::with_capacity(SMALL_SET_MAX * 2);
+                set.extend(buf.iter().copied());
+                let inserted = set.insert(key);
+                *self = Self::Heap(set);
+                inserted
+            }
+            Self::Heap(set) => set.insert(key),
+        }
+    }
+}
 
 fn source_fingerprint(text: &str) -> (u64, usize) {
     let mut h = DefaultHasher::new();
@@ -74,6 +109,11 @@ impl SharedLines {
     pub(crate) fn bytes(&self) -> usize { self.text.len().saturating_add(self.starts.len() * size_of::<u32>() * 2) }
 }
 
+#[inline]
+const fn side_slot(side: Side) -> usize {
+    match side { Side::Old => 0, Side::New => 1 }
+}
+
 pub(crate) struct DiffSyntaxData {
     doc: DiffDocGuard,
     content_id: u64,
@@ -81,6 +121,7 @@ pub(crate) struct DiffSyntaxData {
     last_hl_epoch: u64,
     last_web_gen: u64,
     chunks: ChunkMap<(u32, Side, u32)>,
+    recent: [Option<((u32, u32), Arc<HighlightChunk>)>; 2],
     pub(crate) attached: Vec<(usize, SharedLines)>,
     /// Unindexed `Side::New` texts kept for non-active files in single-file `only == Some(_)`
     /// diffs so switching files attaches text lazily without eager dual line tables.
@@ -93,7 +134,7 @@ pub(crate) struct DiffSyntaxData {
 
 impl DiffSyntaxData {
     pub(crate) fn empty() -> Self {
-        Self { doc: DiffDocGuard::new(), content_id: next_content_id(), has_pending: PendingFlag::default(), last_hl_epoch: 0, last_web_gen: rune_kit::syntax::web_ready_generation(), chunks: HashMap::new(), attached: Vec::new(), deferred: Vec::new(), source_fingerprints: Vec::new() }
+        Self { doc: DiffDocGuard::new(), content_id: next_content_id(), has_pending: PendingFlag::default(), last_hl_epoch: 0, last_web_gen: rune_kit::syntax::web_ready_generation(), chunks: HashMap::new(), recent: [None, None], attached: Vec::new(), deferred: Vec::new(), source_fingerprints: Vec::new() }
     }
 
     fn has_fallback_auto_chunks(&self) -> bool {
@@ -106,6 +147,7 @@ impl DiffSyntaxData {
             return false;
         }
         self.last_web_gen = ready_gen;
+        self.recent = [None, None];
         let mut stale_sessions: Vec<(u32, Side)> = Vec::new();
         let before = self.chunks.len();
         self.chunks.retain(|&(file, side, _), ch| {
@@ -190,19 +232,21 @@ impl DiffSyntaxData {
     }
 
     pub(crate) fn prewarm(&mut self, files: &[FileDiff], only: Option<usize>) {
+        self.recent = [None, None];
         let (doc_id, cid, epoch) = (self.doc.id(), self.content_id, settled_epoch());
-        let (mut seen, mut pending, mut budget) = (Vec::new(), Vec::new(), 96usize);
+        let (mut seen, mut pending, mut budget) = (SeenChunks::new(), Vec::new(), 96usize);
         for f in only.map_or(0..files.len(), |f| f..f.saturating_add(1).min(files.len())) {
+            if budget == 0 { break; }
             let Some(lang) = lang_for_path(files[f].path()) else { continue };
+            let mut cached_src = None;
             for l in files[f].hunks.iter().flat_map(|h| &h.lines) {
                 if budget == 0 { break; }
                 budget -= 1;
                 for side in [Side::Old, Side::New] {
                     let Some(n) = l.number(side) else { continue };
                     let (c, key) = (n.saturating_sub(1) / CHUNK_LINES, (f as u32, side, n.saturating_sub(1) / CHUNK_LINES));
-                    if seen.contains(&key) { continue; }
-                    seen.push(key);
-                    let src = self.attached.iter().find(|(i, _)| *i == f).map(|(_, s)| s);
+                    if !seen.insert(key) { continue; }
+                    let src = *cached_src.get_or_insert_with(|| self.attached.iter().find(|(i, _)| *i == f).map(|(_, s)| s));
                     let (ch, pend) = fetch_chunk(doc_id, cid, f, &files[f], src, lang, side, c, None, true);
                     if let Some((base, cap)) = pend {
                         let skey = SessionKey::Diff { doc: doc_id, file: f as u32, side };
@@ -226,9 +270,9 @@ impl DiffSyntaxData {
 pub(crate) struct DiffSyntax(RefCell<(SharedFileDiffs, DiffSyntaxData)>);
 
 impl DiffSyntax {
-    pub(crate) fn from_data(files: SharedFileDiffs, data: DiffSyntaxData) -> Rc<Self> { Rc::new(Self(RefCell::new((files, data)))) }
-    pub(crate) fn clear_files(&self) { self.0.borrow_mut().0 = empty_shared_files(); }
-    pub(crate) fn set_files(&self, files: SharedFileDiffs) { self.0.borrow_mut().0 = files; }
+    pub(crate) fn from_data(files: SharedFileDiffs, mut data: DiffSyntaxData) -> Rc<Self> { data.recent = [None, None]; Rc::new(Self(RefCell::new((files, data)))) }
+    pub(crate) fn clear_files(&self) { let mut g = self.0.borrow_mut(); g.0 = empty_shared_files(); g.1.recent = [None, None]; }
+    pub(crate) fn set_files(&self, files: SharedFileDiffs) { let mut g = self.0.borrow_mut(); g.0 = files; g.1.recent = [None, None]; }
     pub(crate) fn attached_bytes(&self) -> usize { self.0.borrow().1.attached_bytes() }
     pub(crate) fn has_pending(&self) -> bool {
         let d = &self.0.borrow().1;
@@ -241,6 +285,7 @@ impl DiffSyntax {
     pub(crate) fn take_data(&self) -> DiffSyntaxData {
         let mut g = self.0.borrow_mut();
         g.0 = empty_shared_files();
+        g.1.recent = [None, None];
         std::mem::replace(&mut g.1, DiffSyntaxData::empty())
     }
 
@@ -251,15 +296,24 @@ impl DiffSyntax {
         remove_diff_doc(d.doc.id());
         d.content_id = next_content_id();
         crate::clear_shrink_map(&mut d.chunks, floor);
+        d.recent = [None, None];
     }
 
     pub(crate) fn invalidate_for_files(&self, changed: usize, evicted: &[usize]) {
         let d = &mut self.0.borrow_mut().1;
         remove_diff_doc(d.doc.id());
         d.content_id = next_content_id();
+        d.recent = [None, None];
+        let evicted_set = (!d.chunks.is_empty() && evicted.len() > SMALL_SET_MAX)
+            .then(|| evicted.iter().copied().collect::<HashSet<usize>>());
         let mut any = false;
         for (&(f, _, _), ch) in d.chunks.iter_mut() {
-            if f as usize == changed || evicted.contains(&(f as usize)) {
+            let fi = f as usize;
+            let hit = fi == changed
+                || evicted_set
+                    .as_ref()
+                    .map_or_else(|| evicted.contains(&fi), |set| set.contains(&fi));
+            if hit {
                 if !ch.is_pending() { *ch = ch.as_pending(); }
                 any = true;
             } else { any |= ch.is_pending(); }
@@ -359,11 +413,21 @@ impl DiffSyntax {
                 }
             } else {
                 let mut keep = Vec::with_capacity(d.attached.len().min(1));
+                let total = d.attached.len().saturating_add(d.deferred.len());
+                let mut deferred_set = (d.attached.len() > 1 && total > SMALL_SET_MAX).then(|| {
+                    let mut set = HashSet::with_capacity(total);
+                    set.extend(d.deferred.iter().map(|(df, _)| *df));
+                    set
+                });
                 for (f, src) in d.attached.drain(..) {
                     if f == active {
                         keep.push((f, src));
                     } else {
-                        if !d.deferred.iter().any(|(df, _)| *df == f) {
+                        let is_new = deferred_set.as_mut().map_or_else(
+                            || !d.deferred.iter().any(|(df, _)| *df == f),
+                            |set| set.insert(f),
+                        );
+                        if is_new {
                             d.deferred.push((f, Arc::clone(&src.text)));
                         }
                         detached.push((f, src));
@@ -381,6 +445,7 @@ impl DiffSyntax {
             let active_u32 = active as u32;
             let mut evicted_chunks = Vec::new();
             if d.chunks.keys().any(|&(f, _, _)| f != active_u32) {
+                d.recent = [None, None];
                 let mut still_pending = false;
                 let prev = std::mem::take(&mut d.chunks);
                 for (k, ch) in prev {
@@ -445,14 +510,28 @@ impl DiffSyntax {
         let (files, d) = &mut *g;
         let _ = d.sync_web_syntax_gen();
         let (file, c, epoch) = (files.get(f)?, n.saturating_sub(1) / CHUNK_LINES, settled_epoch());
+        let (slot, fc) = (side_slot(side), (f as u32, c));
+        if let Some((cached_fc, ch)) = &d.recent[slot]
+            && *cached_fc == fc
+            && !ch.is_pending()
+        {
+            return Some(Arc::clone(ch));
+        }
         let (lang, key) = (lang_for_path(file.path())?, (f as u32, side, c));
         let prev = match d.chunks.get(&key) {
-            Some(ch) if !ch.is_pending() || d.last_hl_epoch == epoch => return Some(Arc::clone(ch)),
+            Some(ch) if !ch.is_pending() || d.last_hl_epoch == epoch => {
+                let hit = Arc::clone(ch);
+                d.recent[slot] = (!hit.is_pending()).then(|| (fc, Arc::clone(&hit)));
+                return Some(hit);
+            }
             other => other.cloned(),
         };
         let (built, _) = fetch_chunk(d.doc.id(), d.content_id, f, file, d.attached_src(f), lang, side, c, prev.as_ref(), false);
         if built.is_pending() { d.last_hl_epoch = epoch; d.has_pending.set(true); }
+        let trimmed = d.chunks.len() >= crate::MAX_HIGHLIGHT_CHUNKS;
         crate::insert_chunk(&mut d.chunks, key, Arc::clone(&built), |&(kf, _, kc)| kf == f as u32 && kc.abs_diff(c) <= crate::KEEP_CHUNK_RADIUS);
+        if trimmed { d.recent = [None, None]; }
+        d.recent[slot] = (!built.is_pending()).then(|| (fc, Arc::clone(&built)));
         if !built.is_pending() && d.has_pending.get() { d.has_pending.set(d.chunks.values().any(|ch| ch.is_pending())); }
         Some(built)
     }
@@ -473,21 +552,22 @@ impl DiffSyntax {
             let Some((lang, base, end)) = files.get(fi).and_then(|file| {
                 let (lang, (b, e, full)) = (lang_for_path(file.path())?, side_bounds(file, d.attached_src(fi), side)?);
                 (full || e - b <= MAX_SPARSE_DIFF_LINES).then_some((lang, b, e))
-            }) else { d.chunks.remove(&key); continue; };
+            }) else { d.chunks.remove(&key); d.recent = [None, None]; continue; };
             let first = c * CHUNK_LINES + 1;
             if first > end {
                 d.chunks.remove(&key);
+                d.recent = [None, None];
                 continue;
             }
             let (last, skey) = (((c + 1) * CHUNK_LINES).min(end), SessionKey::Diff { doc: doc_id, file: f, side });
             let live = has_job_for(skey, cid);
             match try_refresh_chunk(skey, lang, cid, base, first, last, d.chunks.get(&key).map(Arc::as_ref)) {
-                RefreshOutcome::Chunk(fresh) if !fresh.is_pending() || live => { still |= fresh.is_pending(); changed |= replace_chunk(&mut d.chunks, key, fresh); }
-                RefreshOutcome::Chunk(fresh) if near(f, c) && worker_available() => { changed |= replace_chunk(&mut d.chunks, key, fresh); push_recover(&mut recover, (fi, side, lang, base, end, last)); still = true; }
+                RefreshOutcome::Chunk(fresh) if !fresh.is_pending() || live => { still |= fresh.is_pending(); changed |= replace_chunk(d, key, fresh); }
+                RefreshOutcome::Chunk(fresh) if near(f, c) && worker_available() => { changed |= replace_chunk(d, key, fresh); push_recover(&mut recover, (fi, side, lang, base, end, last)); still = true; }
                 RefreshOutcome::Busy => (busy, still) = (true, true),
                 RefreshOutcome::Evicted if live => still = true,
                 RefreshOutcome::Evicted if near(f, c) && worker_available() => { push_recover(&mut recover, (fi, side, lang, base, end, last)); still = true; }
-                RefreshOutcome::Chunk(_) | RefreshOutcome::Evicted => { d.chunks.remove(&key); }
+                RefreshOutcome::Chunk(_) | RefreshOutcome::Evicted => { d.chunks.remove(&key); d.recent = [None, None]; }
             }
         }
         if !busy { d.last_hl_epoch = epoch; }
@@ -551,8 +631,8 @@ fn fetch_chunk(
     }
 }
 
-fn replace_chunk(chunks: &mut ChunkMap<(u32, Side, u32)>, key: (u32, Side, u32), fresh: Arc<HighlightChunk>) -> bool {
-    match chunks.entry(key) {
+fn replace_chunk(d: &mut DiffSyntaxData, key: (u32, Side, u32), fresh: Arc<HighlightChunk>) -> bool {
+    match d.chunks.entry(key) {
         Entry::Occupied(mut e) => {
             let o = e.get();
             let diff = !o.same_hashes(&fresh)
@@ -560,11 +640,13 @@ fn replace_chunk(chunks: &mut ChunkMap<(u32, Side, u32)>, key: (u32, Side, u32),
                 || o.is_fallback_auto() != fresh.is_fallback_auto();
             if diff {
                 e.insert(fresh);
+                d.recent = [None, None];
             }
             diff
         }
         Entry::Vacant(v) => {
             v.insert(fresh);
+            d.recent = [None, None];
             true
         }
     }
