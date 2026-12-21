@@ -11,7 +11,8 @@ use opencode_code_view::notes::LineRange;
 use opencode_code_view::{DiffDocState, EDGE_FADE, LINE_H};
 use opencode_ui::focus::FocusExt;
 use opencode_ui::palette::Pal;
-use opencode_ui::style::{INSTANT, UI_MED, UI_SMALL};
+use opencode_ui::style::{UI_MED, UI_SMALL};
+use opencode_ui::virtual_key::{with_prefixed_key, with_sanitized_key};
 use rune::{Color, El, GrowthSpec, SelectedText, SelectionChange, Tx, col, el, row, text};
 use rune_kit::diff::Side;
 
@@ -69,16 +70,16 @@ pub(super) enum FlatEntry {
     },
 }
 
-pub(super) struct NarrowPlan {
-    pub slots: Vec<FileSlot>,
-    pub total_rows: usize,
-    pub open_count: usize,
-    pub keys_version: u64,
+pub(in super::super) struct NarrowPlan {
+    pub(super) slots: Vec<FileSlot>,
+    pub(super) total_rows: usize,
+    pub(super) open_count: usize,
+    pub(super) keys_version: u64,
 }
 
 impl NarrowPlan {
     #[inline(never)]
-    pub(super) fn build(sr: &SessionReview, touch: bool) -> Self {
+    pub(in super::super) fn build(sr: &SessionReview, touch: bool) -> Self {
         let mut order: Vec<usize> = (0..sr.meta.len()).collect();
         order.sort_unstable_by_key(|&i| (sr.meta[i].listed, i));
         let open_diffs = sr.narrow.open_diffs();
@@ -130,6 +131,20 @@ impl NarrowPlan {
             open_count: open_diffs.len(),
             keys_version: hasher.finish(),
         }
+    }
+
+    pub(in super::super) fn estimated_bytes(&self) -> usize {
+        let vec_bytes = self
+            .slots
+            .capacity()
+            .saturating_mul(std::mem::size_of::<FileSlot>());
+        let str_bytes = self.slots.iter().fold(0usize, |acc, s| {
+            acc.saturating_add(s.encoded.len())
+                .saturating_add(2 * std::mem::size_of::<usize>())
+        });
+        std::mem::size_of::<Self>()
+            .saturating_add(vec_bytes)
+            .saturating_add(str_bytes)
     }
 
     pub(super) fn resolve(&self, flat_idx: usize) -> Option<FlatEntry> {
@@ -227,7 +242,7 @@ pub(super) fn narrow_doc<'a>(
         .or_else(|| sr.narrow.diff(path))
 }
 
-pub(super) fn format_row_key(kind: char, encoded: &str, suffix: Option<&str>) -> String {
+fn format_row_key(kind: char, encoded: &str, suffix: Option<&str>) -> String {
     let extra = suffix.map_or(0, |s| 1 + s.len());
     let mut out = String::with_capacity(5 + encoded.len() + extra);
     out.push_str("nr:");
@@ -316,8 +331,16 @@ pub(super) fn estimate_flat_row(
     }
 }
 
+/// Formats `"{prefix}{encoded}[:{suffix}]"` into a 256-byte stack buffer for zero-alloc key
+/// probes (`memo` lookups and `virtual_rows_key_with` emissions), falling back to a heap
+/// `String` only when the formatted key exceeds 256 bytes.
 #[inline]
-fn emit_row_key(prefix: &[u8; 5], encoded: &str, suffix: Option<&str>, emit: &mut dyn FnMut(&str)) {
+pub(super) fn with_row_key<R>(
+    prefix: &[u8; 5],
+    encoded: &str,
+    suffix: Option<&str>,
+    f: impl FnOnce(&str) -> R,
+) -> R {
     let extra = suffix.map_or(0, |s| 1 + s.len());
     let total = 5 + encoded.len() + extra;
     if total <= 256 {
@@ -333,11 +356,16 @@ fn emit_row_key(prefix: &[u8; 5], encoded: &str, suffix: Option<&str>, emit: &mu
             pos += s.len();
         }
         if let Ok(key) = std::str::from_utf8(&buf[..pos]) {
-            emit(key);
+            return f(key);
         }
-        return;
     }
-    emit(&format_row_key(prefix[3] as char, encoded, suffix));
+    let owned = format_row_key(prefix[3] as char, encoded, suffix);
+    f(&owned)
+}
+
+#[inline]
+fn emit_row_key(prefix: &[u8; 5], encoded: &str, suffix: Option<&str>, emit: &mut dyn FnMut(&str)) {
+    with_row_key(prefix, encoded, suffix, emit);
 }
 
 #[inline(never)]
@@ -525,8 +553,7 @@ pub(super) fn prepare_unwrapped_list(id: &str, sr: &SessionReview) -> (String, b
 
 #[inline(never)]
 pub(super) fn unwrapped_item_frame(path: &str, trig: El, open_children: Option<(El, El)>) -> El {
-    let item = col()
-        .key(format!("narrow-review-item-{path}"))
+    let item = with_prefixed_key("narrow-review-item-", path, |k| col().key(k))
         .w_full()
         .child(trig);
     match open_children {
@@ -558,6 +585,7 @@ pub(super) fn unwrapped_rows_base() -> El {
         .label_static(opencode_i18n::t!("rune.diff.label"))
 }
 
+
 #[inline(never)]
 pub(super) fn wrap_unwrapped_content(path: &str, wrap: bool, rows: El) -> El {
     if wrap {
@@ -565,14 +593,11 @@ pub(super) fn wrap_unwrapped_content(path: &str, wrap: bool, rows: El) -> El {
     } else {
         // Horizontal-only viewport (`ScrollAxes::X`): vertical touch/trackpad gestures pass
         // straight through to the outer `narrow-review-scroll` without trapping.
-        el().key(format!(
-            "narrow-review-diff-x-{}",
-            path.replace(['/', '\\', ':'], "_")
-        ))
-        .w_full()
-        .scroll_x()
-        .scroll_edge_fade(EDGE_FADE)
-        .child(rows)
+        with_sanitized_key("narrow-review-diff-x-", path, |k| el().key(k))
+            .w_full()
+            .scroll_x()
+            .scroll_edge_fade(EDGE_FADE)
+            .child(rows)
     }
 }
 
@@ -593,7 +618,6 @@ pub(super) fn unwrapped_more_button_face(p: &Pal, step: usize, touch: bool) -> E
         .fill(p.layer2)
         .hover(p.hover)
         .press(p.pressed)
-        .hover_motion(INSTANT, INSTANT)
         .child(text(more_label).font(UI_MED).color(p.text))
 }
 
@@ -614,7 +638,6 @@ pub(super) fn unwrapped_open_button_face(p: &Pal, touch: bool) -> El {
         .fill(p.layer2)
         .hover(p.hover)
         .press(p.pressed)
-        .hover_motion(INSTANT, INSTANT)
         .child(text(open_label).font(UI_MED).color(p.text))
 }
 

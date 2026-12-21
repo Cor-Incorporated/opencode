@@ -1,9 +1,9 @@
 //! Persisted terminal workspace models (`StoredPty`, `StoredWorkspace`) and base64url key codec.
 
-use opencode_kit::json::__serde::de::{self, Deserialize};
+use opencode_kit::json::__serde::de::Deserialize;
 use opencode_kit::json::__serde::ser::{Serialize, SerializeMap, Serializer};
 use opencode_kit::json::lenient::{
-    KeyStr, LenientBool, LenientI64, LenientString, LenientU64, lenient_arms, map_visitor,
+    KeyStr, LenientBool, LenientI64, LenientString, LenientU64, StrictIgnored, map_visitor,
     seq_visitor,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -205,29 +205,6 @@ impl Serialize for StoredWorkspace {
     }
 }
 
-/// Zero-alloc strict ignorer using `deserialize_any` so unpaired surrogate escapes (e.g.
-/// `\uD800`) and overflowed numbers (e.g. `1e999`) are rejected identically to
-/// `serde_json::Value`, unlike `serde::de::IgnoredAny`.
-struct StrictIgnored;
-
-impl<'de> Deserialize<'de> for StrictIgnored {
-    fn deserialize<D: de::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        struct V;
-        impl<'de> de::Visitor<'de> for V {
-            lenient_arms!(StrictIgnored, StrictIgnored);
-            fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                while seq.next_element::<StrictIgnored>()?.is_some() {}
-                Ok(StrictIgnored)
-            }
-            fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                while map.next_entry::<KeyStr<'de>, StrictIgnored>()?.is_some() {}
-                Ok(StrictIgnored)
-            }
-        }
-        d.deserialize_any(V)
-    }
-}
-
 struct MetaPty(Option<StoredPty>);
 map_visitor!('de, MetaPty, MetaPty(None), |map| {
     let mut id: Option<String> = None;
@@ -395,9 +372,19 @@ pub(super) fn row_key(server_base: &str, dir: &str) -> String {
     format!("workspace:{server_base}:{}", base64url_encode(dir.as_bytes()))
 }
 
-pub(super) fn row_dir(key: &str, server_base: &str) -> Option<String> {
-    let encoded = key.strip_prefix("workspace:")?.strip_prefix(server_base)?.strip_prefix(':')?;
-    String::from_utf8(base64url_decode(encoded)?).ok()
+/// Splits a `workspace:<server>:<base64url(directory)>` row key from the right so colons inside
+/// server URLs (scheme, IPv6 literals, custom ports) stay intact.
+pub fn split_workspace_row_key(key: &str) -> Option<(&str, &str)> {
+    let rest = key.strip_prefix("workspace:")?;
+    let (server_base, encoded) = rest.rsplit_once(':')?;
+    (!server_base.is_empty()).then_some((server_base, encoded))
+}
+
+pub(super) fn decode_encoded_dir(encoded: &str) -> Option<String> {
+    if encoded.is_empty() {
+        return None;
+    }
+    String::from_utf8(base64url_decode(encoded)?).ok().filter(|d| !d.is_empty())
 }
 
 fn base64url_encode(bytes: &[u8]) -> String {
@@ -438,11 +425,17 @@ fn base64url_decode(s: &str) -> Option<Vec<u8>> {
         let v1 = val(chunk[1])?;
         match chunk.len() {
             2 => {
+                if (v1 & 0x0f) != 0 {
+                    return None;
+                }
                 let n = (v0 << 18) | (v1 << 12);
                 out.push((n >> 16) as u8);
             }
             3 => {
                 let v2 = val(chunk[2])?;
+                if (v2 & 0x03) != 0 {
+                    return None;
+                }
                 let n = (v0 << 18) | (v1 << 12) | (v2 << 6);
                 out.push((n >> 16) as u8);
                 out.push((n >> 8) as u8);
