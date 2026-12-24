@@ -12,7 +12,7 @@ use std::sync::OnceLock;
 
 use opencode_kit::model::{Compaction, CompactionStatus, Tokens};
 use rune::{AnimExt, Color, Curve, Cursor, Cycle, Easing, Effect, El, LoopSpec, Spring, SpringPair, Transition, Tx, col, el, row, text};
-use unicode_segmentation::UnicodeSegmentation;
+use rune::text::segmenter::grapheme_indices;
 
 use crate::TimelineHost;
 use crate::focus::FocusExt;
@@ -92,7 +92,7 @@ fn view_impl<S: TimelineHost>(s: &S, p: &Pal, c: &Compaction, piece: Piece, run:
 }
 
 type MermaidStamp = (Option<u64>, u64);
-type AsyncStamp = Option<(Option<u64>, Option<MermaidStamp>)>;
+type AsyncStamp = Option<(Option<u64>, Option<MermaidStamp>, Option<u64>)>;
 
 #[inline(never)]
 fn hash_memo_stamp(
@@ -142,6 +142,7 @@ mod ops {
         fn expanded(&self) -> &Disclosures;
         fn math_client(&self) -> Option<&rune_kit::math::Client>;
         fn diagrams(&self) -> &Diagrams;
+        fn code_blocks_version(&self) -> u64;
         fn markdown_width(&self, body: &str) -> (f32, bool);
         fn reduced_motion(&self) -> bool;
         fn is_settled_software(&self) -> bool;
@@ -156,6 +157,7 @@ mod ops {
         fn expanded(&self) -> &Disclosures { <S as TimelineHost>::expanded(self) }
         fn math_client(&self) -> Option<&rune_kit::math::Client> { <S as TimelineHost>::math_client(self) }
         fn diagrams(&self) -> &Diagrams { <S as TimelineHost>::diagrams(self) }
+        fn code_blocks_version(&self) -> u64 { <S as TimelineHost>::code_blocks_version(self) }
         fn markdown_width(&self, body: &str) -> (f32, bool) { crate::timeline::group_hash::markdown_width(self, body) }
         fn reduced_motion(&self) -> bool { <S as TimelineHost>::reduced_motion(self) }
         fn is_settled_software(&self) -> bool { <S as TimelineHost>::is_settled_software(self) }
@@ -169,9 +171,7 @@ mod ops {
 
 #[inline(never)]
 fn memo_stamp_ops(s: &dyn ops::CompactionOps, c: &Compaction, piece: Piece, run: Run) -> u64 {
-    let state = (piece == Piece::Quiet)
-        .then(|| s.expanded().get_parts("cmp-", &c.id, "-quiet"))
-        .flatten();
+    let state = (piece == Piece::Quiet).then(|| s.expanded().get_parts("cmp-", &c.id, "-quiet")).flatten();
     let open = state == Some(crate::disclosure::Disclosure::Open);
     let shutting = matches!(state, Some(crate::disclosure::Disclosure::Shutting { .. }));
     let (async_ver, width_bits) = if open || shutting {
@@ -181,9 +181,10 @@ fn memo_stamp_ops(s: &dyn ops::CompactionOps, c: &Compaction, piece: Piece, run:
             m.hold();
         }
         let math_ver = has_math.then(crate::timeline::math_version_tracked);
-        let hidden = crate::timeline::group_hash::has_mermaid_fence(body).then(|| (s.diagrams().open_id(), rune_kit::mermaid::web_ready_generation()));
+        let has_fence = body.contains("```") || body.contains("~~~");
+        let hidden = (has_fence && crate::timeline::group_hash::has_mermaid_fence(body)).then(|| (s.diagrams().open_id(), rune_kit::mermaid::web_ready_generation()));
         let (w, _) = s.markdown_width(body);
-        (Some((math_ver, hidden)), w.to_bits())
+        (Some((math_ver, hidden, has_fence.then(|| s.code_blocks_version()))), w.to_bits())
     } else {
         (None, 0)
     };
@@ -551,7 +552,8 @@ fn quiet_label(p: &Pal, running: bool, open: bool, start: f64, [calm, software, 
     // its consonant (Bengali); a space where they part goes with the endings, so it is drawn
     // whatever the text does with a run's trailing space (Hindi).
     let (running_w, done_w) = (opencode_i18n::t!("ui.messagePart.compaction.running"), opencode_i18n::t!("ui.messagePart.compaction.done"));
-    let shared = running_w.grapheme_indices(true).zip(done_w.graphemes(true)).take_while(|((_, a), b)| a == b).last().map_or(0, |((at, g), _)| at + g.len());
+    let shared = grapheme_indices(running_w).zip(grapheme_indices(done_w))
+        .take_while(|((_, a), (_, b))| a == b).last().map_or(0, |((at, g), _)| at + g.len());
     let shared = running_w[..shared].trim_end().len();
     let (stem, ing, ed) = (&running_w[..shared], &running_w[shared..], &done_w[shared..]);
     let width = |w: &str| rune::text::measure(w, &[], UI, None).0;

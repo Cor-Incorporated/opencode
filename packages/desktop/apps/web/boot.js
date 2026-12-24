@@ -349,6 +349,23 @@ function applyInitialAppearance() {
   root.dataset.sidebar = sidebarOpen ? 'open' : 'closed';
   if (sidebarOpen && sidebarWidth !== null) root.style.setProperty('--sk-side-w', `${sidebarWidth}px`);
   root.dataset.mobileTitlebar = mobileTitlebar;
+  // iOS Home Screen apps can report navigator.standalone === true while display-mode is false.
+  if (typeof navigator !== 'undefined' && navigator.standalone === true) root.dataset.standalone = 'true';
+  // Use `resizes-content` on Android to avoid Chromium/Brave's `visualViewport.height`
+  // bottom-toolbar gap while keeping iOS Safari 27.3+ and desktop on `resizes-visual`.
+  if (typeof document !== 'undefined' && typeof navigator !== 'undefined'
+    && (navigator.userAgentData?.platform === 'Android' || /\bAndroid\b/i.test(navigator.userAgent ?? ''))) {
+    const viewport = document.querySelector('meta[name="viewport"]');
+    if (viewport) {
+      const raw = viewport.getAttribute('content');
+      const content = raw ?? '';
+      const trimmed = content.trim().replace(/[,\s]+$/, '');
+      const next = /\binteractive-widget\s*=/i.test(content)
+        ? content.replace(/\binteractive-widget\s*=\s*resizes-visual\b/i, 'interactive-widget=resizes-content')
+        : (trimmed ? `${trimmed},interactive-widget=resizes-content` : 'interactive-widget=resizes-content');
+      if (next !== raw) viewport.setAttribute('content', next);
+    }
+  }
 }
 if (!needsSlash) applyInitialAppearance();
 
@@ -412,7 +429,8 @@ function dispatchLocale(event) {
     } else if (fx === 'refresh') {
       if (statusState.kind === 'loading' || (statusState.kind === 'error' && statusState.key)) setStatus(statusState);
     } else if (fx === 'fetch') {
-      fetch(`i18n/${state.id}.json`, { credentials: 'same-origin', redirect: 'manual' })
+      const localeUrl = PAGE.build ? `i18n/${state.id}.json?b=${encodeURIComponent(PAGE.build)}` : `i18n/${state.id}.json`;
+      fetch(localeUrl, { credentials: 'same-origin', redirect: 'manual' })
         .then(async r => {
           if (r.type === 'opaqueredirect' || !r.ok) { dispatchLocale({ type: 'fail' }); return; }
           const raw = await r.text();
@@ -421,7 +439,8 @@ function dispatchLocale(event) {
         .catch(() => dispatchLocale({ type: 'fail' }));
     } else if (fx.type === 'install') {
       window.opencodeInitialLocale = [state.id, fx.raw];
-      messages = fx.parsed;
+      const bootMessages = Array.isArray(fx.parsed) ? fx.parsed[1] : fx.parsed;
+      messages = bootMessages && typeof bootMessages === 'object' && !Array.isArray(bootMessages) ? bootMessages : {};
     } else if (fx.type === 'resolve') {
       fx.fn?.();
     }
