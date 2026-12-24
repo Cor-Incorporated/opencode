@@ -730,9 +730,12 @@ describe("PAIR: the core facts the media gate rests on", () => {
 
   test("an automation asks whether a tool may be used at all with the bare pattern `*` first, which names no model", () => {
     const code = src("core/src/automation/code.ts")
-    expect(code).toMatch(/action: item,\s*resources: Array\.dedupe\(\[\s*"\*",/)
+    expect(code).toMatch(
+      /const request = \(item: string\) => \(\{\s*action: item,\s*resources: Array\.dedupe\(\[\s*"\*",/,
+    )
+    expect(code).toContain("...(invocation ?? { sessionID: session.id, agent: agent.id }),")
     expect(code).toContain(
-      'permission.assertNotDenied({ action: item, resources: ["*"], sessionID: session.id, agent: agent.id })',
+      "yield* Effect.forEach(all, (item) => permission.assertNotDenied(request(item), patternOptions), { discard: true })",
     )
   })
 
@@ -747,18 +750,24 @@ describe("PAIR: the core facts the media gate rests on", () => {
     const mediaEnd = resolverText.indexOf("\nconst ", mediaStart + 1)
     const media = resolverText.slice(mediaStart, mediaEnd === -1 ? undefined : mediaEnd)
     expect(media.indexOf("const fromCatalogMedia")).toBe(0)
-    expect(media).toContain("try: (): LanguageModel | MediaModel => module.model(resolved.modelID ?? resolved.id, settings),")
+    expect(media).toContain("const runtime = yield* constructPackageModel(resolved, module, settings)")
+    const constructStart = resolverText.indexOf("const constructPackageModel")
+    const constructEnd = resolverText.indexOf("\nconst ", constructStart + 1)
+    const construct = resolverText.slice(constructStart, constructEnd === -1 ? undefined : constructEnd)
+    expect(construct.indexOf("const constructPackageModel")).toBe(0)
+    expect(construct).toContain("try: () => module.model(resolved.modelID ?? resolved.id, settings),")
     // `extraBody` reaches the request body under `body` (the channel the gate reads as body.model after extraBody.model).
     expect(resolverText).toContain(
       "body: isRecord(mapped.extraBody) ? Provider.mergeOverlay(mapped.extraBody, resolved.body) : resolved.body,",
     )
     // How the overlays compose: a selected variant's over the model's (`withVariant`), the model's options over the
-    // provider's (`prepare`); `#default` selects no variant.
+    // provider's inherited connection settings (`prepare`); `#default` selects no variant.
     const resolver = src("core/src/model-resolver.ts")
     expect(resolver).toContain('const id = variantID === "default" ? undefined : variantID')
     expect(resolver).toContain("body: Provider.mergeOverlay(model.body, variant.body),")
+    expect(resolver).toContain("const defaults = inheritedSettings(provider, selectedVariant.package)")
     expect(resolver).toContain(
-      "const settings = Provider.mergeOverlay(provider?.settings, Provider.modelSettings(selectedVariant.settings))",
+      "const settings = Provider.mergeOverlay(defaults, Provider.modelSettings(selectedVariant.settings))",
     )
     // A `model` among the settings travels as a native provider option, and the media protocols merge those after the
     // model.
