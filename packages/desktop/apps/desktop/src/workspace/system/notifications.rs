@@ -28,7 +28,6 @@ pub use opencode_feature_notifications::{
 };
 
 use opencode_kernel::{Feature, KernelBuilder, Slot};
-use opencode_kit::client::Server;
 use opencode_kit::servers::ServerKey;
 use rune::Tx;
 
@@ -110,7 +109,7 @@ pub(crate) fn seen_routed(s: &mut App) {
     #[cfg(all(target_arch = "wasm32", rune_wasm_split))]
     {
         if let Some(m) = split::ready_module(s) { (m.seen_routed)(s); return; }
-        if !split::has_pending_session_items(s) { return; }
+        if !split::has_pending_session_items(s) && !split::can_close_sw(s) { return; }
         if let Some((server, root)) = resolve_routed_session(s) {
             split::drop_pending_for_session(s, &server, &root);
         }
@@ -128,13 +127,6 @@ impl NotificationsHost for App {
 
     fn notification_prefs(&self) -> Kinds {
         self.settings.notify
-    }
-
-    fn live_server(&self) -> Option<&Server> {
-        match &*self.source {
-            crate::Source::Live { server, .. } => Some(server),
-            crate::Source::Fixture => None,
-        }
     }
 
     fn is_window_focused(&self) -> bool {

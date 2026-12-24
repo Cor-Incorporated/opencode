@@ -150,32 +150,44 @@ fn folded() -> Case {
     Case::Folded(rune_kit::search::Fold::for_language(opencode_i18n::locale().tag()))
 }
 
+/// Function pointer matching `rune_kit::markdown::find_with`, supplied by `find` on `wasm32`.
+#[cfg(target_arch = "wasm32")]
+pub type MarkdownFindFn = fn(&str, &str, Case, markdown::Dialect) -> Vec<Vec<Range<usize>>>;
+
 /// Matches of `query` in a reply's text as drawn, folded as the interface's language searches:
 /// source byte ranges per match, as `markdown::find` gives them, with an outline's matches in the
 /// words it shows.
-pub fn find(body: &str, query: &str) -> Vec<Vec<Range<usize>>> {
-    #[cfg(not(all(target_arch = "wasm32", rune_wasm_split)))]
-    { find_impl(body, query) }
-    #[cfg(all(target_arch = "wasm32", rune_wasm_split))]
-    { split_bridge::find(body, query) }
+#[cfg(not(target_arch = "wasm32"))]
+pub fn find(body: &str, query: &str) -> Vec<Vec<Range<usize>>> { find_impl(body, query) }
+
+/// Matches of `query` in a reply's text as drawn, using caller-supplied `find_md` on `wasm32`.
+#[cfg(target_arch = "wasm32")]
+pub fn find_with(body: &str, query: &str, find_md: MarkdownFindFn) -> Vec<Vec<Range<usize>>> {
+    #[cfg(not(rune_wasm_split))] { find_impl(body, query, find_md) }
+    #[cfg(rune_wasm_split)] { split_bridge::find(body, query, find_md) }
 }
 
-fn find_impl(body: &str, query: &str) -> Vec<Vec<Range<usize>>> {
+fn find_impl(body: &str, query: &str, #[cfg(target_arch = "wasm32")] find_md: MarkdownFindFn) -> Vec<Vec<Range<usize>>> {
+    #[cfg(not(target_arch = "wasm32"))]
+    let find_md = markdown::find_with;
     let case = folded();
     let Some(segs) = split_impl(body, false) else {
-        return markdown::find_with(body, query, case, crate::style::REPLY_DIALECT);
+        return find_md(body, query, case, crate::style::REPLY_DIALECT);
     };
     let mut out = Vec::new();
     for seg in segs {
         match seg {
             Seg::Md(r) => out.extend(
-                markdown::find_with(&body[r.clone()], query, case, crate::style::REPLY_DIALECT)
+                find_md(&body[r.clone()], query, case, crate::style::REPLY_DIALECT)
                     .into_iter()
                     .map(|m| shift(m, r.start)),
             ),
             Seg::Ui { src_at, nodes, .. } => {
                 for (at, piece) in inline::pieces(body, src_at, &nodes) {
+                    #[cfg(not(target_arch = "wasm32"))]
                     out.extend(inline::find(piece, query).into_iter().map(|m| shift(m, at)));
+                    #[cfg(target_arch = "wasm32")]
+                    out.extend(inline::find(piece, query, find_md).into_iter().map(|m| shift(m, at)));
                 }
             }
         }
@@ -231,6 +243,7 @@ struct MdSegArgs<'a> {
     body: &'a str,
     fade: f32,
     live: bool,
+    reply_streaming: bool,
     animate: bool,
     width: f32,
     marks: &'a [MdHighlight<'a>],
@@ -269,7 +282,7 @@ mod reply_ops {
     };
     use crate::TimelineHost;
     use crate::palette::Pal;
-    use crate::style::{CodeWrap, markdown_style, markdown_styled, markdown_styled_wrap_scanned};
+    use crate::style::{CodeWrap, SplitMarkdownOpts, markdown_style, markdown_styled, markdown_styled_wrap_split};
 
     pub(super) trait GenuiReplyOps: 'static {
         fn width_for(&self, session: &str) -> f32;
@@ -286,10 +299,16 @@ mod reply_ops {
         fn width_for(&self, session: &str) -> f32 { width_for(self, Some(session)) }
         fn streaming_motion(&self) -> bool { crate::style::streaming_motion(self) }
         fn md_segment(&self, p: &Pal, a: &MdSegArgs<'_>, links: Option<CodeLinks>) -> El {
-            markdown_styled_wrap_scanned::<S>(
+            markdown_styled_wrap_split::<S>(
                 p, a.body, a.fade, a.live, a.animate, markdown_style(p, p.text, a.width), a.marks,
                 crate::copied::shared(self), || None, || Some(crate::images::md_media(self, a.session)),
-                a.chips, None, links, CodeWrap::of(self, a.seg_scope), None, None, a.heading_offset,
+                a.chips, None, links, CodeWrap::of(self, a.seg_scope), None, None,
+                SplitMarkdownOpts {
+                    table_key: None,
+                    code_index_offset: 0, diff_index_offset: 0,
+                    heading_level_offset: a.heading_offset,
+                    windowed: false, reply_streaming: a.reply_streaming,
+                },
             )
         }
         fn outline(&self, p: &Pal, a: &OutlineArgs<'_>, marks: Vec<inline::Mark>) -> El {
@@ -336,6 +355,7 @@ fn reply_in_inner(s: &dyn reply_ops::GenuiReplyOps, p: &Pal, a: ReplyInArgs<'_>,
                         body: &src[r.clone()],
                         fade: seg_fade,
                         live: seg_live,
+                        reply_streaming: streaming,
                         animate,
                         width,
                         marks: &marks,
@@ -605,8 +625,7 @@ mod split_bridge {
     use std::rc::Rc;
     use opencode_ui::virtual_key::with_u64_key;
     use rune::{El, Tracked, Tx, col, row, text};
-    use rune_kit::markdown;
-    use super::{ReplyInArgs, Seg, find_impl, folded, has_ui_fence, reply_in_impl, split_impl, standalone_impl};
+    use super::{MarkdownFindFn, ReplyInArgs, Seg, find_impl, folded, has_ui_fence, reply_in_impl, split_impl, standalone_impl};
     use crate::focus::FocusExt;
     use crate::palette::Pal;
     use crate::style::{UI, markdown_style, markdown_styled};
@@ -616,11 +635,12 @@ mod split_bridge {
     pub enum GenuiLoadState { #[default] Idle, Loading, Ready, Failed { stale: bool } }
 
     type ReplyInFn = fn(&dyn Any, &Pal, ReplyInArgs<'_>, &mut dyn FnMut() -> f32) -> Option<El>;
+    type FindFn = fn(&str, &str, MarkdownFindFn) -> Vec<Vec<Range<usize>>>;
 
     #[derive(Clone, Copy)]
     struct GenuiHooks {
         split: fn(&str, bool) -> Option<Vec<Seg>>,
-        find: fn(&str, &str) -> Vec<Vec<Range<usize>>>,
+        find: FindFn,
         reply_in: ReplyInFn,
         standalone: fn(&Pal, &str, f32, bool) -> Option<El>,
     }
@@ -708,10 +728,10 @@ mod split_bridge {
         None
     }
 
-    pub(super) fn find(body: &str, query: &str) -> Vec<Vec<Range<usize>>> {
-        if let Some(h) = HOOKS.get() { return (h.find)(body, query); }
+    pub(super) fn find(body: &str, query: &str, find_md: MarkdownFindFn) -> Vec<Vec<Range<usize>>> {
+        if let Some(h) = HOOKS.get() { return (h.find)(body, query, find_md); }
         if has_ui_fence(body) { DEFERRED_FIND.set(true); defer_load(); }
-        markdown::find_with(body, query, folded(), crate::style::REPLY_DIALECT)
+        find_md(body, query, folded(), crate::style::REPLY_DIALECT)
     }
 
     pub(super) fn reply_in<S: TimelineHost>(s: &S, p: &Pal, a: ReplyInArgs<'_>, fade: impl FnOnce() -> f32) -> Option<El> {

@@ -3,9 +3,6 @@
 //! (packages/desktop/src/main/lifecycle/background-notice-machine.ts, background-notice.ts,
 //! packages/desktop/src/main/service/keep-running.ts, lifecycle/machine.ts:107, opencode#66499).
 
-#[cfg(all(target_arch = "wasm32", rune_wasm_split))]
-mod file_tools_split;
-
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
@@ -18,9 +15,8 @@ use opencode_kernel::{OverlayRegistration, Slot};
 use opencode_ui::palette::{Elevate as _, Pal, kit};
 #[cfg(not(target_arch = "wasm32"))]
 use opencode_ui::widgets::{self, DialogSize, Fit, dialog_window, sized};
-use rune::Tx;
 #[cfg(not(target_arch = "wasm32"))]
-use rune::{Cx, El, Key, KeyEvent, TextStyle, col, row, spacer, text};
+use rune::{Cx, El, Key, KeyEvent, TextStyle, Tx, col, row, spacer, text};
 #[cfg(not(target_arch = "wasm32"))]
 use rune_kit::ButtonVariant;
 
@@ -143,13 +139,6 @@ pub fn relaunch(tx: &mut Tx) {
         tx.quit();
         return;
     }
-    tx.relaunch();
-}
-
-/// Restarts the app on `wasm32`, where no native background service or staged updater exists.
-#[cfg(target_arch = "wasm32")]
-#[inline]
-pub fn relaunch(tx: &mut Tx) {
     tx.relaunch();
 }
 
@@ -353,13 +342,16 @@ impl Feature<App> for BackgroundNoticeFeature {
 
     #[cfg(all(target_arch = "wasm32", not(rune_wasm_split)))]
     #[inline]
-    fn register(&self, _builder: &mut KernelBuilder<App>) {}
+    fn register(&self, _builder: &mut KernelBuilder<App>) {
+        crate::session::pages::cold_pack::install_eager();
+    }
 
     #[cfg(all(target_arch = "wasm32", rune_wasm_split))]
+    #[inline]
     fn register(&self, builder: &mut KernelBuilder<App>) {
-        // Hosted here because `BackgroundNoticeFeature` is registered unconditionally on `wasm32` in `kernel.rs:263` with no new poll system.
-        builder.add_setup("file_tools.waker", file_tools_split::setup_waker);
-        builder.add_close("file_tools.close", file_tools_split::on_close);
+        // Hosted here because `BackgroundNoticeFeature` is registered unconditionally on `wasm32`
+        // in `kernel.rs` with no per-frame poll system or `on_close` hook.
+        crate::session::pages::cold_pack::split::register(builder);
     }
 }
 
