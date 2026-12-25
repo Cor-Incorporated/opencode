@@ -356,12 +356,16 @@ describe("model whitelist stays consistent across its copies", () => {
   // table so a future edit cannot silently let denyFree block the local lane
   // or denyPreview reject these ids as previews.
   describe("cor-local (local llama-server router)", () => {
+    // 2026-12-25: the router's resident set changed on 2026-12-21 (ai-cluster PR #745 syncs the declaration):
+    // flint-40b-a2.5b-abliterated and inkling-2-mini-abliterated left (swap candidates), qwen3.6-35b-a3b and
+    // qwen4-35b-a3b joined (resident). Still five ids. Source of truth: ai-cluster evo1-router.clients.json
+    // (`evo_router.py client-diff` must print "no difference" for both copies).
     const ids = [
-      "flint-40b-a2.5b-abliterated",
       "gemma4-26b-a4b-unc",
-      "inkling-2-mini-abliterated",
+      "qwen3.6-35b-a3b",
       "qwen3.8-27b-unc",
       "qwen3.8-flash-next",
+      "qwen4-35b-a3b",
     ]
 
     test("whitelist is exactly the 5 local model ids in both copies", () => {
@@ -429,6 +433,7 @@ describe("model whitelist stays consistent across its copies", () => {
     // leaving full 16384 output headroom for 31700-token compactions (#387). Output stays 16384.
     // 2026-12-01: inkling-2-mini-abliterated follows the router's slot, not its model card: EVO#1 runs it at
     // -c 262144 -np 2 (n_ctx_slot = 131072, evo1-router.yaml), so its limit.context moves to 131072 too.
+    // 2026-12-25: qwen3.6-35b-a3b and qwen4-35b-a3b are resident on EVO#1 at -c 262144 -np 2 (n_ctx_slot = 131072).
     for (const id of ids) {
       test(`${id}: limit.context matches the router and limit.output is 16384 in both copies`, () => {
         const context = 131072

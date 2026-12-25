@@ -238,8 +238,8 @@
         "provider": "cor-local"
       },
       "models": {
-        "qwen3.8-27b-unc": {
-          "name": "Qwen3.8 27B Uncensored (EVO-X2)",
+        "qwen3.6-35b-a3b": {
+          "name": "Qwen3.6 35B-A3B (EVO-X2)",
           "limit": {
             "context": 131072,
             "output": 16384
@@ -272,18 +272,25 @@
             }
           }
         },
-        "flint-40b-a2.5b-abliterated": {
-          "name": "Flint 40B A2.5B Abliterated (EVO-X2)",
+        "qwen4-35b-a3b": {
+          "name": "Qwen4 35B-A3B (EVO-X2)",
           "limit": {
             "context": 131072,
             "output": 16384
           },
+          "compatibility": {
+            "reasoningField": "reasoning_content"
+          },
           "capabilities": {
-            "tools": true
+            "tools": true,
+            "reasoning": {
+              "supported": true,
+              "effort": ["low", "medium", "xhigh"]
+            }
           }
         },
-        "inkling-2-mini-abliterated": {
-          "name": "Inkling 2 Mini 26B A3.4B Abliterated (EVO-X2)",
+        "qwen3.8-27b-unc": {
+          "name": "Qwen3.8 27B Uncensored (EVO-X2)",
           "limit": {
             "context": 131072,
             "output": 16384

@@ -241,11 +241,11 @@ export const paid: Record<string, Set<string>> = {
   // billing), but these are not free-tier models — list them here so free() stays
   // false and denyFree does not block the opt-in local lane.
   "cor-local": new Set([
-    "flint-40b-a2.5b-abliterated",
     "gemma4-26b-a4b-unc",
-    "inkling-2-mini-abliterated",
+    "qwen3.6-35b-a3b",
     "qwen3.8-27b-unc",
     "qwen3.8-flash-next",
+    "qwen4-35b-a3b",
   ]),
 }
 
