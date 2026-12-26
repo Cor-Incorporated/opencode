@@ -750,6 +750,28 @@
         "qwen4-35b-a3b"
       ]
     },
+    "eval-candidate": {
+      "whitelist": [
+        "flint-40b-a2.5b-abliterated",
+        "gemma4-26b-a4b-unc",
+        "gemma4-31b-it",
+        "inkling-2-mini-abliterated",
+        "mistral-small-3.2-24b",
+        "muse-glimmer-1.5-30b",
+        "muse-glimmer-1.5-30b-unc",
+        "nemochonk-nano-95b-a7b-base",
+        "nemochonk-nano-95b-a7b-unc",
+        "ornith-1.5-122b",
+        "ornith-1.5-35b-a3b",
+        "qwen3-8b",
+        "qwen3.6-35b-a3b",
+        "qwen3.8-27b",
+        "qwen3.8-27b-unc",
+        "qwen3.8-flash-next-r3c",
+        "qwen3.8-flash-next-unc",
+        "qwen4-35b-a3b"
+      ]
+    },
     "google": {
       "whitelist": [
         "deep-research-max-preview-04-2026",

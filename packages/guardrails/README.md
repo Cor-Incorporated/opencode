@@ -180,7 +180,7 @@ commit the snapshot and both policies together; the no-argument check (CI `guard
 a model the committed snapshot lacks. 2.x offers each `experimental.modes` entry as its own model id (`gpt-5.5-fast`),
 so those ids are admitted with their model. For a model the catalog defines, runtime `providers` may only switch it
 off (`disabled`); `model-whitelist.test.ts` fails on a fork-side copy of such a model, because the copy freezes its
-prices and capabilities on the day it was made. Fork-only lanes (`cor-local`) keep their own model definitions.
+prices and capabilities on the day it was made. Fork-only lanes (`cor-local`, `eval-candidate`) keep their own model definitions.
 
 ### Notary daemon
 
@@ -283,7 +283,7 @@ The packaged profile defaults to the `implement` agent. Review and release-readi
 
 Admission is default-deny and lives in `profile/opencode.json` and `managed/opencode.json`: `policies` denies `provider.use` on `*` and allows the providers named after it, and upstream removes a denied provider before anything lists it. The profile loads before the user's global, project and `OPENCODE_CONFIG_CONTENT` layers, and the earlier-loaded document wins a policy tie, so **a credential alone never makes a provider appear, and no user or project config can add one**. On 2026-11-28 a Gemini key was set and "Google" was missing from the picker for that reason.
 
-The admitted providers are `zai-coding-plan`, `openai`, `deepseek`, `openrouter`, `google` and `cor-local`. Each is also declared under `providers` (an empty block for a catalog provider) and has a whitelist in both `model-policy.json` copies. The guardrail plugin checks that whitelist on the model requests the session's hooks see (the prompt, compaction, `generate` and `title` hooks) and on the two tools that send a request of their own, `generate_image` and `generate_video`; until 2026-11-28 those two were the one way from a built-in tool to a model outside the whitelist. Each of them asks permission for the model it resolved — the one the call named, otherwise the one core picked (a configured default, the session's provider, the newest available) — and the plugin denies that evaluation (`ctx.permission.hook("evaluate")`, `MEDIA_TOOLS` in `profile/src/v2/adapter.ts`) through the same gate. The request is matched against the catalog as a whole, so the model is judged as it is and never substituted: a model id that itself contains a `#` is told from a variant, and a request that is not exactly one catalog model (one the catalog does not list, or one that configuration sends to another model: through `modelID`, or through a model name placed later in the request, in the `body` or the `settings` of the provider, of the model or of the selected variant — the flat `model` key, `native.model`, the earlier `providerOptions.model` and `extraBody.model` included, composed the way core merges them) is refused rather than guessed. When core reports a catalog change the rows are read again at the next request, and are not judged on until that read has succeeded; rows that could not be refreshed for a minute are not judged on either, since a mapping may have changed. For that reason the whitelist also carries the image and video models of the admitted providers (`scripts/sync-model-whitelist.py` admits every image and video model of an admitted provider). As for the other providers, preview ids, models whose status is not active and free-tier models are refused, so a deprecated image model such as `openai/gpt-image-2` is refused too. Core keeps per-token text prices only, so an image or video model priced per image or per second reads as cost 0; `paidMedia` in `profile/src/guardrail-patterns.ts` lists the billed ones for the providers that are not in `paid`, every media model the catalog gives a price, so that they are not taken for a free tier (the plan providers' media models are in `paid`). One the catalog lists without a price is taken for a free tier and refused, as a chat model without text prices is. Whether a media model is billed is read from those two sets alone, not from the cost of its catalog row, which a provider's model config can set. The gate sees the two tools and nothing else: not a plugin's own tool that calls the host's generation API, not the `opencode api` command run from a shell, nor, in a local or dev build with the `opencode_api` flag on, a Code Mode `fetch` to the server's generation endpoints. Those are outside this gate, and so is a change made while a permission prompt is open: core resolves the model again when it sends the request. A host whose plugin API has no permission hook cannot carry the gate: the adapter says so on stderr and the media tools are not gated there (no CLI that ships the media tools lacks the hook).
+The admitted providers are `zai-coding-plan`, `openai`, `deepseek`, `openrouter`, `google`, `cor-local` and `eval-candidate`. Each is also declared under `providers` (an empty block for a catalog provider) and has a whitelist in both `model-policy.json` copies. The guardrail plugin checks that whitelist on the model requests the session's hooks see (the prompt, compaction, `generate` and `title` hooks) and on the two tools that send a request of their own, `generate_image` and `generate_video`; until 2026-11-28 those two were the one way from a built-in tool to a model outside the whitelist. Each of them asks permission for the model it resolved — the one the call named, otherwise the one core picked (a configured default, the session's provider, the newest available) — and the plugin denies that evaluation (`ctx.permission.hook("evaluate")`, `MEDIA_TOOLS` in `profile/src/v2/adapter.ts`) through the same gate. The request is matched against the catalog as a whole, so the model is judged as it is and never substituted: a model id that itself contains a `#` is told from a variant, and a request that is not exactly one catalog model (one the catalog does not list, or one that configuration sends to another model: through `modelID`, or through a model name placed later in the request, in the `body` or the `settings` of the provider, of the model or of the selected variant — the flat `model` key, `native.model`, the earlier `providerOptions.model` and `extraBody.model` included, composed the way core merges them) is refused rather than guessed. When core reports a catalog change the rows are read again at the next request, and are not judged on until that read has succeeded; rows that could not be refreshed for a minute are not judged on either, since a mapping may have changed. For that reason the whitelist also carries the image and video models of the admitted providers (`scripts/sync-model-whitelist.py` admits every image and video model of an admitted provider). As for the other providers, preview ids, models whose status is not active and free-tier models are refused, so a deprecated image model such as `openai/gpt-image-2` is refused too. Core keeps per-token text prices only, so an image or video model priced per image or per second reads as cost 0; `paidMedia` in `profile/src/guardrail-patterns.ts` lists the billed ones for the providers that are not in `paid`, every media model the catalog gives a price, so that they are not taken for a free tier (the plan providers' media models are in `paid`). One the catalog lists without a price is taken for a free tier and refused, as a chat model without text prices is. Whether a media model is billed is read from those two sets alone, not from the cost of its catalog row, which a provider's model config can set. The gate sees the two tools and nothing else: not a plugin's own tool that calls the host's generation API, not the `opencode api` command run from a shell, nor, in a local or dev build with the `opencode_api` flag on, a Code Mode `fetch` to the server's generation endpoints. Those are outside this gate, and so is a change made while a permission prompt is open: core resolves the model again when it sends the request. A host whose plugin API has no permission hook cannot carry the gate: the adapter says so on stderr and the media tools are not gated there (no CLI that ships the media tools lacks the hook).
 
 To take image or video generation away from an agent, deny the tool where permissions are set: `"generate_image": "deny"` under `permission` in `opencode.json` (the way `cd` is denied), a `{ "action": "generate_image", "resource": "*", "effect": "deny" }` rule in an agent's `permissions`, or a `policies` entry `{ "action": "tool.use", "resource": "generate_image:*", "effect": "deny" }`. Core then refuses the call before any model is requested. To withdraw one model, disable it where core decides availability (`providers.<id>.models.<model>.disabled: true` in `opencode.json`). The whitelist itself covers the catalog: `scripts/sync-model-whitelist.py` fails on a catalog model missing from it, and `--apply` adds such a model back.
 
@@ -446,6 +446,97 @@ output. Keep both `managed/opencode.json` and `profile/opencode.json` in sync.
 
 Offline verification: from `packages/guardrails`, run `bun run test:ci` for the guardrail tests and catalog snapshot
 consistency check across the two admission policies and `paid` sets. These checks make no model requests.
+
+## eval-candidate (研究 lane)
+
+`eval-candidate` is an opt-in research lane for candidate models, the sibling of `cor-local`: a plain `llama-server` on
+the research node EVO#3 (`evo-x2-3`) exposes an OpenAI-compatible endpoint — self-hosted, no model-vendor egress — and
+**serves one candidate model at a time**. The bench driver picks the served id, so an id below answers only while it
+is the one loaded; every other id fails at the server. Both runtime files use `@opencode/ai/providers/openai-compatible`
+with the same model settings. It does not change the default model (`zai-coding-plan/glm-5.3`); select it explicitly:
+
+```sh
+opencode run --model eval-candidate/qwen3.6-35b-a3b "..."
+```
+
+### Reachability: loopback through an ssh tunnel
+
+EVO#3 has `ufw` active and no auth proxy (unlike the EVO#1 router), and this lane deploys neither a proxy nor an open
+firewall port. Its `llama-server` binds `127.0.0.1:18090`. The Mac reaches it through an ssh tunnel that **the user or
+the driver opens — the launcher does not open it**:
+
+```sh
+ssh -N -L 18090:127.0.0.1:18090 evo-x2-3
+```
+
+`evo-x2-3` is EVO#3's Tailscale address (`100.107.65.34`), reached through the tunnel; the tunnel (ssh key + Tailscale)
+is the access control. So the provider points at loopback, `http://127.0.0.1:18090/v1`. If the tunnel is down the lane
+is unreachable — the same failure class as `cor-local`'s loopback default today.
+
+### Env vars and defaults
+
+`settings.baseURL` and `settings.apiKey` use `{env:EVAL_CANDIDATE_BASE_URL}` / `{env:EVAL_CANDIDATE_API_KEY}`
+substitutions, so the address and the key stay outside the repository. `packages/guardrails/bin/eval-candidate-env.js`,
+imported by `packages/guardrails/bin/opencode-guardrails` (the entry point that runs before every invocation), supplies
+the defaults on the same terms as `cor-local-env.js`: a project `.env` (loaded earlier in the entry point) or an
+exported shell value wins over both.
+
+- `EVAL_CANDIDATE_BASE_URL` defaults to `http://127.0.0.1:18090/v1` when unset or empty.
+- `EVAL_CANDIDATE_API_KEY`, when unset or empty, is read from a key file: `EVAL_CANDIDATE_KEY_FILE` if set, else
+  `~/cluster-ops/eval-candidate.key`, validated like cor-local's (owner-only permissions and exactly one line matching
+  `[A-Za-z0-9._~+/=-]+`; a file that fails is ignored with `eval-candidate: key file ignored (invalid format)` on
+  stderr, which never includes the file's contents). With no valid key file the value is the placeholder
+  `nonsecret-nonsecret`: the `llama-server` on EVO#3 runs without an API key and ignores the bearer header, but the
+  provider sends no request on an empty key (`packages/ai/src/provider.ts` `keySource`: an empty key reads the
+  environment, and this lane names no variable there). The placeholder is public and guards nothing. The lane never
+  reads `~/cluster-ops/cor-local.key`: that key belongs to the EVO#1 router.
+
+This defaulting is covered by `packages/guardrails/profile/src/eval-candidate-bin-defaults.test.ts`, which unit-tests
+`eval-candidate-env.js` and runs the real `bin/opencode-guardrails` entry point against a stub binary, offline.
+
+### Model ids (18) and limits
+
+`limit.context` is the server's `n_ctx_slot` for the id and `limit.output` is 16384, as on cor-local. Reasoning ids
+advertise `low`, `medium` and `xhigh` — the list cor-local uses, and not `high` — with
+`compatibility.reasoningField: "reasoning_content"`; OpenCode sends the selected variant as `reasoning_effort` and
+carries it across model switches. The two non-reasoning ids advertise none.
+
+| id                            | limit.context | reasoning | basis                                                      |
+| ----------------------------- | ------------- | --------- | ---------------------------------------------------------- |
+| `flint-40b-a2.5b-abliterated` | 131072        | no        | router declaration: reasoning budget 0                     |
+| `gemma4-26b-a4b-unc`          | 131072        | yes       | router declaration                                         |
+| `gemma4-31b-it`               | 131072        | yes       | model catalog (`thinking`)                                 |
+| `inkling-2-mini-abliterated`  | 131072        | yes       | router declaration                                         |
+| `mistral-small-3.2-24b`       | 131072        | no        | Instruct-2506 build (arch `llama`)                         |
+| `muse-glimmer-1.5-30b`        | 131072        | yes       | inferred (no declaration yet)                              |
+| `muse-glimmer-1.5-30b-unc`    | 131072        | yes       | inferred (same weights, abliterated)                       |
+| `nemochonk-nano-95b-a7b-base` | 65536         | yes       | inferred (no declaration yet)                              |
+| `nemochonk-nano-95b-a7b-unc`  | 65536         | yes       | inferred (same weights, abliterated)                       |
+| `ornith-1.5-122b`             | 65536         | yes       | inferred (the `qwen35moe` shape of ornith-1.5-35b-a3b)     |
+| `ornith-1.5-35b-a3b`          | 131072        | yes       | router declaration                                         |
+| `qwen3-8b`                    | 131072        | yes       | inferred (the `qwen3` family thinks)                       |
+| `qwen3.6-35b-a3b`             | 131072        | yes       | router declaration                                         |
+| `qwen3.8-27b`                 | 131072        | yes       | router declaration                                         |
+| `qwen3.8-27b-unc`             | 131072        | yes       | router declaration                                         |
+| `qwen3.8-flash-next-r3c`      | 65536         | yes       | inferred (the qwen3.8-flash-next arch, declared reasoning) |
+| `qwen3.8-flash-next-unc`      | 65536         | yes       | inferred (same arch, abliterated)                          |
+| `qwen4-35b-a3b`               | 131072        | yes       | router declaration                                         |
+
+An inference is corrected in one `capabilities` block per copy; the architectures no declaration describes yet follow
+the lane's default, reasoning, as every id cor-local serves today does. All eighteen report cost 0 (self-hosted, no
+billing) and are classified in `profile/src/guardrail-patterns.ts`'s `paid["eval-candidate"]` set, so `denyFree` does
+not mistake "no cost" for "free tier" and block them.
+
+All eighteen ids pass `denyPreview`, which tests the id against
+`/(preview|alpha|beta|exp|experimental|:free\b|\bfree\b)/i` once `status` is `active` (config-defined models default to
+it). `nemochonk-nano-95b-a7b-base` was served under an alias ending in `-preview` until 2026-12-26: such an id is
+admitted by the whitelist and still refused by the request gate as `is preview-only`, so its `llama-server` alias
+was renamed at the server and the gate was left unchanged. A candidate whose name contains one of those words needs
+the same rename.
+
+Offline verification: from `packages/guardrails`, `bun test profile/src` runs `eval-candidate-lane.test.ts`,
+`eval-candidate-bin-defaults.test.ts` and the `eval-candidate` block of `model-whitelist.test.ts`; none makes a model
+request.
 
 ## Managed deployment
 
