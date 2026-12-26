@@ -64,6 +64,18 @@ describe("packaged 2.x provider configuration", () => {
               "qwen4-35b-a3b": { capabilities: { reasoning: { supported: true } } },
             },
           },
+          "eval-candidate": {
+            package: "@opencode/ai/providers/openai-compatible",
+            settings: {
+              baseURL: "{env:EVAL_CANDIDATE_BASE_URL}",
+              apiKey: "{env:EVAL_CANDIDATE_API_KEY}",
+              provider: "eval-candidate",
+            },
+            models: {
+              "qwen3.6-35b-a3b": { capabilities: { reasoning: { supported: true } } },
+              "flint-40b-a2.5b-abliterated": { capabilities: { tools: true } },
+            },
+          },
         },
       })
     })

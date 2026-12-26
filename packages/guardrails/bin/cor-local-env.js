@@ -94,7 +94,8 @@ function windowsKeyFilePrivate(filePath) {
  * valid-charset line. Invalid-format cases log a warning to stderr that
  * never includes the file's contents.
  */
-export function loadCorLocalKeyFromFile(filePath, { warn = (msg) => console.error(msg) } = {}) {
+// `label` names the lane in the warning: eval-candidate-env.js reads its own key file with this reader.
+export function loadCorLocalKeyFromFile(filePath, { warn = (msg) => console.error(msg), label = "cor-local" } = {}) {
   let stat
   try {
     stat = fs.statSync(filePath)
@@ -105,7 +106,7 @@ export function loadCorLocalKeyFromFile(filePath, { warn = (msg) => console.erro
   // Windows mode bits do not describe its ACL. Both checks reject unprivileged access before reading the key.
   const secure = process.platform === "win32" ? windowsKeyFilePrivate(filePath) : (stat.mode & 0o077) === 0
   if (!secure) {
-    warn("cor-local: key file ignored (invalid format)")
+    warn(`${label}: key file ignored (invalid format)`)
     return undefined
   }
   let raw
@@ -120,7 +121,7 @@ export function loadCorLocalKeyFromFile(filePath, { warn = (msg) => console.erro
   const trailingOk = lines.length === 1 || (lines.length === 2 && lines[1] === "")
   const first = lines[0]
   if (!trailingOk || !VALID_KEY_RE.test(first)) {
-    warn("cor-local: key file ignored (invalid format)")
+    warn(`${label}: key file ignored (invalid format)`)
     return undefined
   }
   return first

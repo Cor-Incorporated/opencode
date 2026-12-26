@@ -464,4 +464,101 @@ describe("model whitelist stays consistent across its copies", () => {
       })
     }
   })
+
+  // eval-candidate (admitted 2026-12-26): the opt-in research lane on EVO#3 (`evo-x2-3`), cor-local's sibling. A plain
+  // llama-server that serves one candidate model at a time, reached through an ssh tunnel the user or the driver opens;
+  // self-hosted, no model-vendor egress. Same pins as the cor-local block above. One candidate was first served
+  // under an alias ending in -preview; the alias was renamed to -base at the server (2026-12-26) and the gate was
+  // left as it is, so every served id passes denyPreview, and the gate is proven unchanged on that alias below.
+  describe("eval-candidate (EVO#3 research lane)", () => {
+    // Sorted, the order scripts/sync-model-whitelist.py --apply writes, so a refresh of the whitelist changes nothing.
+    const ids = [
+      "flint-40b-a2.5b-abliterated",
+      "gemma4-26b-a4b-unc",
+      "gemma4-31b-it",
+      "inkling-2-mini-abliterated",
+      "mistral-small-3.2-24b",
+      "muse-glimmer-1.5-30b",
+      "muse-glimmer-1.5-30b-unc",
+      "nemochonk-nano-95b-a7b-base",
+      "nemochonk-nano-95b-a7b-unc",
+      "ornith-1.5-122b",
+      "ornith-1.5-35b-a3b",
+      "qwen3-8b",
+      "qwen3.6-35b-a3b",
+      "qwen3.8-27b",
+      "qwen3.8-27b-unc",
+      "qwen3.8-flash-next-r3c",
+      "qwen3.8-flash-next-unc",
+      "qwen4-35b-a3b",
+    ]
+    // The server's n_ctx_slot: 65536 for the five large ids, 131072 for the rest.
+    const slot65536 = new Set([
+      "nemochonk-nano-95b-a7b-base",
+      "nemochonk-nano-95b-a7b-unc",
+      "ornith-1.5-122b",
+      "qwen3.8-flash-next-r3c",
+      "qwen3.8-flash-next-unc",
+    ])
+    // denyPreview reads the id (guardrail-patterns.ts preview()): under its former -preview alias this candidate
+    // would still be admitted by the whitelist and refused by the request gate, which is why the alias was renamed.
+    const previewAlias = "nemochonk-nano-95b-a7b-base".replace(/-base$/, "-preview")
+
+    test("whitelist is exactly the 18 candidate ids in both copies", () => {
+      expect(whitelist(managed as Config, "eval-candidate")).toEqual(ids)
+      expect(whitelist(profile as Config, "eval-candidate")).toEqual(ids)
+    })
+
+    test("the runtime model set equals the whitelist in both copies", () => {
+      for (const config of [managed as Config, profile as Config]) {
+        expect(Object.keys(config.providers?.["eval-candidate"]?.models ?? {}).sort()).toEqual(ids)
+      }
+    })
+
+    // profile/AGENTS.md is loaded as `instructions`, so its id list reaches every session's system prompt.
+    test("AGENTS.md names exactly the whitelisted eval-candidate ids", async () => {
+      const text = await Bun.file(fileURLToPath(new URL("../AGENTS.md", import.meta.url))).text()
+      const list = text.match(/`--model eval-candidate\/<id>` \(([^)]*)\)/)?.[1] ?? ""
+      expect([...list.matchAll(/`([^`]+)`/g)].map((m) => m[1]).sort()).toEqual(ids)
+      // and no other `eval-candidate/<id>` anywhere in the file names an id the lane does not serve
+      const named = [...text.matchAll(/eval-candidate\/([A-Za-z0-9._-]+)/g)].map((m) => m[1])
+      expect(named.filter((id) => !ids.includes(id))).toEqual([])
+    })
+
+    test("baseURL/apiKey are {env:...} substitutions in both copies", () => {
+      for (const config of [managed as Config, profile as Config]) {
+        const options = providerOptions(config, "eval-candidate")
+        expect(options.baseURL).toBe("{env:EVAL_CANDIDATE_BASE_URL}")
+        expect(options.apiKey).toBe("{env:EVAL_CANDIDATE_API_KEY}")
+      }
+    })
+
+    test("the gate is unchanged: under its former -preview alias the same candidate would still be refused", () => {
+      expect(preview({ id: "nemochonk-nano-95b-a7b-base", status: "active" })).toBe(false)
+      expect(ids).not.toContain(previewAlias)
+      expect(preview({ id: previewAlias, status: "active" })).toBe(true)
+    })
+
+    for (const id of ids) {
+      test(`${id}: limit.context is the server's slot and limit.output is 16384 in both copies`, () => {
+        const limit = { context: slot65536.has(id) ? 65536 : 131072, output: 16384 }
+        expect(modelLimit(managed as Config, "eval-candidate", id)).toEqual(limit)
+        expect(modelLimit(profile as Config, "eval-candidate", id)).toEqual(limit)
+      })
+
+      test(`${id}: free() is false (self-hosted, not free-tier)`, () => {
+        expect(
+          free({
+            providerID: "eval-candidate",
+            id,
+            cost: { input: 0, output: 0, cache: { read: 0, write: 0 } },
+          }),
+        ).toBe(false)
+      })
+
+      test(`${id}: preview() is false`, () => {
+        expect(preview({ id, status: "active" })).toBe(false)
+      })
+    }
+  })
 })

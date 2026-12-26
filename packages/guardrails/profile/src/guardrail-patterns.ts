@@ -247,6 +247,28 @@ export const paid: Record<string, Set<string>> = {
     "qwen3.8-flash-next",
     "qwen4-35b-a3b",
   ]),
+  // eval-candidate: the opt-in research lane, a plain llama-server on EVO#3 (self-hosted, no model-vendor egress).
+  // Same class as cor-local: cost 0 is not a free tier, so these stay out of free() and denyFree does not block the lane.
+  "eval-candidate": new Set([
+    "flint-40b-a2.5b-abliterated",
+    "gemma4-26b-a4b-unc",
+    "gemma4-31b-it",
+    "inkling-2-mini-abliterated",
+    "mistral-small-3.2-24b",
+    "muse-glimmer-1.5-30b",
+    "muse-glimmer-1.5-30b-unc",
+    "nemochonk-nano-95b-a7b-base",
+    "nemochonk-nano-95b-a7b-unc",
+    "ornith-1.5-122b",
+    "ornith-1.5-35b-a3b",
+    "qwen3-8b",
+    "qwen3.6-35b-a3b",
+    "qwen3.8-27b",
+    "qwen3.8-27b-unc",
+    "qwen3.8-flash-next-r3c",
+    "qwen3.8-flash-next-unc",
+    "qwen4-35b-a3b",
+  ]),
 }
 
 /**

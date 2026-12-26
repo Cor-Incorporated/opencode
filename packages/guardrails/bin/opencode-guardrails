@@ -31,6 +31,7 @@ import path from "node:path"
 import { fileURLToPath } from "node:url"
 import { parseEnv } from "node:util"
 import { applyCorLocalDefaults } from "./cor-local-env.js"
+import { applyEvalCandidateDefaults } from "./eval-candidate-env.js"
 import { applyZaiAuthDefaults } from "./zai-auth-env.js"
 import { withStandalone } from "./standalone-args.js"
 import { cliCommand } from "./cli-command.js"
@@ -327,6 +328,7 @@ keepGlobalConfig()
 if (!allowService) cleanServiceRecord(process.env.OPENCODE_CONFIG_DIR, (line) => console.error(line))
 keepGhConfig()
 applyCorLocalDefaults()
+applyEvalCandidateDefaults()
 applyZaiAuthDefaults()
 extraPlugins()
 const allowedPlugins = applyPluginPolicy(process.env, process.env.OPENCODE_CONFIG_DIR, {

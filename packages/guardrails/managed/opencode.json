@@ -37,6 +37,11 @@
     },
     {
       "action": "provider.use",
+      "resource": "eval-candidate",
+      "effect": "allow"
+    },
+    {
+      "action": "provider.use",
       "resource": "google",
       "effect": "allow"
     },
@@ -308,6 +313,312 @@
         },
         "qwen3.8-flash-next": {
           "name": "Qwen3.8 Flash-Next (EVO-X2-2)",
+          "limit": {
+            "context": 131072,
+            "output": 16384
+          },
+          "compatibility": {
+            "reasoningField": "reasoning_content"
+          },
+          "capabilities": {
+            "tools": true,
+            "reasoning": {
+              "supported": true,
+              "effort": ["low", "medium", "xhigh"]
+            }
+          }
+        }
+      }
+    },
+    "eval-candidate": {
+      "name": "Eval candidate (EVO3 research node)",
+      "package": "@opencode/ai/providers/openai-compatible",
+      "settings": {
+        "baseURL": "{env:EVAL_CANDIDATE_BASE_URL}",
+        "apiKey": "{env:EVAL_CANDIDATE_API_KEY}",
+        "headerTimeout": 900000,
+        "timeout": false,
+        "chunkTimeout": 120000,
+        "provider": "eval-candidate"
+      },
+      "models": {
+        "flint-40b-a2.5b-abliterated": {
+          "name": "Flint 40B A2.5B Abliterated (EVO3)",
+          "limit": {
+            "context": 131072,
+            "output": 16384
+          },
+          "capabilities": {
+            "tools": true
+          }
+        },
+        "gemma4-26b-a4b-unc": {
+          "name": "Gemma 4 26B A4B Uncensored (EVO3)",
+          "limit": {
+            "context": 131072,
+            "output": 16384
+          },
+          "compatibility": {
+            "reasoningField": "reasoning_content"
+          },
+          "capabilities": {
+            "tools": true,
+            "reasoning": {
+              "supported": true,
+              "effort": ["low", "medium", "xhigh"]
+            }
+          }
+        },
+        "gemma4-31b-it": {
+          "name": "Gemma 4 31B IT (EVO3)",
+          "limit": {
+            "context": 131072,
+            "output": 16384
+          },
+          "compatibility": {
+            "reasoningField": "reasoning_content"
+          },
+          "capabilities": {
+            "tools": true,
+            "reasoning": {
+              "supported": true,
+              "effort": ["low", "medium", "xhigh"]
+            }
+          }
+        },
+        "inkling-2-mini-abliterated": {
+          "name": "Inkling 2 Mini Abliterated (EVO3)",
+          "limit": {
+            "context": 131072,
+            "output": 16384
+          },
+          "compatibility": {
+            "reasoningField": "reasoning_content"
+          },
+          "capabilities": {
+            "tools": true,
+            "reasoning": {
+              "supported": true,
+              "effort": ["low", "medium", "xhigh"]
+            }
+          }
+        },
+        "mistral-small-3.2-24b": {
+          "name": "Mistral Small 3.2 24B (EVO3)",
+          "limit": {
+            "context": 131072,
+            "output": 16384
+          },
+          "capabilities": {
+            "tools": true
+          }
+        },
+        "muse-glimmer-1.5-30b": {
+          "name": "Muse Glimmer 1.5 30B (EVO3)",
+          "limit": {
+            "context": 131072,
+            "output": 16384
+          },
+          "compatibility": {
+            "reasoningField": "reasoning_content"
+          },
+          "capabilities": {
+            "tools": true,
+            "reasoning": {
+              "supported": true,
+              "effort": ["low", "medium", "xhigh"]
+            }
+          }
+        },
+        "muse-glimmer-1.5-30b-unc": {
+          "name": "Muse Glimmer 1.5 30B Uncensored (EVO3)",
+          "limit": {
+            "context": 131072,
+            "output": 16384
+          },
+          "compatibility": {
+            "reasoningField": "reasoning_content"
+          },
+          "capabilities": {
+            "tools": true,
+            "reasoning": {
+              "supported": true,
+              "effort": ["low", "medium", "xhigh"]
+            }
+          }
+        },
+        "nemochonk-nano-95b-a7b-base": {
+          "name": "Nemochonk Nano 95B-A7B Base (EVO3)",
+          "limit": {
+            "context": 65536,
+            "output": 16384
+          },
+          "compatibility": {
+            "reasoningField": "reasoning_content"
+          },
+          "capabilities": {
+            "tools": true,
+            "reasoning": {
+              "supported": true,
+              "effort": ["low", "medium", "xhigh"]
+            }
+          }
+        },
+        "nemochonk-nano-95b-a7b-unc": {
+          "name": "Nemochonk Nano 95B-A7B Uncensored (EVO3)",
+          "limit": {
+            "context": 65536,
+            "output": 16384
+          },
+          "compatibility": {
+            "reasoningField": "reasoning_content"
+          },
+          "capabilities": {
+            "tools": true,
+            "reasoning": {
+              "supported": true,
+              "effort": ["low", "medium", "xhigh"]
+            }
+          }
+        },
+        "ornith-1.5-122b": {
+          "name": "Ornith 1.5 122B (EVO3)",
+          "limit": {
+            "context": 65536,
+            "output": 16384
+          },
+          "compatibility": {
+            "reasoningField": "reasoning_content"
+          },
+          "capabilities": {
+            "tools": true,
+            "reasoning": {
+              "supported": true,
+              "effort": ["low", "medium", "xhigh"]
+            }
+          }
+        },
+        "ornith-1.5-35b-a3b": {
+          "name": "Ornith 1.5 35B-A3B (EVO3)",
+          "limit": {
+            "context": 131072,
+            "output": 16384
+          },
+          "compatibility": {
+            "reasoningField": "reasoning_content"
+          },
+          "capabilities": {
+            "tools": true,
+            "reasoning": {
+              "supported": true,
+              "effort": ["low", "medium", "xhigh"]
+            }
+          }
+        },
+        "qwen3-8b": {
+          "name": "Qwen3 8B (EVO3)",
+          "limit": {
+            "context": 131072,
+            "output": 16384
+          },
+          "compatibility": {
+            "reasoningField": "reasoning_content"
+          },
+          "capabilities": {
+            "tools": true,
+            "reasoning": {
+              "supported": true,
+              "effort": ["low", "medium", "xhigh"]
+            }
+          }
+        },
+        "qwen3.6-35b-a3b": {
+          "name": "Qwen3.6 35B-A3B (EVO3)",
+          "limit": {
+            "context": 131072,
+            "output": 16384
+          },
+          "compatibility": {
+            "reasoningField": "reasoning_content"
+          },
+          "capabilities": {
+            "tools": true,
+            "reasoning": {
+              "supported": true,
+              "effort": ["low", "medium", "xhigh"]
+            }
+          }
+        },
+        "qwen3.8-27b": {
+          "name": "Qwen3.8 27B (EVO3)",
+          "limit": {
+            "context": 131072,
+            "output": 16384
+          },
+          "compatibility": {
+            "reasoningField": "reasoning_content"
+          },
+          "capabilities": {
+            "tools": true,
+            "reasoning": {
+              "supported": true,
+              "effort": ["low", "medium", "xhigh"]
+            }
+          }
+        },
+        "qwen3.8-27b-unc": {
+          "name": "Qwen3.8 27B Uncensored (EVO3)",
+          "limit": {
+            "context": 131072,
+            "output": 16384
+          },
+          "compatibility": {
+            "reasoningField": "reasoning_content"
+          },
+          "capabilities": {
+            "tools": true,
+            "reasoning": {
+              "supported": true,
+              "effort": ["low", "medium", "xhigh"]
+            }
+          }
+        },
+        "qwen3.8-flash-next-r3c": {
+          "name": "Qwen3.8 Flash-Next R3C (EVO3)",
+          "limit": {
+            "context": 65536,
+            "output": 16384
+          },
+          "compatibility": {
+            "reasoningField": "reasoning_content"
+          },
+          "capabilities": {
+            "tools": true,
+            "reasoning": {
+              "supported": true,
+              "effort": ["low", "medium", "xhigh"]
+            }
+          }
+        },
+        "qwen3.8-flash-next-unc": {
+          "name": "Qwen3.8 Flash-Next Uncensored (EVO3)",
+          "limit": {
+            "context": 65536,
+            "output": 16384
+          },
+          "compatibility": {
+            "reasoningField": "reasoning_content"
+          },
+          "capabilities": {
+            "tools": true,
+            "reasoning": {
+              "supported": true,
+              "effort": ["low", "medium", "xhigh"]
+            }
+          }
+        },
+        "qwen4-35b-a3b": {
+          "name": "Qwen4 35B-A3B (EVO3)",
           "limit": {
             "context": 131072,
             "output": 16384
