@@ -4,7 +4,8 @@ import { expect, test } from "bun:test"
 import managed from "../../managed/opencode.json"
 import profile from "../opencode.json"
 
-const reasoningIds = ["gemma4-26b-a4b-unc", "inkling-2-mini-abliterated", "qwen3.8-27b-unc", "qwen3.8-flash-next"] as const
+// 2026-12-25: every served id (ai-cluster PR #745) advertises reasoning; flint (no reasoning) left the router.
+const reasoningIds = ["gemma4-26b-a4b-unc", "qwen3.6-35b-a3b", "qwen3.8-27b-unc", "qwen3.8-flash-next", "qwen4-35b-a3b"] as const
 const want = ["low", "medium", "xhigh"]
 
 test("both cor-local copies advertise low/medium/xhigh and not high", () => {
@@ -12,11 +13,11 @@ test("both cor-local copies advertise low/medium/xhigh and not high", () => {
     const provider = config.providers["cor-local"]
     expect(provider.name).toBe("Cor local (EVO-X2 router)")
     const models = provider.models
+    expect(Object.keys(models).sort()).toEqual([...reasoningIds].sort())
     for (const id of reasoningIds) {
       const effort = models[id].capabilities.reasoning.effort
       expect(effort).toEqual(want)
       expect(effort).not.toContain("high")
     }
-    expect("reasoning" in models["flint-40b-a2.5b-abliterated"].capabilities).toBe(false)
   }
 })
