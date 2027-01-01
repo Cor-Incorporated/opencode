@@ -23,7 +23,7 @@ const copies = [
   ["profile", profile, profilePolicy],
 ] as const
 
-// The declaration's own order: the first thirteen ids get the server's 131072 slot, the five large ones 65536.
+// The declaration's own order: the first thirteen ids get the server's 131072 slot, the six large ones 65536.
 const slot131072 = [
   "qwen3-8b",
   "mistral-small-3.2-24b",
@@ -45,6 +45,7 @@ const slot65536 = [
   "ornith-1.5-122b",
   "qwen3.8-flash-next-unc",
   "qwen3.8-flash-next-r3c",
+  "agent-venus-125ba6b",
 ] as const
 // Sorted, the order both copies hold the ids in (what scripts/sync-model-whitelist.py --apply writes).
 const ids = [...slot131072, ...slot65536].sort()
@@ -100,7 +101,7 @@ describe("eval-candidate (EVO#3 research lane)", () => {
       })
     })
 
-    test(`${name}: the model set and the whitelist are exactly the 18 ids`, () => {
+    test(`${name}: the model set and the whitelist are exactly the 19 ids`, () => {
       expect(Object.keys(config.providers["eval-candidate"].models).sort()).toEqual(ids)
       expect(policy.provider["eval-candidate"].whitelist).toEqual(ids)
     })

@@ -520,14 +520,15 @@ carries it across model switches. The two non-reasoning ids advertise none.
 | `qwen3.8-27b-unc`             | 131072        | yes       | router declaration                                         |
 | `qwen3.8-flash-next-r3c`      | 65536         | yes       | inferred (the qwen3.8-flash-next arch, declared reasoning) |
 | `qwen3.8-flash-next-unc`      | 65536         | yes       | inferred (same arch, abliterated)                          |
+| `agent-venus-125ba6b`  | 65536         | yes       | inferred (same arch, agent post-training)                 |
 | `qwen4-35b-a3b`               | 131072        | yes       | router declaration                                         |
 
 An inference is corrected in one `capabilities` block per copy; the architectures no declaration describes yet follow
-the lane's default, reasoning, as every id cor-local serves today does. All eighteen report cost 0 (self-hosted, no
+the lane's default, reasoning, as every id cor-local serves today does. All nineteen report cost 0 (self-hosted, no
 billing) and are classified in `profile/src/guardrail-patterns.ts`'s `paid["eval-candidate"]` set, so `denyFree` does
 not mistake "no cost" for "free tier" and block them.
 
-All eighteen ids pass `denyPreview`, which tests the id against
+All nineteen ids pass `denyPreview`, which tests the id against
 `/(preview|alpha|beta|exp|experimental|:free\b|\bfree\b)/i` once `status` is `active` (config-defined models default to
 it). `nemochonk-nano-95b-a7b-base` was served under an alias ending in `-preview` until 2026-12-26: such an id is
 admitted by the whitelist and still refused by the request gate as `is preview-only`, so its `llama-server` alias

@@ -250,6 +250,7 @@ export const paid: Record<string, Set<string>> = {
   // eval-candidate: the opt-in research lane, a plain llama-server on EVO#3 (self-hosted, no model-vendor egress).
   // Same class as cor-local: cost 0 is not a free tier, so these stay out of free() and denyFree does not block the lane.
   "eval-candidate": new Set([
+    "agent-venus-125ba6b",
     "flint-40b-a2.5b-abliterated",
     "gemma4-26b-a4b-unc",
     "gemma4-31b-it",

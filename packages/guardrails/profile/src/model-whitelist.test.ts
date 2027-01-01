@@ -473,6 +473,7 @@ describe("model whitelist stays consistent across its copies", () => {
   describe("eval-candidate (EVO#3 research lane)", () => {
     // Sorted, the order scripts/sync-model-whitelist.py --apply writes, so a refresh of the whitelist changes nothing.
     const ids = [
+      "agent-venus-125ba6b",
       "flint-40b-a2.5b-abliterated",
       "gemma4-26b-a4b-unc",
       "gemma4-31b-it",
@@ -492,8 +493,9 @@ describe("model whitelist stays consistent across its copies", () => {
       "qwen3.8-flash-next-unc",
       "qwen4-35b-a3b",
     ]
-    // The server's n_ctx_slot: 65536 for the five large ids, 131072 for the rest.
+    // The server's n_ctx_slot: 65536 for the six large ids, 131072 for the rest.
     const slot65536 = new Set([
+      "agent-venus-125ba6b",
       "nemochonk-nano-95b-a7b-base",
       "nemochonk-nano-95b-a7b-unc",
       "ornith-1.5-122b",
@@ -504,7 +506,7 @@ describe("model whitelist stays consistent across its copies", () => {
     // would still be admitted by the whitelist and refused by the request gate, which is why the alias was renamed.
     const previewAlias = "nemochonk-nano-95b-a7b-base".replace(/-base$/, "-preview")
 
-    test("whitelist is exactly the 18 candidate ids in both copies", () => {
+    test("whitelist is exactly the 19 candidate ids in both copies", () => {
       expect(whitelist(managed as Config, "eval-candidate")).toEqual(ids)
       expect(whitelist(profile as Config, "eval-candidate")).toEqual(ids)
     })
