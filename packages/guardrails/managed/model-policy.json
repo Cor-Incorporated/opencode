@@ -752,6 +752,7 @@
     },
     "eval-candidate": {
       "whitelist": [
+        "agent-venus-125ba6b",
         "flint-40b-a2.5b-abliterated",
         "gemma4-26b-a4b-unc",
         "gemma4-31b-it",
