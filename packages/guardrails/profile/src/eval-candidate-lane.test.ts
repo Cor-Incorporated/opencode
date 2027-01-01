@@ -101,7 +101,7 @@ describe("eval-candidate (EVO#3 research lane)", () => {
       })
     })
 
-    test(`${name}: the model set and the whitelist are exactly the 18 ids`, () => {
+    test(`${name}: the model set and the whitelist are exactly the 19 ids`, () => {
       expect(Object.keys(config.providers["eval-candidate"].models).sort()).toEqual(ids)
       expect(policy.provider["eval-candidate"].whitelist).toEqual(ids)
     })
