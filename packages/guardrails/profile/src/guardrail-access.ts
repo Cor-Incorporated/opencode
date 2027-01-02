@@ -89,6 +89,14 @@ export function createAccessHandlers(ctx: GuardrailContext) {
     out: { args: Record<string, unknown> },
     data?: Record<string, unknown>,
   ) {
+    // classify loads files internally and can pick a decision model outside the session's provider gate.
+    // Keep inline classification available. Never copy paths, URLs or classification input into the ledger.
+    if (item.tool === "classify" && out.args?.files !== undefined) {
+      const reason = "classify with files is disabled in guarded sessions"
+      await ctx.mark({ last_block: item.tool, last_reason: reason })
+      throw new Error(text(reason))
+    }
+
     const file = pick(out.args ?? item.args)
     if (file && (item.tool === "read" || MUTATING_TOOLS.has(item.tool))) {
       const err = ctx.deny(file, item.tool === "read" ? "read" : "edit")

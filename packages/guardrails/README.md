@@ -281,6 +281,8 @@ The packaged profile defaults to the `implement` agent. Review and release-readi
 
 **Working directory.** Guarded sessions resolve paths at the session directory. Both profiles deny `cd` and disable `devices`, which otherwise lets tools select a worker or change the working directory. The launcher appends `-devices` to `OPENCODE_FLAGS` unless the caller explicitly sets that key before launch. A project config or local dotenv file cannot opt in. Use an absolute path or a shell workdir for directory changes.
 
+**Classification.** Guarded sessions reject `classify` calls with `files` before the tool reads a local file or fetches a URL. The classifier can select a separate model outside the session's provider checks. The ledger records the refusal without the input, paths or URLs. Inline text and JSON classification keep their existing behavior.
+
 **Code Mode.** Core 2.7 checks the `opencode_api` permission for signed-in `opencode://` requests. Both profiles deny this permission. The permission hook enforces the same decision if the project supplies its own rule. The launcher retains the legacy `-machines` and `-opencode_api` flags for older clients sharing the profile during an upgrade.
 
 ### Provider admission

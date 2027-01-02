@@ -229,6 +229,33 @@ afterAll(async () => {
 })
 afterEach(() => setSystemTime())
 
+test("classify accepts inline input but refuses file paths and URLs before a provider can receive them", async () => {
+  const f = fakeCtx()
+  await guardrailV2.setup(f.ctx)
+  const before = (input: Record<string, unknown>) =>
+    f.fire("tool.execute.before", {
+      tool: "classify",
+      sessionID: "ses_1",
+      agent: "implement",
+      messageID: "m1",
+      id: "c-classify",
+      input,
+    })
+  const inline = { input: "sample text", questions: [{ type: "predicate", name: "a", instructions: "A" }] }
+  await before(inline)
+  expect(await f.ledger("guardrail.block")).toHaveLength(0)
+  await expect(before({ files: [".opencode/guardrails/state.json"], questions: inline.questions })).rejects.toThrow(
+    /classify.*files/,
+  )
+  await expect(before({ ...inline, files: ["https://example.invalid/private"] })).rejects.toThrow(/classify.*files/)
+  const rows = await f.ledger("guardrail.block")
+  expect(rows).toHaveLength(2)
+  for (const row of rows) {
+    expect(row).toMatchObject({ rule: "classify", decision: "deny" })
+    expect(JSON.stringify(row)).not.toMatch(/state\.json|example\.invalid|sample text/)
+  }
+})
+
 test("a project allow or ask cannot re-enable Code Mode API access in a guarded session", async () => {
   const f = fakeCtx()
   await guardrailV2.setup(f.ctx)
