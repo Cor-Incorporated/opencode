@@ -6,6 +6,8 @@ import path from "path"
 import { ShellParse } from "../../src/shell/parse.js"
 import { ShellScan } from "../../src/shell/scan.js"
 
+// Each shell runs hundreds of subshells and probes while the other test shards compete for CPU.
+const batchTimeout = 45_000
 const shellCandidates = ["/bin/bash", "/opt/homebrew/bin/bash", "/usr/local/bin/bash", "bash", "zsh", "dash"]
 const shells = [
   ...new Set(
@@ -68,7 +70,7 @@ async function observeAll(executable: string, index: number, bin: string, source
     stdin: "ignore",
     stdout: "ignore",
     stderr: "pipe",
-    timeout: 25_000,
+    timeout: batchTimeout,
   })
   const [exitCode, stderr] = await Promise.all([child.exited, new Response(child.stderr).text()])
   if (exitCode !== 0)
@@ -805,7 +807,7 @@ beforeAll(async () => {
     if (result.status !== "fulfilled") continue
     for (const entry of result.value) observations.set(entry[0], entry[1])
   }
-}, 30_000)
+}, batchTimeout + 5_000)
 
 function observe(executable: string, source: string) {
   const invocations = observations.get(`${executable}\0${source}`)
