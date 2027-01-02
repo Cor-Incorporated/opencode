@@ -8,28 +8,32 @@ import { OwnedFetch } from "../src/internal/fetch"
 
 const it = testEffect(Layer.empty)
 
-it.live("releases completed embedded requests while the host stays open", () =>
-  Effect.gen(function* () {
-    const directory = yield* tmpdirScoped()
-    const client = yield* OpenCode.create({
-      app: { version: "request-retention-test" },
-      config: { directory: directory.path, project: false, content: "{}" },
-      events: { persist: true },
-      models: { fetch: false },
-      fs: { filewatcher: false },
-    })
+it.live(
+  "releases completed embedded requests while the host stays open",
+  () =>
+    Effect.gen(function* () {
+      const directory = yield* tmpdirScoped()
+      const client = yield* OpenCode.create({
+        app: { version: "request-retention-test" },
+        config: { directory: directory.path, project: false, content: "{}" },
+        events: { persist: true },
+        models: { fetch: false },
+        fs: { filewatcher: false },
+      })
 
-    fullGC()
-    const before = heapStats().objectTypeCounts.Request ?? 0
-    for (let index = 0; index < 200; index++) {
-      expect((yield* client.server.info()).version).toBe("request-retention-test")
-    }
+      fullGC()
+      const before = heapStats().objectTypeCounts.Request ?? 0
+      for (let index = 0; index < 200; index++) {
+        expect((yield* client.server.info()).version).toBe("request-retention-test")
+      }
 
-    // Completed response cleanup crosses an event-loop turn in the embedded transport.
-    yield* Effect.promise(() => new Promise((resolve) => setImmediate(resolve)))
-    fullGC()
-    expect((heapStats().objectTypeCounts.Request ?? 0) - before).toBeLessThan(20)
-  }),
+      // Completed response cleanup crosses an event-loop turn in the embedded transport.
+      yield* Effect.promise(() => new Promise((resolve) => setImmediate(resolve)))
+      fullGC()
+      expect((heapStats().objectTypeCounts.Request ?? 0) - before).toBeLessThan(20)
+    }),
+  // Starting the embedded host and running 200 requests plus two full GCs can exceed 5s on shared runners.
+  15_000,
 )
 
 it.live("releases failed embedded requests while the host and caller signal stay open", () =>

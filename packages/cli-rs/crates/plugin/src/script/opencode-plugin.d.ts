@@ -1782,6 +1782,7 @@ declare module "opencode:plugin" {
     code: string
     expires: number
     serverPub?: string | null
+    p2pPublished?: boolean | null
   }
 
   export type DevicePairState = "pending" | "paired" | "cancelled" | "expired" | "policy"
@@ -2836,6 +2837,7 @@ declare module "opencode:plugin" {
     expires_in: number
     experimental?: {
       id?: string | null
+      p2pPublished?: boolean | null
     } | null
   }
 
