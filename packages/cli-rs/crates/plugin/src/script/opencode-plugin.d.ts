@@ -1798,8 +1798,6 @@ declare module "opencode:plugin" {
   }
 
   export type DeviceStatus = {
-    type: "unpaired"
-  } | {
     type: "offline"
   } | {
     type: "online"

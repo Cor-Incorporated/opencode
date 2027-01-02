@@ -509,6 +509,7 @@ it.effect("auto compaction estimates current content against the buffered prompt
         ],
         execute: () => Effect.die("unused"),
       },
+      attachmentPaths: undefined,
     })
     // An automatic compaction that is not due is skipped.
     const due = (context: SessionContext.Loaded, estimate?: SessionCompaction.Estimate) =>
@@ -701,6 +702,7 @@ const loaded = (session: Session.Info, messages: readonly SessionMessage.Info[])
   agent: { id: Agent.defaultID, info: Agent.Info.default(Agent.defaultID) },
   initial: [{ key: Instructions.Key.make("test/session"), text: "Session instructions" }],
   tools: { definitions: [], execute: () => Effect.die("Compaction must not execute tools") },
+  attachmentPaths: undefined,
 })
 
 /** Opens the compaction's message as the runner does when it delivers `/compact`, then compacts. */
@@ -1838,6 +1840,11 @@ const switchContext = makeLocationNode({
     Effect.gen(function* () {
       const store = yield* SessionStore.Service
       const request = yield* SessionModelRequest.Service
+      const load = (session: Session.Info) =>
+        store.context(session.id).pipe(
+          Effect.orDie,
+          Effect.map((messages) => ({ ...loaded(session, messages), model: switchTarget })),
+        )
       return SessionContext.Service.of({
         select: Effect.fnUntraced(function* (sessionID) {
           const session = yield* store.get(sessionID)
@@ -1845,14 +1852,12 @@ const switchContext = makeLocationNode({
           const fixture = loaded(session, [])
           return { session, agent: fixture.agent, tools: fixture.tools, instructions: Instructions.empty }
         }),
-        load: (selection) =>
-          store.context(selection.session.id).pipe(
-            Effect.orDie,
-            Effect.map((messages) => ({ ...loaded(selection.session, messages), model: switchTarget })),
-          ),
+        load: (selection) => load(selection.session),
+        preview: (selection) =>
+          load(selection.session).pipe(Effect.map((loaded) => ({ loaded, instructionUpdate: "" }))),
+        refresh: (context) => load(context.session),
         resolveModel: () => Effect.succeed(switchTarget),
         selectTitle: () => Effect.undefined,
-        attachmentPaths: () => Effect.undefined,
         replay: () => Effect.succeed(undefined),
         request,
       })

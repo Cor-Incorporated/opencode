@@ -23798,17 +23798,6 @@
             "properties": {
               "type": {
                 "type": "string",
-                "enum": ["unpaired"]
-              }
-            },
-            "required": ["type"],
-            "additionalProperties": false
-          },
-          {
-            "type": "object",
-            "properties": {
-              "type": {
-                "type": "string",
                 "enum": ["offline"]
               }
             },
