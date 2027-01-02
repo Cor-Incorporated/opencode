@@ -64,8 +64,8 @@ let reject: ((request: TextRequest) => boolean) | undefined
  */
 let slot: number | undefined
 /**
- * Tokens the mock provider counts per estimated token. Simulate dense text that exceeds even the script-aware
- * estimate. Unset keeps the conservative margin.
+ * Each four characters count as one token in the estimate. The mock provider counts more for dense text.
+ * Unset keeps the conservative margin.
  */
 let density: number | undefined
 /**
@@ -568,7 +568,7 @@ it.effect("auto compaction estimates current content against the buffered prompt
       type: "tool",
       id: "call_read",
       name: "read",
-      state: { status: "completed", input: {}, content: [{ type: "text", text: "x".repeat(3_500) }] },
+      state: { status: "completed", input: {}, content: [{ type: "text", text: "x".repeat(4_000) }] },
       time: { created: DateTime.makeUnsafe(0), ran: DateTime.makeUnsafe(0) },
     })
     const grown = { ...input(89_000, contextLimited), messages: [{ ...assistant, content: [tool] }] }
@@ -580,17 +580,17 @@ it.effect("auto compaction estimates current content against the buffered prompt
 
     const interrupted = { ...assistant, id: SessionMessage.ID.create(), tokens: undefined }
     expect(SessionCompaction.estimateContext({ ...grown, messages: [...grown.messages, interrupted] })).toBe(90_001)
-    // Without provider usage, include 23 tokens for the system prompt, instructions, and tool definition.
-    expect(SessionCompaction.estimateContext({ ...grown, messages: [interrupted] })).toBe(24)
+    // Without provider usage, include 20 tokens for the system prompt, instructions, and tool definition.
+    expect(SessionCompaction.estimateContext({ ...grown, messages: [interrupted] })).toBe(21)
     // Another provider's usage is not trusted either.
     const foreign = { ...assistant, model: { ...assistant.model, providerID: Provider.ID.make("other") } }
-    expect(SessionCompaction.estimateContext({ ...grown, messages: [foreign] })).toBe(24)
+    expect(SessionCompaction.estimateContext({ ...grown, messages: [foreign] })).toBe(21)
     expect(
       SessionCompaction.estimateContext({
         ...grown,
         messages: [{ ...interrupted, tokens: input(0, contextLimited).messages[0].tokens }],
       }),
-    ).toBe(24)
+    ).toBe(21)
 
     const pdf = Buffer.from(`%PDF-1.4\n${"a".repeat(74_984)}\n%%EOF\n`).toString("base64")
     const media = [
@@ -614,16 +614,16 @@ it.effect("auto compaction estimates current content against the buffered prompt
     })
     expect(SessionCompaction.estimateContext({ ...grown, messages: [...messages, user] })).toBe(96_000)
     for (const [modalities, tokens, fallback] of [
-      [["text", "image"], 92_046, 1_523],
-      [["text", "pdf"], 93_048, 2_024],
-      [["text"], 89_094, 47],
+      [["text", "image"], 92_040, 1_520],
+      [["text", "pdf"], 93_042, 2_021],
+      [["text"], 89_082, 41],
     ] as const) {
       const selected = {
         ...grown,
         model: { ...grown.model, capabilities: { ...grown.model.capabilities, input: modalities } },
       }
       expect(SessionCompaction.estimateContext({ ...selected, messages: [...messages, user] })).toBe(tokens)
-      expect(SessionCompaction.estimateContext({ ...selected, messages: [user] })).toBe(fallback + 23)
+      expect(SessionCompaction.estimateContext({ ...selected, messages: [user] })).toBe(fallback + 20)
     }
 
     // On a model that takes them, audio and video count by their size, a video at least as much as an image.
@@ -651,7 +651,7 @@ it.effect("auto compaction estimates current content against the buffered prompt
         ],
         time: { created: 0 },
       })
-      expect(SessionCompaction.estimateContext({ ...gemini, messages: [clip] })).toBe(tokens + 26)
+      expect(SessionCompaction.estimateContext({ ...gemini, messages: [clip] })).toBe(tokens + 20)
     }
 
     const checkpoint = Schema.decodeUnknownSync(SessionMessage.CompactionCompleted)({
@@ -940,7 +940,7 @@ it.effect("summary compaction past the ceiling keeps the conversation unchanged 
       SessionMessage.User.make({
         id: SessionMessage.ID.create(),
         type: "user",
-        text: `${label} ${"x".repeat(318_500)}`,
+        text: `${label} ${"x".repeat(364_000)}`,
         time: { created: DateTime.makeUnsafe(0) },
       }),
     )
@@ -964,8 +964,8 @@ it.effect(
       // About 190k estimated tokens in total, past the 184k left for the summary. The 160k before the retained
       // 30k latest exchange fits the 170k ceiling.
       const messages = [
-        ["older", 560_000],
-        ["latest", 105_000],
+        ["older", 640_000],
+        ["latest", 120_000],
       ].map(([label, size]) =>
         SessionMessage.User.make({
           id: SessionMessage.ID.create(),
@@ -1089,7 +1089,7 @@ it.effect("compaction keeps the output limit for a request that fits its target"
       SessionMessage.User.make({
         id: SessionMessage.ID.create(),
         type: "user",
-        text: "x".repeat(560_000),
+        text: "x".repeat(640_000),
         time: { created: DateTime.makeUnsafe(0) },
       }),
     ]
@@ -1278,7 +1278,7 @@ it.effect("summary compaction fits a measured request and still asks for a full 
     const session = yield* insertSession(Session.ID.make("ses_compaction_measured_slot"))
     // One exchange whose attachment estimates at about 100k tokens while the provider measured 118440 in all. Its
     // input plus the 16384-token output limit passes the 131072-token window, so the history has to be shortened.
-    const user = textUser("x".repeat(367_500))
+    const user = textUser("x".repeat(420_000))
     const answer = Schema.decodeUnknownSync(SessionMessage.Assistant)({
       id: SessionMessage.ID.create(),
       type: "assistant",
@@ -1315,10 +1315,10 @@ it.effect("summary compaction fits a dense request whose estimate runs far below
       }),
     )
     const session = yield* insertSession(Session.ID.make("ses_compaction_dense_text"))
-    // One exchange of dense text: 80000 Japanese characters estimate at 60000 tokens (0.75 tokens per character), but
+    // One exchange of dense text: 240000 Japanese characters estimate at 60000 tokens (4 characters per token), but
     // the provider counts 2.8 times that estimate, so the real input is about 168000 tokens. The measured
     // 118440 covers the counted exchange, while the character estimate of the request stays far below the target.
-    const user = textUser("あ".repeat(80_000))
+    const user = textUser("あ".repeat(240_000))
     const answer = Schema.decodeUnknownSync(SessionMessage.Assistant)({
       id: SessionMessage.ID.create(),
       type: "assistant",
@@ -1357,11 +1357,11 @@ it.effect("summary compaction shrinks from the prompt a slot server cut, when no
     )
     const session = yield* insertSession(Session.ID.make("ses_compaction_slot_cut"))
     // The session switched models: the stored count belongs to another provider, so only the character estimate sizes
-    // the request. 57133 Japanese characters estimate at about 43000 tokens, far inside the window, so the whole
+    // the request. 171400 Japanese characters estimate at about 43000 tokens, far inside the window, so the whole
     // conversation goes out; the provider counts about 120000 and its 131072-token slot leaves 11000 of the 16384
     // the request asked for, so it stops the summary there with `length` (measured 2026-12-01 on a llama.cpp slot:
     // 126856 in, 4216 out, of a 131072 slot). The cut prompt is the size to shrink from, and corrects the estimate.
-    const user = textUser("あ".repeat(57_133))
+    const user = textUser("あ".repeat(171_400))
     const answer = Schema.decodeUnknownSync(SessionMessage.Assistant)({
       id: SessionMessage.ID.create(),
       type: "assistant",
@@ -1401,8 +1401,8 @@ it.effect("summary compaction still fails when the summary itself uses all the o
     )
     const session = yield* insertSession(Session.ID.make("ses_compaction_exhausted_summary"))
     // A prompt near the window, so that only "it used all the output it asked for" tells this cut from a slot's: the
-    // mutation that drops the output budget check retries the same request.
-    const user = textUser("x".repeat(345_000))
+    // mutation that drops `generated < request.maxTokens` sends this down the ladder (mutation: red, 2+ requests).
+    const user = textUser("x".repeat(450_000))
     const context = {
       ...loaded(session, [
         user,
@@ -1464,16 +1464,14 @@ it.effect("summary compaction sizes the retry from the prompt the slot reported,
       }),
     )
     const session = yield* insertSession(Session.ID.make("ses_compaction_slot_sized"))
-    // 10 exchanges of two tool results each, 2800 Japanese characters: about 117000 tokens to the provider, 42000 to
+    // 19 exchanges of two tool results each, 4400 Japanese characters: about 117000 tokens to the provider, 42000 to
     // the estimate. Cut once (about 14000 of 16384 output), the retry aims at 85% of the 131072 the slot filled,
     // with the estimate corrected: the oldest results are clipped, 2000 characters each, until the transcript fits
     // it, which lands near 111000, where clipping every exchange to the minimum would land under 10000.
-    const messages = Array.from({ length: 10 }, (_, i) => toolExchange(i, 2, 2_800)).flat()
+    const messages = Array.from({ length: 19 }, (_, i) => toolExchange(i, 2, 4_400)).flat()
     const context = slotContext(session, messages)
 
     const compaction = yield* SessionCompaction.Service
-    // Keep all exchanges in the transcript so a retry must shrink them, even with script-aware tail sizing.
-    yield* compaction.transform((editor) => editor.configure({ keep: 0 }))
     expect(yield* compaction.compact({ reason: "manual", context, inputID: messages[0]!.id })).toEqual({
       status: "completed",
     })
@@ -1581,17 +1579,15 @@ it.effect("summary compaction shrinks from the slot, not from an earlier rejecti
       }),
     )
     const session = yield* insertSession(Session.ID.make("ses_compaction_rejected_then_cut"))
-    // 10 exchanges of two tool results of 3450 characters: about 146000 tokens to the provider, past the slot, so
+    // 13 exchanges of two tool results of 8000 characters: about 146000 tokens to the provider, past the slot, so
     // the whole conversation is rejected before any token is generated. The rejection shrinks from the estimate
     // (52000 tokens): the oldest results clipped until the transcript fits 85% of it, which is about 123000 tokens
     // to the provider, inside the slot as a prompt but not with 16384 of output, so the slot cuts the reply. That
     // cut, not the rejection's estimate, is what the next step shrinks from: 70% of the 131072 the slot filled.
-    const messages = Array.from({ length: 10 }, (_, i) => toolExchange(i, 2, 3_450)).flat()
+    const messages = Array.from({ length: 13 }, (_, i) => toolExchange(i, 2, 8_000)).flat()
     const context = slotContext(session, messages)
 
     const compaction = yield* SessionCompaction.Service
-    // Keep all exchanges in the transcript so a retry must shrink them, even with script-aware tail sizing.
-    yield* compaction.transform((editor) => editor.configure({ keep: 0 }))
     expect(yield* compaction.compact({ reason: "manual", context, inputID: messages[0]!.id })).toEqual({
       status: "completed",
     })
@@ -2072,7 +2068,7 @@ const japaneseSwitchContext = () =>
   Effect.gen(function* () {
     const session = yield* insertSession(Session.ID.create(), { model: resolved.ref })
     const context = slotContext(session, [
-      textUser("日本語の会話を続けます。".repeat(5_500)),
+      textUser("日本語の会話を続けます。".repeat(16_500)),
       { ...measured("これまでの内容を確認しました。", 140_000), model: wideModel.ref },
       textUser("続けてください。"),
     ])
@@ -2208,10 +2204,9 @@ const summaryWindow = resolved.limit.context
 const summaryBuffer = summaryWindow / 8
 const summaryCeiling = summaryWindow - summaryBuffer
 const summaryInput = summaryCeiling * 0.9 // Past precompute's trigger, below the compaction ceiling.
-const tokenText = (tokens: number) => "example".repeat(Math.ceil(tokens / Token.estimate("example")))
+const tokenText = (tokens: number) => "text".repeat(Math.ceil(tokens / Token.estimate("text")))
 const oldReasoning = (input = summaryInput) => ({
   ...measured("Earlier answer", input),
-  finish: "stop" as const,
   content: [{ type: "reasoning" as const, text: tokenText(summaryWindow * 3) }],
 })
 const summaryFixture = Effect.fnUntraced(function* (messages: readonly SessionMessage.Info[]) {
@@ -2301,8 +2296,8 @@ it.effect("summary measured recovery shrinks from the rejected measured size", (
       }),
     )
     expect(yield* fixture.run()).toEqual({ status: "completed" })
-    // The retained exchange fits 85% of the measured input; the next retry aims below the rejected flattened text.
-    expect(requests).toHaveLength(3)
+    // The retained exchange fits the 85% and 70% targets; 50% of the measured input forces truncation.
+    expect(requests).toHaveLength(4)
     expect(JSON.stringify(requests.at(-1)?.messages)).toContain("characters omitted")
   }),
 )
