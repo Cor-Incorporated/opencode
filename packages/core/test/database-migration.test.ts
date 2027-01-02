@@ -4,7 +4,7 @@ import { fileURLToPath } from "url"
 import path from "path"
 import { SqliteClient } from "@effect/sql-sqlite-bun"
 import { EffectDrizzleSqlite } from "@opencode/core/database/drizzle"
-import { Deferred, Effect, Fiber, Layer } from "effect"
+import { Cause, Deferred, Effect, Exit, Fiber, Layer } from "effect"
 import { Reactivity } from "effect/reactivity"
 import { SqlClient, Statement } from "effect/sql"
 import { sql } from "drizzle-orm"
@@ -12,6 +12,7 @@ import { DatabaseMigration } from "@opencode/core/database/migration"
 import { migrations } from "@opencode/core/database/migration.gen"
 import workspaceNameMigration from "@opencode/core/database/migration/20260410174513_workspace-name"
 import { Database } from "@opencode/core/database/database"
+import { SessionSearchIndex } from "@opencode/core/session/search-index"
 import { tmpdir } from "./fixture/tmpdir"
 import legacyCredentialsMigration from "@opencode/core/database/migration/20260805200742_import_legacy_credentials"
 import worktreeMigration from "@opencode/core/database/migration/20260812213948_worktree"
@@ -84,6 +85,55 @@ describe("DatabaseMigration", () => {
       for (const source of sources) {
         expect(rawPragma.test(source), migration.id + " contains raw PRAGMA foreign_keys").toBe(false)
       }
+    }
+  })
+
+  test("keeps or cleanly drops all session_search views and triggers across migrations", async () => {
+    // SessionSearchIndex landed in b8fe9ac67f (2026-11-20); earlier migrations never ran with it attached.
+    const before = migrations.filter((migration) => migration.id < "20261120")
+    const after = migrations.filter((migration) => migration.id >= "20261120")
+    expect(before.length).toBeGreaterThan(0)
+    expect(after.length).toBeGreaterThan(0)
+
+    const hint =
+      "Drop all session_search* triggers and views (including session_search_source) at the start of the migration; SessionSearchIndex.ensure will recreate and rebuild them on next startup."
+
+    for (const legacy of ["OFF", "ON"] as const) {
+      await using tmp = await tmpdir()
+      await run(
+        Effect.gen(function* () {
+          const db = yield* makeDb
+          const snapshot = () =>
+            db.all<{ type: string; name: string; sql: string }>(
+              sql`SELECT type, name, sql FROM sqlite_master WHERE name GLOB 'session_search*' AND type IN ('view', 'trigger') ORDER BY type, name`,
+            )
+
+          yield* DatabaseMigration.applyOnly(db, before)
+          expect((yield* SessionSearchIndex.ensure(db)).status).toBe("ready")
+          yield* db.run(sql.raw(`PRAGMA legacy_alter_table = ${legacy}`))
+
+          for (const migration of after) {
+            const prev = yield* snapshot()
+            expect(prev.length).toBeGreaterThan(0)
+            const exit = yield* Effect.exit(DatabaseMigration.applyOnly(db, [migration]))
+            if (Exit.isFailure(exit)) {
+              throw new Error(
+                `Migration ${migration.id} failed with session_search* attached (legacy_alter_table = ${legacy}). ${hint}\n${Cause.pretty(exit.cause)}`,
+              )
+            }
+            const next = yield* snapshot()
+            if (next.length === 0) {
+              expect((yield* SessionSearchIndex.ensure(db)).status).toBe("ready")
+              continue
+            }
+            expect(
+              next,
+              `Migration ${migration.id} partially dropped or altered session_search* views/triggers (legacy_alter_table = ${legacy}). ${hint}`,
+            ).toEqual(prev)
+          }
+        }),
+        Global.make({ data: tmp.path }),
+      )
     }
   })
 
@@ -962,6 +1012,207 @@ describe("DatabaseMigration", () => {
 
         expect(yield* db.get(sql`SELECT id FROM message`)).toEqual({ id: "message" })
         expect(yield* db.get<{ foreign_keys: number }>(sql`PRAGMA foreign_keys`)).toEqual({ foreign_keys: 1 })
+      }),
+    )
+  })
+
+  test("merges machine, device_client, and device_legacy_token into device", async () => {
+    await run(
+      Effect.gen(function* () {
+        const db = yield* makeDb
+        const targetIdx = migrations.findIndex((m) => m.id === "20270102042713_device_table")
+        expect(targetIdx).toBeGreaterThan(0)
+        yield* DatabaseMigration.applyOnly(db, migrations.slice(0, targetIdx))
+
+        // Linked client + worker (machine.key wins over stale device_client.worker_key).
+        yield* db.run(sql`INSERT INTO machine (id, key, time_created) VALUES ('mac-studio', 'wkey-linked-fresh', 100)`)
+        yield* db.run(sql`
+          INSERT INTO device_client (id, name, role, platform, key, token_hash, worker_id, worker_key, time_created, time_last_seen)
+          VALUES ('dev_linked', 'Mac Studio', 'desktop', 'darwin/arm64', 'ckey-linked', NULL, 'mac-studio', 'wkey-linked-stale', 110, 200)
+        `)
+        // Client-only token device.
+        yield* db.run(sql`
+          INSERT INTO device_client (id, name, role, platform, key, token_hash, worker_id, worker_key, time_created, time_last_seen)
+          VALUES ('dev_phone', 'iPhone', 'client', 'ios', NULL, 'hash-phone', NULL, NULL, 120, 220)
+        `)
+        // Standalone paired and unpaired workers.
+        yield* db.run(sql`INSERT INTO machine (id, key, time_created) VALUES ('apollo', 'wkey-apollo', 130)`)
+        yield* db.run(sql`INSERT INTO machine (id, key, time_created) VALUES ('pending-box', NULL, 140)`)
+        // Active and revoked legacy tokens.
+        yield* db.run(sql`
+          INSERT INTO device_legacy_token (id, token_hash, user_agent, first_seen, last_seen, revoked_at)
+          VALUES ('old_active', 'hash-old-1', 'OpenCode-iOS/1.0', 150, 250, NULL)
+        `)
+        yield* db.run(sql`
+          INSERT INTO device_legacy_token (id, token_hash, user_agent, first_seen, last_seen, revoked_at)
+          VALUES ('old_revoked', 'hash-old-2', 'OpenCode-Web/1.0', 160, 260, 300)
+        `)
+
+        yield* DatabaseMigration.applyOnly(db, migrations.slice(targetIdx))
+
+        const oldTables = yield* db.all<{ name: string }>(sql`
+          SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('machine', 'device_client', 'device_legacy_token')
+        `)
+        expect(oldTables).toEqual([{ name: "machine" }])
+
+        const rows = yield* db.all<Record<string, unknown>>(
+          sql`SELECT * FROM device ORDER BY time_created, capability`,
+        )
+        expect(rows).toHaveLength(7)
+        expect(rows[0]).toEqual({
+          id: "dev_linked",
+          name: "Mac Studio",
+          capability: "client",
+          worker_name: null,
+          platform: "darwin/arm64",
+          key: "ckey-linked",
+          token_hash: null,
+          legacy: 0,
+          time_revoked: null,
+          time_created: 110,
+          time_last_seen: 200,
+        })
+        expect(rows[1]).toMatchObject({
+          name: "mac-studio",
+          capability: "worker",
+          worker_name: "mac-studio",
+          platform: "darwin/arm64",
+          key: "wkey-linked-fresh",
+          token_hash: null,
+          legacy: 0,
+          time_revoked: null,
+          time_created: 110,
+          time_last_seen: 200,
+        })
+        expect(String(rows[1].id).startsWith("dev_")).toBe(true)
+        expect(rows[1].id).not.toBe("dev_linked")
+        expect(rows[2]).toEqual({
+          id: "dev_phone",
+          name: "iPhone",
+          capability: "client",
+          worker_name: null,
+          platform: "ios",
+          key: null,
+          token_hash: "hash-phone",
+          legacy: 0,
+          time_revoked: null,
+          time_created: 120,
+          time_last_seen: 220,
+        })
+        expect(rows[3]).toMatchObject({
+          name: null,
+          capability: "worker",
+          worker_name: "apollo",
+          key: "wkey-apollo",
+          token_hash: null,
+          legacy: 0,
+          time_created: 130,
+          time_last_seen: null,
+        })
+        expect(String(rows[3].id).startsWith("dev_")).toBe(true)
+        expect(rows[4]).toMatchObject({
+          capability: "worker",
+          worker_name: "pending-box",
+          key: null,
+          legacy: 0,
+          time_created: 140,
+        })
+        expect(String(rows[4].id).startsWith("dev_")).toBe(true)
+        expect(rows[5]).toEqual({
+          id: "old_active",
+          name: null,
+          capability: "client",
+          worker_name: null,
+          platform: "OpenCode-iOS/1.0",
+          key: null,
+          token_hash: "hash-old-1",
+          legacy: 1,
+          time_revoked: null,
+          time_created: 150,
+          time_last_seen: 250,
+        })
+        expect(rows[6]).toEqual({
+          id: "old_revoked",
+          name: null,
+          capability: "client",
+          worker_name: null,
+          platform: "OpenCode-Web/1.0",
+          key: null,
+          token_hash: "hash-old-2",
+          legacy: 1,
+          time_revoked: 300,
+          time_created: 160,
+          time_last_seen: 260,
+        })
+
+        const indexes = (yield* db.all<{ name: string }>(sql`
+          SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'device' AND name LIKE 'device_%' ORDER BY name
+        `)).map((row) => row.name)
+        expect(indexes).toEqual([
+          "device_key_idx",
+          "device_token_hash_idx",
+          "device_worker_name_idx",
+        ])
+      }),
+    )
+  })
+
+  test("splits dual-key and token+worker device rows in 20270102054232_device_separate_rows", async () => {
+    await run(
+      Effect.gen(function* () {
+        const db = yield* makeDb
+        const targetIdx = migrations.findIndex((m) => m.id === "20270102054232_device_separate_rows")
+        expect(targetIdx).toBeGreaterThan(0)
+        yield* DatabaseMigration.applyOnly(db, migrations.slice(0, targetIdx))
+
+        // Token-only client with a linked worker (plus P2P client with both client_key and token_hash).
+        yield* db.run(sql`
+          INSERT INTO device (id, name, worker_name, platform, client_key, worker_key, token_hash, legacy, time_revoked, time_created, time_last_seen)
+          VALUES
+            ('dev_tok_dual', 'Web Laptop', 'web-laptop', 'linux/x64', NULL, 'wkey-tok', 'hash-tok', 0, NULL, 100, 150),
+            ('dev_upgraded', 'iPhone', NULL, 'ios', 'ckey-iphone', NULL, 'hash-iphone', 0, NULL, 200, 250),
+            ('dev_worker', 'GPU Box', 'gpu-box', 'linux/x64', NULL, 'wkey-gpu', NULL, 0, NULL, 300, 350)
+        `)
+
+        yield* DatabaseMigration.applyOnly(db, migrations.slice(targetIdx))
+
+        const rows = yield* db.all<Record<string, unknown>>(
+          sql`SELECT * FROM device ORDER BY time_created, capability`,
+        )
+        expect(rows).toHaveLength(4)
+        expect(rows[0]).toMatchObject({
+          id: "dev_tok_dual",
+          name: "Web Laptop",
+          capability: "client",
+          worker_name: null,
+          key: null,
+          token_hash: "hash-tok",
+        })
+        expect(rows[1]).toMatchObject({
+          name: "web-laptop",
+          capability: "worker",
+          worker_name: "web-laptop",
+          platform: "linux/x64",
+          key: "wkey-tok",
+          token_hash: null,
+        })
+        expect(String(rows[1].id)).toMatch(/^dev_/)
+        expect(rows[1].id).not.toBe("dev_tok_dual")
+        expect(rows[2]).toMatchObject({
+          id: "dev_upgraded",
+          capability: "client",
+          key: "ckey-iphone",
+          token_hash: "hash-iphone",
+          worker_name: null,
+        })
+        expect(rows[3]).toMatchObject({
+          id: "dev_worker",
+          name: "GPU Box",
+          capability: "worker",
+          worker_name: "gpu-box",
+          key: "wkey-gpu",
+          token_hash: null,
+        })
       }),
     )
   })

@@ -12,6 +12,7 @@ larger runner、新サービス、追加 secret は使用しない。
 macOS も同じ規則で、上流では `blacksmith-6vcpu-macos-15`、fork では標準の `macos-15` を使う。
 この置き換えは `check-docs.yml` の docs build、`check-process-daemon.yml` の Core matrix、
 `release-process-daemon.yml` の build matrix にも適用し、job・step・command・matrix の行は変えない。
+`check-ai-blood.yml` の Linux と `check-worker.yml` の Linux・macOS も同じ規則で選ぶ。
 
 標準 runner の clean 環境には `rg` がない場合がある。core のテストは意図しない HTTP 呼び出しを
 拒否するため、通常実行時の自動ダウンロードには依存できない。unit job で既存 runtime と同じ
@@ -31,8 +32,10 @@ Windows では POSIX の `chmod(600)` で鍵ファイルの非公開性を判定
 
 `close-prs` の失敗 run 41727034808 は、固定対象 `anomalyco/opencode` の PR を 1,428 件取得後、
 fork の GITHUB_TOKEN での更新が 403 となっていた。`close-issues` も上流を固定対象にする。
-これらの job、上流の有料モデルを使う issue triage、上流 App secret で更新する Nix hash の
-job は上流リポジトリでのみ起動する。`context.repo` を対象とする fork の compliance 処理は残す。
+これらの job、上流の有料モデルを使う issue triage、Nix hash 更新 bot は上流リポジトリでのみ
+起動する。`bot-nix-hashes.yml` は再利用 workflow を呼ぶ `compute` と書き込み権限を持つ
+`publish` の両方でリポジトリを確認する。上流の PR テンプレート廃止後も
+`triage-pr-standards.yml` は `context.repo` を対象にタイトルと Issue の参照を検査する。
 release / deploy 用 runner と配布手順は変更しない。process-daemon の配布 job は上流だけに限定し、
 fork の checks / build は維持する。
 

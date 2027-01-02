@@ -1,6 +1,6 @@
 export * as SessionContext from "./context.js"
 
-import type { Message } from "@opencode/ai/effect"
+import type { Message, ToolDefinition } from "@opencode/ai/effect"
 import { Model } from "../model.js"
 import { Permission } from "../permission.js"
 import { Context, Effect, Layer } from "effect"
@@ -8,6 +8,7 @@ import { Agent } from "../agent.js"
 import type { SessionRequestKind } from "@opencode/plugin/effect/session"
 import { CodeModeAgents } from "../codemode/agents.js"
 import { CodeModeApi } from "../codemode/api.js"
+import { CodeModeFile } from "../codemode/file.js"
 import { CodeModeInstructions } from "../codemode/instructions.js"
 import { CodeModeRepl } from "../codemode/repl.js"
 import { CodeModeTool } from "../codemode/tool.js"
@@ -48,12 +49,18 @@ import { ThinkingSignature } from "./thinking-signature.js"
 import { SessionBlob } from "./blob.js"
 import type { AttachmentPaths } from "./runner/to-llm-message.js"
 import { SubagentDepth } from "./subagent-depth.js"
+import { SessionSystemPrompt } from "./system-prompt.js"
 
 export interface Selection {
   readonly session: SessionSchema.Info
   readonly agent: Agent.Selection & { readonly info: Agent.Info }
   readonly instructions: Instructions.List
   readonly tools: Tool.Snapshot
+  /**
+   * Tools offered partway through the conversation, after the history a side thread copied, instead of in the leading
+   * tool list, so the thread keeps the main session's cached prompt prefix. They still run through `tools`.
+   */
+  readonly added?: ReadonlyArray<ToolDefinition>
   readonly replModeKey?: string
 }
 
@@ -63,9 +70,12 @@ export interface Loaded {
   readonly model: SessionRunnerModel.Resolved
   readonly initial: ReadonlyArray<Instructions.Rendered>
   readonly messages: ReadonlyArray<SessionMessage.Info>
+  /** Stored sequence numbers by message ID, for anchoring in-place tool updates. */
+  readonly messageSeqs?: ReadonlyMap<string, number>
   readonly tools: Tool.Snapshot
-  /** Where pasted attachments are stored, for the request to name; see {@link Interface.attachmentPaths}. */
-  readonly attachmentPaths?: AttachmentPaths
+  readonly added?: ReadonlyArray<ToolDefinition>
+  /** Where pasted attachments are stored, for the request to name; paired with `messages` by `SessionContext`. */
+  readonly attachmentPaths: AttachmentPaths | undefined
 }
 
 /**
@@ -85,10 +95,18 @@ export interface Interface {
   /** Resolves the model and active history for that selection. */
   readonly load: (selection: Selection) => Effect.Effect<Loaded, SessionRunnerModel.Error>
   /**
-   * Where the stored file of each pasted attachment in `messages` is, while `media_blob` is on. Every request built
-   * from the same history names the same files, so the runner, compaction and generate share a cacheable prefix.
+   * Resolves the model and settled history without admitting instruction updates, keeping `messages`, `messageSeqs`,
+   * and `attachmentPaths` paired from one decode so callers share a cacheable prefix with `load`.
    */
-  readonly attachmentPaths: (messages: ReadonlyArray<SessionMessage.Info>) => Effect.Effect<AttachmentPaths | undefined>
+  readonly preview: (
+    selection: Selection,
+    kind: "compaction" | "generate",
+  ) => Effect.Effect<
+    { readonly loaded: Loaded; readonly instructionUpdate: string },
+    SessionRunnerModel.Error | Instructions.InitializationBlocked
+  >
+  /** Re-reads `loaded`'s messages from the warm runner history cache, refreshing `messageSeqs` and `attachmentPaths`. */
+  readonly refresh: (loaded: Loaded) => Effect.Effect<Loaded>
   readonly resolveModel: (
     session: SessionSchema.Info,
     request: { readonly kind: SessionRequestKind; readonly agent: Agent.ID },
@@ -206,46 +224,49 @@ const layer = Layer.effect(
       const agent = yield* selectAgent(session)
       // Session permissions narrow discovery the same way they narrow the tool snapshot.
       const policy = Permission.Policy.fromRules(agent.info.permissions, session.permissions ?? [])
-      const [selected, hasWebSearch, fullCodeMode, replFlag, opencodeApi, agentsFlag, agentsImplementation] =
-        yield* Effect.all(
-          [
-            models.select(session, model.available).pipe(Effect.orElseSucceed(() => undefined)),
-            websearch.available(),
-            flags.enabled("full_codemode"),
-            flags.enabled("codemode_repl"),
-            flags.enabled("opencode_api"),
-            flags.enabled("codemode_agents"),
-            agentRunner.current,
-          ],
-          { concurrency: "unbounded" },
-        )
-      // The flag alone isn't enough: the plugin that runs agent() and llm() registers only if it was on at startup.
+      const [selected, hasWebSearch, replFlag, agentsFlag, agentsImplementation] = yield* Effect.all(
+        [
+          models.select(session, model.available).pipe(Effect.orElseSucceed(() => undefined)),
+          websearch.available(),
+          flags.enabled("codemode_repl"),
+          flags.enabled("codemode_agents"),
+          agentRunner.current,
+        ],
+        { concurrency: "unbounded" },
+      )
+      // The flag alone isn't enough: the plugin that runs agent() registers only if it was on at startup.
       const codeModeAgents = agentsFlag && agentsImplementation !== undefined
       const fallbackRef = session.model ?? agent.info.model
       const policyModel = selected?.info ?? (fallbackRef && Model.Info.default(fallbackRef.providerID, fallbackRef.id))
-      const full = fullCodeMode && Tool.codeModeAvailable(policy)
+      const full = (yield* flags.fullCodeMode(policyModel)) && Tool.codeModeAvailable(policy)
       const mode = {
         full,
         agents: codeModeAgents,
         ...(full && replFlag ? { repl: true, ...(session.parentID !== undefined ? { subagent: true } : {}) } : {}),
       }
-      const available = modelTools({ model: policyModel, websearch: hasWebSearch, fullCodeMode: mode.full })
+      const side = !!session.fork && (yield* store.sideParent(sessionID)) !== undefined
+      const available = modelTools({ model: policyModel, websearch: hasWebSearch, fullCodeMode: mode.full, side })
       const delegate =
         !Permission.Policy.isActionDenied(policy, "subagent") &&
         (yield* SubagentDepth.reached(session, store, config)) === undefined
       if (!delegate) available.hidden.add("subagent")
-      const tools = yield* registry.snapshot(policy, {
+      const snapshot = yield* registry.snapshot(policy, {
         mode,
         services,
         // `opencode://` reaches this server's own API, which a confined workspace environment must not.
         api: Context.make(
           CodeModeApi.Service,
-          environment.id === Environment.localID ? (opencodeApi ? api : CodeModeApi.disabled) : CodeModeApi.unavailable,
+          environment.id === Environment.localID ? api : CodeModeApi.unavailable,
         ).pipe(Context.add(Location.Service, location)),
         agents: agentRunner,
         // An agent that can't run `execute` keeps every tool direct, so give it the flag-off policy.
         tools: available,
       })
+      const added = side ? snapshot.definitions.filter((definition) => definition.name === "handoff") : []
+      const tools =
+        added.length === 0
+          ? snapshot
+          : { ...snapshot, definitions: snapshot.definitions.filter((definition) => !added.includes(definition)) }
       const cwd = yield* sessionCwd.current(session.id)
       const loaded = yield* Effect.all(
         {
@@ -267,7 +288,9 @@ const layer = Layer.effect(
         // prompt-cache prefix: user-level catalog and guidance, then project instructions, then
         // the date and environment, which vary by day and directory.
         instructions: Instructions.combine([
+          SessionSystemPrompt.instructions(agent.info.system ? undefined : tools),
           CodeModeInstructions.make(tools.codeModeCatalog),
+          CodeModeFile.instructions(mode.full && tools.codeModeCatalog !== undefined),
           CodeModeAgents.instructions(codeModeAgents && tools.codeModeCatalog !== undefined, delegate),
           loaded.mcp,
           loaded.references,
@@ -281,6 +304,7 @@ const layer = Layer.effect(
           AgentInstructions.make(agent.info),
         ]),
         tools,
+        ...(added.length === 0 ? {} : { added }),
         ...(mode.repl === true ? { replModeKey: CodeModeRepl.modeKey(mode.agents) } : {}),
       }
     })
@@ -292,6 +316,17 @@ const layer = Layer.effect(
       return SessionBlob.attachmentPaths(blobs, messages)
     })
 
+    const fromEntries = Effect.fnUntraced(function* (
+      entries: ReadonlyArray<{ readonly message: SessionMessage.Info; readonly seq: number }>,
+    ) {
+      const messages = entries.map((entry) => entry.message)
+      return {
+        messages,
+        messageSeqs: new Map<string, number>(entries.map((entry) => [entry.message.id, entry.seq])),
+        attachmentPaths: yield* attachmentPaths(messages),
+      }
+    })
+
     const primary = Effect.fnUntraced(function* (
       session: SessionSchema.Info,
       agent: Selection["agent"],
@@ -299,8 +334,7 @@ const layer = Layer.effect(
     ) {
       const model = yield* resolveModel(session, { kind: "primary", agent: agent.id })
       const history = yield* SessionHistory.entriesForRunner(db, session.id, instructions, model)
-      const messages = history.entries.map((entry) => entry.message)
-      return { model, initial: history.initial, messages, attachmentPaths: yield* attachmentPaths(messages) }
+      return { model, initial: history.initial, ...(yield* fromEntries(history.entries)) }
     })
 
     const replay = Effect.fn("SessionContext.replay")(function* (
@@ -319,11 +353,39 @@ const layer = Layer.effect(
         session: selection.session,
         agent: selection.agent,
         tools: selection.tools,
+        added: selection.added,
         ...(yield* primary(selection.session, selection.agent, selection.instructions)),
       }
     })
 
-    return Service.of({ select, load, replay, attachmentPaths, resolveModel, selectTitle, request })
+    const preview = Effect.fn("SessionContext.preview")(function* (
+      selection: Selection,
+      kind: "compaction" | "generate",
+    ) {
+      const model = yield* resolveModel(selection.session, { kind, agent: selection.agent.id })
+      const history = yield* SessionHistory.preview(db, selection.session.id, selection.instructions, model)
+      return {
+        loaded: {
+          session: selection.session,
+          agent: selection.agent,
+          tools: selection.tools,
+          added: selection.added,
+          model,
+          initial: history.initial,
+          messages: history.messages,
+          messageSeqs: history.messageSeqs,
+          attachmentPaths: yield* attachmentPaths(history.messages),
+        },
+        instructionUpdate: history.instructionUpdate,
+      }
+    })
+
+    const refresh = Effect.fn("SessionContext.refresh")(function* (loaded: Loaded) {
+      const history = yield* SessionHistory.entriesForRunner(db, loaded.session.id, undefined, loaded.model)
+      return { ...loaded, ...(yield* fromEntries(history.entries)) }
+    })
+
+    return Service.of({ select, load, preview, refresh, replay, resolveModel, selectTitle, request })
   }),
 )
 

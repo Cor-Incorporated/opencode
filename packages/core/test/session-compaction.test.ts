@@ -1,6 +1,6 @@
-import { TestAI, TestLLM } from "@opencode/ai/testing"
+import { TestAI, TestLLM } from "../../ai/test/lib/testing"
 import { expect, test } from "bun:test"
-import { AIError, StreamEvent, Message, ToolDefinition, type LLMRequest } from "@opencode/ai/effect"
+import { AIError, StreamEvent, Message, ToolDefinition, type TextRequest } from "@opencode/ai/effect"
 import { ChatCompletions } from "@opencode/ai/apis"
 import { Google } from "@opencode/ai/providers/google"
 import { Database } from "@opencode/core/database/database"
@@ -54,18 +54,18 @@ import { asc, eq, inArray, sql } from "drizzle-orm"
 import { testEffect } from "./lib/effect"
 import { languageModel } from "../../ai/test/lib/model"
 
-let requests: LLMRequest[] = []
+let requests: TextRequest[] = []
 /** Runs before a request's response streams; tests hold it back to keep a background summary in flight. */
 let beforeResponse: Effect.Effect<void> = Effect.void
-let reject: ((request: LLMRequest) => boolean) | undefined
+let reject: ((request: TextRequest) => boolean) | undefined
 /**
  * When set, the mock provider behaves like a model slot of that token window: a request whose conservative input plus
  * its output limit passes the window is cut at the window and ends with `length`, as the machine does.
  */
 let slot: number | undefined
 /**
- * The tokens the mock provider counts per token of the character estimate; dense text such as Japanese or code runs
- * above the 4 characters per token the estimate assumes. Unset keeps the conservative margin.
+ * Each four characters count as one token in the estimate. The mock provider counts more for dense text.
+ * Unset keeps the conservative margin.
  */
 let density: number | undefined
 /**
@@ -79,7 +79,7 @@ let noUsage: boolean | undefined
 /** How many tokens the mock provider counts for one token of the character estimate. */
 const DENSE_TEXT_DENSITY = 2.8
 /** What `estimateRequest` counts for the fields the mock provider sees, tool results included. */
-const characterInput = (request: LLMRequest) =>
+const characterInput = (request: TextRequest) =>
   request.system.reduce((sum, part) => sum + Token.estimate(part.text), 0) +
   request.messages.reduce(
     (sum, message) =>
@@ -96,10 +96,10 @@ const characterInput = (request: LLMRequest) =>
     0,
   )
 /** The prompt in measured units: the character estimate raised by the margin the provider counted above it. */
-const conservativeInput = (request: LLMRequest) =>
+const conservativeInput = (request: TextRequest) =>
   Math.ceil(characterInput(request) * (1 + SessionModelRequest.ESTIMATE_ERROR))
 /** The prompt in measured units for dense text: the character estimate at its measured density. */
-const denseInput = (request: LLMRequest) => Math.ceil(characterInput(request) * DENSE_TEXT_DENSITY)
+const denseInput = (request: TextRequest) => Math.ceil(characterInput(request) * DENSE_TEXT_DENSITY)
 
 const openAIChat = { baseURL: "https://api.openai.com/v1", metadataKey: "openai" }
 const model = languageModel({ id: "summary-model", provider: "test", api: ChatCompletions.with(openAIChat) })
@@ -114,7 +114,7 @@ const cost = [
   },
 ]
 const client = TestAI.layer({
-  stream: (request: LLMRequest) => {
+  stream: (request: TextRequest) => {
     requests.push(request)
     if (slot !== undefined) {
       const input = density === undefined ? conservativeInput(request) : Math.ceil(characterInput(request) * density)
@@ -509,6 +509,7 @@ it.effect("auto compaction estimates current content against the buffered prompt
         ],
         execute: () => Effect.die("unused"),
       },
+      attachmentPaths: undefined,
     })
     // An automatic compaction that is not due is skipped.
     const due = (context: SessionContext.Loaded, estimate?: SessionCompaction.Estimate) =>
@@ -591,9 +592,10 @@ it.effect("auto compaction estimates current content against the buffered prompt
       }),
     ).toBe(21)
 
+    const pdf = Buffer.from(`%PDF-1.4\n${"a".repeat(74_984)}\n%%EOF\n`).toString("base64")
     const media = [
       { type: "file", mime: "image/png", uri: `data:image/png;base64,${"a".repeat(100_000)}` },
-      { type: "file", mime: "application/pdf", uri: `data:application/pdf;base64,${"a".repeat(100_000)}` },
+      { type: "file", mime: "application/pdf", uri: `data:application/pdf;base64,${pdf}` },
     ] as const
     const messages = [
       { ...assistant, content: [{ ...tool, state: { status: "completed" as const, input: {}, content: media } }] },
@@ -603,7 +605,11 @@ it.effect("auto compaction estimates current content against the buffered prompt
       id: SessionMessage.ID.create(),
       type: "user",
       text: "",
-      files: media.map((file) => ({ mime: file.mime, data: "a".repeat(100_000), source: { type: "inline" } })),
+      files: media.map((file) => ({
+        mime: file.mime,
+        data: file.mime === "application/pdf" ? pdf : "a".repeat(100_000),
+        source: { type: "inline" },
+      })),
       time: { created: 0 },
     })
     expect(SessionCompaction.estimateContext({ ...grown, messages: [...messages, user] })).toBe(96_000)
@@ -696,6 +702,7 @@ const loaded = (session: Session.Info, messages: readonly SessionMessage.Info[])
   agent: { id: Agent.defaultID, info: Agent.Info.default(Agent.defaultID) },
   initial: [{ key: Instructions.Key.make("test/session"), text: "Session instructions" }],
   tools: { definitions: [], execute: () => Effect.die("Compaction must not execute tools") },
+  attachmentPaths: undefined,
 })
 
 /** Opens the compaction's message as the runner does when it delivers `/compact`, then compacts. */
@@ -1192,11 +1199,12 @@ it.effect("configured compaction cuts the kept tail at the conversation model's 
     const limit = { context: 40_000, output: 4_096 }
     const tail = textUser(tokenText(12_000))
     // The newest 24k tokens fit in about 26k of checkpoint room, but exceed the roughly 22k left after the reserve.
-    const { checkpoint, request } = yield* compactWithConfiguredModel(wideModel, limit, { buffer: 10_000, keep: 30_000 }, [
-      textUser(tokenText(10_000)),
-      textUser(tokenText(12_000)),
-      tail,
-    ])
+    const { checkpoint, request } = yield* compactWithConfiguredModel(
+      wideModel,
+      limit,
+      { buffer: 10_000, keep: 30_000 },
+      [textUser(tokenText(10_000)), textUser(tokenText(12_000)), tail],
+    )
 
     expect(checkpoint.metadata?.keepID).toBe(tail.id)
     expect(request.maxTokens ?? 0).toBeGreaterThanOrEqual(limit.output)
@@ -1308,7 +1316,7 @@ it.effect("summary compaction fits a dense request whose estimate runs far below
     )
     const session = yield* insertSession(Session.ID.make("ses_compaction_dense_text"))
     // One exchange of dense text: 240000 Japanese characters estimate at 60000 tokens (4 characters per token), but
-    // the provider counts about 2.8 tokens per character, so the real input is about 168000 tokens. The measured
+    // the provider counts 2.8 times that estimate, so the real input is about 168000 tokens. The measured
     // 118440 covers the counted exchange, while the character estimate of the request stays far below the target.
     const user = textUser("あ".repeat(240_000))
     const answer = Schema.decodeUnknownSync(SessionMessage.Assistant)({
@@ -1596,6 +1604,20 @@ it.effect("summary compaction shrinks from the slot, not from an earlier rejecti
   }),
 )
 
+it.effect("a buffer under the minimum reserve does not become the summary output limit", () =>
+  Effect.gen(function* () {
+    requests = []
+    const compaction = yield* SessionCompaction.Service
+    // Legacy `reserved: 2000` is read as this buffer.
+    yield* compaction.transform((editor) => editor.configure({ buffer: 2_000 }))
+    const session = yield* insertSession(Session.ID.make("ses_small_buffer_compaction"))
+
+    expect(yield* compactManually(session, [textUser("Short conversation")])).toEqual({ status: "completed" })
+    expect(requests).toHaveLength(1)
+    expect(requests[0]?.maxTokens).toBe(16_000)
+  }),
+)
+
 it.effect("compaction hooks can supply the summary instead of the model", () =>
   Effect.gen(function* () {
     requests = []
@@ -1814,6 +1836,11 @@ const switchContext = makeLocationNode({
     Effect.gen(function* () {
       const store = yield* SessionStore.Service
       const request = yield* SessionModelRequest.Service
+      const load = (session: Session.Info) =>
+        store.context(session.id).pipe(
+          Effect.orDie,
+          Effect.map((messages) => ({ ...loaded(session, messages), model: switchTarget })),
+        )
       return SessionContext.Service.of({
         select: Effect.fnUntraced(function* (sessionID) {
           const session = yield* store.get(sessionID)
@@ -1821,14 +1848,12 @@ const switchContext = makeLocationNode({
           const fixture = loaded(session, [])
           return { session, agent: fixture.agent, tools: fixture.tools, instructions: Instructions.empty }
         }),
-        load: (selection) =>
-          store.context(selection.session.id).pipe(
-            Effect.orDie,
-            Effect.map((messages) => ({ ...loaded(selection.session, messages), model: switchTarget })),
-          ),
+        load: (selection) => load(selection.session),
+        preview: (selection) =>
+          load(selection.session).pipe(Effect.map((loaded) => ({ loaded, instructionUpdate: "" }))),
+        refresh: (context) => load(context.session),
         resolveModel: () => Effect.succeed(switchTarget),
         selectTitle: () => Effect.undefined,
-        attachmentPaths: () => Effect.undefined,
         replay: () => Effect.succeed(undefined),
         request,
       })
@@ -2448,6 +2473,32 @@ it.effect("automatic compaction waits for a background summary still being writt
 
     expect(yield* Fiber.join(compacting)).toEqual({ status: "completed" })
     expect(requests).toHaveLength(1)
+  }).pipe(Effect.ensuring(Effect.sync(() => (beforeResponse = Effect.void)))),
+)
+
+it.effect("cancelling stops a background summary still being written", () =>
+  Effect.gen(function* () {
+    requests = []
+    const never = yield* Deferred.make<void>()
+    const started = yield* Deferred.make<void>()
+    let calls = 0
+    // Only the background summary hangs, as on a slow provider; the compaction after it answers at once.
+    beforeResponse = Effect.suspend(() =>
+      calls++ === 0 ? Deferred.succeed(started, undefined).pipe(Effect.andThen(Deferred.await(never))) : Effect.void,
+    )
+    const compaction = yield* SessionCompaction.Service
+    const session = yield* insertSession(Session.ID.make("ses_precompute_cancel"))
+    const history = precomputeHistory()
+
+    yield* compaction.precompute(Effect.succeed(loaded(session, history.near)))
+    yield* Deferred.await(started)
+    yield* compaction.cancel(session.id)
+
+    // Compaction no longer waits for the stopped summary and writes its own.
+    expect(yield* compaction.compact({ reason: "auto", context: loaded(session, history.due) })).toEqual({
+      status: "completed",
+    })
+    expect(calls).toBe(2)
   }).pipe(Effect.ensuring(Effect.sync(() => (beforeResponse = Effect.void)))),
 )
 

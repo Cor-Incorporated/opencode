@@ -160,6 +160,7 @@ describe("fork CI runner eligibility", () => {
     ["check-test.yml", "test.yml"],
     ["check-nix.yml", "nix-eval.yml"],
     ["check-cli-rs.yml"],
+    ["check-ai-blood.yml"],
     ["storybook.yml"],
   ]) {
     if (names[0] === "storybook.yml" && !existsSync(path.join(directory, names[0]))) continue
@@ -172,6 +173,24 @@ describe("fork CI runner eligibility", () => {
       })
     }
   }
+  test("check-worker keeps both native platforms on the fork and upstream", () => {
+    const config = workflow("check-worker.yml")
+    const job = config.jobs.check
+    for (const repository of [fork, upstream]) {
+      for (const event of ["pull_request", "push"] as const) {
+        expect(triggers(config, event)).toBe(true)
+        expect(evaluate(job.if, repository, "linux", event)).toBe(true)
+        const rows = matrixRows(job.strategy?.matrix, repository, event).filter((row) => row.name)
+        const runners = Object.fromEntries(
+          rows.map((row) => [row.name, evaluate(job["runs-on"], repository, "linux", event, "", undefined, row)]),
+        )
+        expect(runners).toEqual({
+          "linux-x86_64": repository === fork ? "ubuntu-24.04" : "blacksmith-4vcpu-ubuntu-2404",
+          "darwin-arm64": repository === fork ? "macos-15" : "blacksmith-6vcpu-macos-15",
+        })
+      }
+    }
+  })
   test("clean unit runners install verified ripgrep before exercising the real search tools", () => {
     const steps = workflow("check-test.yml", "test.yml").jobs.unit.steps ?? []
     for (const os of ["Linux", "Windows"]) {
@@ -386,9 +405,17 @@ describe("upstream-only automation", () => {
       expect(evaluate(workflow(...names).jobs.close.if, upstream)).toBe(true)
     })
   }
-  test("fork-owned compliance automation remains available", () => {
-    const config = workflow("triage-compliance-close.yml", "compliance-close.yml")
-    expect(Object.values(config.jobs).some((job) => evaluate(job.if, fork) !== false)).toBe(true)
+  test("fork PR standards still check titles and linked issues in the current repository", () => {
+    const config = workflow("triage-pr-standards.yml")
+    expect(config.on).toHaveProperty("pull_request_target")
+    const job = config.jobs["check-standards"]
+    expect(evaluate(job.if, fork, "linux", "pull_request_target")).toBe(true)
+    const script = job.steps?.find((step) => step.uses?.startsWith("actions/github-script@"))?.with?.script
+    expect(script).toContain("owner: context.repo.owner")
+    expect(script).toContain("repo: context.repo.repo")
+    expect(script).not.toContain(upstream)
+    expect(script).toContain("needs:title")
+    expect(script).toContain("needs:issue")
   })
   for (const names of [["triage.yml"], ["bot-nix-hashes.yml", "nix-hashes.yml"]]) {
     if (!names.some((name) => existsSync(path.join(directory, name)))) continue

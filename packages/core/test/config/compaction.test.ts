@@ -1,4 +1,4 @@
-import { TestAI } from "@opencode/ai/testing"
+import { TestAI } from "../../../ai/test/lib/testing"
 import { describe, expect } from "bun:test"
 import { StreamEvent } from "@opencode/ai/effect"
 import { ChatCompletions } from "@opencode/ai/apis"
@@ -200,6 +200,7 @@ const input = (tokens: number) => {
       agent: { id: Agent.defaultID, info: Agent.Info.default(Agent.defaultID) },
       initial: [],
       tools: { definitions: [], execute: () => Effect.die("unused") },
+      attachmentPaths: undefined,
     },
   }
 }

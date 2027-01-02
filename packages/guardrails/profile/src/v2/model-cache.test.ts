@@ -87,6 +87,12 @@ async function fixture() {
 }
 
 describe("model catalog cache through the real guardrail gates", () => {
+  test.each(gates)("%s refuses an unclassified catalog model without per-token prices", async (gate) => {
+    const f = await fixture()
+    f.state.models = [{ ...model(), cost: [] }]
+    await expect(f.request(gate)).rejects.toThrow(/free-tier/)
+  })
+
   test.each(gates)(
     "%s reuses the snapshot before TTL and refreshes an existing model's cost after TTL",
     async (gate) => {

@@ -216,6 +216,7 @@
   ],
   "share": "disabled",
   "experimental": {
+    "devices": false,
     "machines": false,
     "opencode_api": false
   },
@@ -669,6 +670,7 @@
     "webfetch": "allow",
     "external_directory": "allow",
     "cd": "deny",
+    "opencode_api": "deny",
     "bash": {
       "*": "ask",
       "node *": "allow",

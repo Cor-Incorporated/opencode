@@ -82,7 +82,13 @@ fn dismiss_button(p: &Pal, dismiss: Dismiss<'_>) -> El {
             let tab = tab.to_owned();
             crate::widgets::button(t!("session.error.notFound.closeTab"), ButtonVariant::Neutral)
                 .icon(&ic::XMARK_SMALL)
-                .on_press(move |s: &mut App, tx: &mut Tx| s.close_tab(&tab, tx))
+                .on_press(move |s: &mut App, tx: &mut Tx| {
+                    if s.session_list_surface() {
+                        s.go_home(tx);
+                    } else {
+                        s.close_tab(&tab, tx);
+                    }
+                })
                 .build(&kit)
                 .key("session-state-close")
         }
@@ -291,10 +297,10 @@ fn wake(s: &mut App, key: &ServerKey, tx: &mut Tx) {
     crate::servers::health::nudge(s, key, tx);
 }
 
-/// [`wake`], then Settings › Servers so the user can inspect `key`.
+/// [`wake`], then Settings › Link so the user can inspect `key`.
 fn open_server_settings(s: &mut App, key: &ServerKey, tx: &mut Tx) {
     wake(s, key, tx);
-    s.open_settings_page(crate::settings::pages::Page::Servers, tx);
+    s.open_settings_page(crate::settings::pages::Page::Link, tx);
 }
 
 /// Runs the appropriate sign-in or reconnect recovery action for a signed-out `server`.

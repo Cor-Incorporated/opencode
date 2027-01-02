@@ -280,6 +280,9 @@ pub trait RestoreHost: opencode_kernel::AppEnv {
     fn session_title(&self, _id: &str) -> Option<&str> { None }
     /// Last-updated timestamp (`SessionInfo::updated`) of session `id`, if loaded.
     fn session_updated(&self, _id: &str) -> Option<i64> { None }
+    /// Current metadata for session `id` on `server` to mirror into local full-text search.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn copy_session_meta(&self, _server: &ServerKey, _id: &str) -> Option<opencode_storage::native::search::SessionMeta> { None }
 
     /// Loaded transcript for session `id`, if in memory.
     fn transcript(&self, _id: &str) -> Option<&Transcript> { None }
@@ -453,6 +456,10 @@ pub trait RestoreHost: opencode_kernel::AppEnv {
 
     /// Shows a failure status toast (`status_toast::fail`).
     fn toast_fail(&mut self, _title: &str, _description: &str) {}
+    /// Shows a persistent failure status toast and returns its stack id (`status_toast::fail_id`).
+    fn toast_fail_id(&mut self, title: &str, description: &str) -> u64 { self.toast_fail(title, description); 0 }
+    /// Dismisses a status toast by stack id if still showing (`status_toast::dismiss_id`).
+    fn toast_dismiss_id(&mut self, _id: u64) {}
     /// Shows a success status toast (`status_toast::succeed`).
     fn toast_succeed(&mut self, _title: &str, _description: &str) {}
 }

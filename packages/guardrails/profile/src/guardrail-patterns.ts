@@ -273,7 +273,7 @@ export const paid: Record<string, Set<string>> = {
 }
 
 /**
- * Image and video models that the catalog lists at cost 0 although they are billed. Core keeps only per-token text
+ * Billed image and video models without per-token text prices. Core keeps only per-token text
  * prices (packages/core/src/models-dev.ts `cost`), and a model priced per image or per second has none. `paid` cannot
  * hold them: a provider listed there must have every whitelisted model in its set (model-whitelist.test.ts), and the
  * chat models of these providers report their real cost. Same role as `paid` in free(). Kept equal to the catalog by
@@ -314,17 +314,17 @@ export const paidMedia: Record<string, Set<string>> = {
     "bytedance-seed/seedream-5-0-flash",
     "bytedance-seed/seedream-5-0-lite",
     "bytedance-seed/seedream-5-0-pro",
+    "bytedance-seed/seedream-5-5",
     "bytedance/seedance-2.0",
     "bytedance/seedance-2.0-fast",
     "bytedance/seedance-2.0-mini",
     "bytedance/seedance-2.5",
     "bytedance/seedance-2.5-flash",
     "bytedance/seedance-2.6",
+    "bytedance/seedance-2.6-flash",
     "google/gemini-2.5-flash-image",
     "google/gemini-3-pro-image",
-    "google/gemini-3-pro-image-preview",
     "google/gemini-3.1-flash-image",
-    "google/gemini-3.1-flash-image-preview",
     "google/gemini-3.1-flash-lite-image",
     "google/gemini-nano-banana-2.1",
     "google/gemini-nano-banana-3",
@@ -336,6 +336,7 @@ export const paidMedia: Record<string, Set<string>> = {
     "heygen/avatar-iv",
     "heygen/heygen-avatar-6",
     "heygen/heygen-avatar-6-turbo",
+    "heygen/heygen-video-1",
     "krea/k3-edit",
     "krea/krea-2-large",
     "krea/krea-2-medium",

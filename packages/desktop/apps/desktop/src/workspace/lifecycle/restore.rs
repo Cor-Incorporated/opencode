@@ -45,6 +45,16 @@ use serde_json::{Map, Value};
 
 use crate::{App, Route};
 
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn session_meta_of(info: &opencode_kit::model::SessionInfo) -> opencode_storage::native::search::SessionMeta {
+    opencode_storage::native::search::SessionMeta {
+        title: info.title.to_string(),
+        project_dir: info.directory.to_string(),
+        parent_id: info.parent.as_deref().map(str::to_owned),
+        archived: info.is_archived(),
+    }
+}
+
 pub(crate) static RESTORE: Slot<Restore> = Slot::new_untracked_mut();
 static KEPT_PLACES: Slot<places::Kept> = Slot::new();
 pub(super) static SIDE_PERSIST: Slot<SidePersistCache> = Slot::new();
@@ -242,6 +252,8 @@ impl RestoreHost for App {
     fn restore_mut_untracked(&mut self) -> &mut Restore { self.kernel.slots.get_or_default_mut_untracked(&RESTORE) }
     fn has_queue_edit(&self, session: &str) -> bool { self.kernel.slots.try_untracked(&crate::queue::QUEUE_OPS).is_some_and(|ops| ops.has_edit(session)) }
     crate::kernel::delegate_app_host_methods!(window_id, stage_active, composer, settings_open, active_server, transcript, toast_fail, toast_succeed);
+    fn toast_fail_id(&mut self, title: &str, description: &str) -> u64 { crate::status_toast::fail_id(self, title, description) }
+    fn toast_dismiss_id(&mut self, id: u64) { crate::status_toast::dismiss_id(self, id); }
     crate::kernel::forward_app_methods! {
         fn park_queue_edit(&mut self, session: &str);
         fn resume_queue_edit(&mut self, session: &str);
@@ -447,6 +459,26 @@ impl RestoreHost for App {
     fn has_session(&self, id: &str) -> bool { self.sessions.iter().any(|s| s.id == id) }
     fn session_title(&self, id: &str) -> Option<&str> { self.sessions.iter().find(|s| s.id == id).map(|s| &*s.title) }
     fn session_updated(&self, id: &str) -> Option<i64> { self.session(id).map(|s| s.updated) }
+    #[cfg(not(target_arch = "wasm32"))]
+    fn copy_session_meta(&self, server: &ServerKey, id: &str) -> Option<opencode_storage::native::search::SessionMeta> {
+        use crate::servers::runtime::same_peer_key;
+        if same_peer_key(server, self.checkout.active_untracked()) {
+            if let Some(info) = self.session_untracked(id) { return Some(session_meta_of(info)); }
+        } else {
+            let mut keys = self.checkout.keys_untracked_ref().skip(1);
+            let mut found = None;
+            self.checkout.for_each_parked(|link, _, _, _| {
+                if let Some(key) = keys.next() && found.is_none() && same_peer_key(key, server) {
+                    found = link.with_home_data(|_, sessions, _, _, _| sessions.iter().find(|s| s.id == id).map(session_meta_of)).flatten();
+                }
+            });
+            if found.is_some() { return found; }
+        }
+        self.sidebar_inbox.state_untracked().archives.iter()
+            .find(|(k, _)| same_peer_key(k, server))
+            .and_then(|(_, a)| a.list.iter().find(|s| s.id == id))
+            .map(session_meta_of)
+    }
     fn transcript_version(&self, id: &str) -> Option<u64> { self.has_transcript(id).then(|| self.own_transcript_version(id)) }
     fn has_transcript_on(&self, server: &ServerKey, id: &str) -> bool {
         use crate::servers::runtime::same_peer_key;
@@ -548,7 +580,7 @@ impl RestoreHost for App {
 
     fn before_close(&mut self) {
         #[cfg(not(target_arch = "wasm32"))]
-        crate::surfaces::browser::rpc::dispose_all(self);
+        crate::surfaces::browser::browse::dispose_window(self);
         self.tear_back();
         self.close_rune_mcp();
     }
@@ -756,6 +788,7 @@ impl Feature<App> for RestoreFeature {
         builder.schedule(stage::REACT_SHELL, "restore.show_draft", |s, _, tx| {
             let changed = s.show_draft();
             crate::view::sync_editor_scroll(s, tx);
+            crate::plugin_host::ui::panel_scroll::sync_media_scroll(s, tx);
             changed
         }).after("narrow.poll");
         builder.schedule(stage::PERSIST_FLUSH, "restore.persist", split::poll_persist);
