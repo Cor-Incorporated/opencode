@@ -280,7 +280,12 @@ fn a_slot_claim_that_draws_nothing_moves_no_row_while_it_loads() {
         let server = support::Fake::new(|seen| support::base(seen, support::DIRECTORY));
         let deps = Deps { route: route.clone(), ..support::deps(Arc::new(server)) };
         let harness = support::mount(80, 24, deps);
-        let settled = footer(&harness.wait_for("ctrl+p commands"));
+        // The connection tip can move Home's footer after the prompt first appears.
+        let ready: &[&str] = match route {
+            Route::Home => &["ctrl+p commands", "Run /connect"],
+            _ => &["ctrl+p commands"],
+        };
+        let settled = footer(&harness.wait_for_all(ready));
         let external = External { config_dir: root.path().join("config"), cwd: root.path().to_path_buf() };
         external_with(&harness.tui, external, Some(config.clone()));
         let pipe = Pipe { harness, root };
