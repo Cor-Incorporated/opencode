@@ -1251,12 +1251,14 @@ describe("ShellTool", () => {
           const command = isWindows
             ? "[Console]::Out.Write('partial'); Start-Sleep -Seconds 60"
             : "echo $$ > pid; printf partial; sleep 60"
+          // PowerShell startup alone can exceed 200 ms on Windows CI. Let it write before testing interruption.
+          const timeout = isWindows ? 5_000 : 200
           const result = yield* runScript(registry, "call-shell-timeout", {
-            code: `return await tools.shell({ command: ${JSON.stringify(command)}, timeout: 200 })`,
+            code: `return await tools.shell({ command: ${JSON.stringify(command)}, timeout: ${timeout} })`,
           })
           expect(result.output).toMatchObject({ error: true })
           expect(result.output.output).toContain(
-            `\`${command}\` was stopped at its 0.2-second timeout. If it needs longer, pass a larger timeout (or 0 for no timeout).\n\nOutput so far:\npartial`,
+            `\`${command}\` was stopped at its ${timeout / 1_000}-second timeout. If it needs longer, pass a larger timeout (or 0 for no timeout).\n\nOutput so far:\npartial`,
           )
           if (isWindows) return
           // The call settles once the command's whole process group has exited.
@@ -1266,6 +1268,7 @@ describe("ShellTool", () => {
         }),
       )
     }),
+    { timeout: 15_000 },
   )
 
   codeModeIt.live("runs a durable Code Mode shell through its plugin hooks", () =>
