@@ -159,6 +159,7 @@ impl SettingsHost for App {
         fn set_renderer(&mut self, renderer: Renderer);
         fn active_renderer(&self) -> rune::RendererKind;
         fn render_tier(&self) -> Option<rune::RenderTier>;
+        fn hardware_gpu(&self) -> HardwareGpu;
         fn integrations(&self, dir: Option<&str>) -> Option<&[std::sync::Arc<Integration>]>;
         fn open_connect(&mut self, provider: Option<&str>, from_settings: bool, tx: &mut Tx);
         fn sync_mcp(&mut self, dir: &str);
@@ -218,6 +219,27 @@ impl SettingsHost for App {
         }
         #[cfg(target_arch = "wasm32")]
         let _ = (server, enabled, tx);
+    }
+
+    fn server_uses_remote_gui_plugins(&self, server: &ServerKey) -> bool {
+        cfg!(target_arch = "wasm32") || !crate::servers::runtime::is_local_sidecar(server)
+    }
+
+    fn remote_gui_plugins_flag(&self, server: &ServerKey) -> Option<bool> {
+        crate::session::meta::flags::server_flag_present(self, server, "remote_gui_plugins")
+    }
+
+    fn on_remote_gui_plugins_changed(&mut self, server: &ServerKey, enabled: Option<bool>, tx: &mut Tx) {
+        if let Some(on) = enabled {
+            crate::session::meta::flags::set_cached_server_flag(self, server, "remote_gui_plugins", on);
+        }
+        crate::session::meta::flags::connection_replaced(self, server);
+        crate::plugin_host::runtime::poll_state::mark_dirty(self);
+        tx.instant();
+    }
+
+    fn devices_enabled(&self) -> bool {
+        crate::session::meta::flags::any_server_flag(self, "devices")
     }
 
     fn narrow_sm(&self) -> bool {
@@ -326,6 +348,7 @@ impl SettingsHost for App {
     fn set_model_visibility(&mut self, key: &str, visible: bool) {
         crate::model_prefs::ensure_loaded(self);
         self.composer_ext.pickers.prefs.set_visibility([key], visible);
+        crate::model_prefs::notify_changed(self);
     }
 
     fn mcp_row_trailing(&self, p: &Pal, dir: &str, server: &McpServer) -> El {
@@ -355,6 +378,10 @@ impl SettingsHost for App {
 
     fn plugin_sections_for_page(&self, p: &Pal, page_id: &str) -> Vec<El> {
         split::plugin_sections_for_page(self, p, page_id)
+    }
+
+    fn gui_plugin_rows(&self, p: &Pal) -> Vec<GuiPluginRow> {
+        split::gui_plugin_rows(self, p)
     }
 
     fn plugin_extensions_section(&self, p: &Pal) -> Option<El> {
@@ -431,6 +458,17 @@ impl SettingsHost for App {
 
     fn active_session_directory(&self) -> Option<String> {
         self.active_session_id().and_then(|id| self.session(id).map(|i| i.directory.clone()))
+    }
+
+    fn servers_inventory_stamp(&self) -> [u64; 6] {
+        [
+            crate::servers::version(),
+            crate::servers::health::version(),
+            crate::servers::runtime::version(),
+            crate::servers::local_server_version(),
+            crate::plugin_host::server_sources::version(),
+            self.checkout.version(),
+        ]
     }
 
     fn servers_inventory(&self) -> Vec<ServerEntry> {
@@ -512,6 +550,12 @@ impl SettingsHost for App {
         crate::servers::runtime::active(self).clone()
     }
 
+    fn is_server_attached(&self, key: &ServerKey) -> bool {
+        // Match with_server's exact lookup. Refit touches the checkout when it adds a server.
+        // Fixture windows seed device lists without live connections.
+        !self.live() || self.checkout.keys_untracked_ref().any(|attached| attached == key)
+    }
+
     fn is_server_listed(&self, key: &ServerKey) -> bool {
         crate::servers::runtime::with_runtime_listed(|l, _| l.iter().any(|e| e.key == *key))
     }
@@ -555,17 +599,6 @@ impl SettingsHost for App {
 
     fn set_disable_local_server(&mut self, disabled: bool, tx: &mut Tx) {
         App::set_disable_local_server(self, disabled, tx);
-    }
-
-    fn server_add_menu_items(&self) -> Vec<(String, String)> {
-        crate::plugin_host::server_menu_items(self, "server.add")
-            .into_iter()
-            .map(|(k, t)| (k.to_owned(), t))
-            .collect()
-    }
-
-    fn run_server_add_menu_item(&mut self, key: &str, tx: &mut Tx) {
-        crate::plugin_host::run_menu_item(self, key, "", tx);
     }
 
     fn server_row_menu_items(&self, server_key: &str) -> Vec<(String, String, bool)> {
@@ -643,6 +676,7 @@ impl SettingsHost for App {
 }
 
 pub(super) fn before_settings_open_app(s: &mut App) {
+    crate::model_prefs::ensure_loaded(s);
     s.clear_header_launch();
     s.close_picker(false);
     s.close_switcher(false);

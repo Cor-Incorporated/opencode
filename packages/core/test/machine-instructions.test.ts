@@ -1,13 +1,13 @@
 import { describe, expect } from "bun:test"
 import { randomBytes } from "node:crypto"
-import { Effect, Layer, Option, Schema } from "effect"
+import { Effect, Layer, Schema } from "effect"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { Database } from "@opencode/core/database/database"
 import { Environment, makeMemoryDriver } from "@opencode/core/environment/index"
 import { Flag } from "@opencode/core/flag"
 import { Instructions } from "@opencode/core/instructions/index"
 import { Location } from "@opencode/core/location"
-import { Join } from "@opencode/core/machine/join"
+import { Devices } from "@opencode/core/device"
 import { MachineInstructions } from "@opencode/core/machine/instructions"
 import { Machines } from "@opencode/core/machine/machines"
 import { AbsolutePath } from "@opencode/core/schema"
@@ -34,6 +34,7 @@ const layer = (overrides: string, list: () => Machines.Info[], environment?: Env
       Layer.mock(Machines.Service, {
         list: () => Effect.succeed(list()),
         caseInsensitive: () => undefined,
+        runningProcesses: () => 0,
         configureRelays: () => {},
         transferPolicy: () => ({
           relayed: () => false,
@@ -80,7 +81,7 @@ describe("MachineInstructions", () => {
       const sandboxInstructions = yield* load.pipe(
         Effect.provide(
           layer(
-            "machines",
+            "devices",
             () => {
               sandboxLists += 1
               return [machine("gpu"), machine("pro")]
@@ -95,7 +96,7 @@ describe("MachineInstructions", () => {
 
       const bareInitialized = yield* load.pipe(
         Effect.flatMap(readInitial),
-        Effect.provide(layer("machines", () => [machine("pro"), machine("box")], Environment.bare())),
+        Effect.provide(layer("devices", () => [machine("pro"), machine("box")], Environment.bare())),
       )
       expect(bareInitialized.values).toEqual({ "core/machines/v2": [usable("box"), usable("pro")] })
       expect(bareInitialized.text).toBe(
@@ -112,7 +113,7 @@ describe("MachineInstructions", () => {
       const instructions = yield* load
       expect((yield* Instructions.read(instructions))[0]?.value).toBe(Instructions.removed)
       expect(yield* readInitial(instructions)).toEqual({ values: {}, text: "" })
-    }).pipe(Effect.provide(layer("machines", () => []))),
+    }).pipe(Effect.provide(layer("devices", () => []))),
   )
 
   it.effect("names the machines, sorted, with the first one in the example path", () =>
@@ -125,7 +126,7 @@ describe("MachineInstructions", () => {
           "Name one in a path, as in box:/work/file, for the read, write, edit and patch tools, and as the shell tool's workdir to run a command there. Only these listed machines can be named in paths; use the shell tool (such as ssh) for any other host. A machine path is absolute or starts with ~/ for that machine's home. grep and glob cannot search another machine; run a search command there with the shell tool instead. A machine may be offline; the tool says so when it is.",
         ].join("\n"),
       )
-    }).pipe(Effect.provide(layer("machines", () => [machine("pro"), machine("box")]))),
+    }).pipe(Effect.provide(layer("devices", () => [machine("pro"), machine("box")]))),
   )
 
   it.effect("announces added and removed machines as deltas, then the removal of the last one", () => {
@@ -150,7 +151,7 @@ describe("MachineInstructions", () => {
         text: "Other machines are no longer available. Do not use any previously listed machine.",
         changed: true,
       })
-    }).pipe(Effect.provide(layer("machines", () => machines)))
+    }).pipe(Effect.provide(layer("devices", () => machines)))
   })
 
   it.effect("lists the real machines and appends nothing when one connects or its connection is lost", () =>
@@ -162,8 +163,8 @@ describe("MachineInstructions", () => {
       expect(waiting.text).toBe(
         "These machines can't be used until someone acts on that machine or this server: gpu, pro.",
       )
-      const invite = yield* machines.invite(id, { reach: [{ type: "url", url: "https://home.example" }] })
-      yield* machines.join({ secret: Option.getOrThrow(Join.decode(invite)).secret, key: randomBytes(32) })
+      const devices = yield* Devices.Service
+      yield* devices.enrollP2pDevice({ role: "worker", key: randomBytes(32), fixedWorkerName: id })
       // The first usable machine restates the list, so the session learns how to name one in a path.
       const initialized = yield* readUpdate(yield* load, waiting)
       expect(initialized.text).toBe(
@@ -192,8 +193,8 @@ describe("MachineInstructions", () => {
       expect(yield* readUpdate(yield* load, initialized)).toEqual(unchanged)
     }).pipe(
       Effect.provide(
-        AppNodeBuilder.build(LayerNode.group([Database.node, Machines.node, MachineInstructions.node]), [
-          flag("machines"),
+        AppNodeBuilder.build(LayerNode.group([Database.node, Devices.node, Machines.node, MachineInstructions.node]), [
+          flag("devices"),
           localLocation,
         ]),
       ),

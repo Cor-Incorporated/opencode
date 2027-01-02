@@ -27,6 +27,7 @@ import managedPolicy from "../../managed/model-policy.json"
 import profileConfig from "../opencode.json"
 import profilePolicy from "../model-policy.json"
 import { free, paid, paidMedia, preview } from "./guardrail-patterns"
+import { catalogCost } from "./v2/adapter"
 
 const managed = { ...managedConfig, ...managedPolicy }
 const profile = { ...profileConfig, ...profilePolicy }
@@ -133,7 +134,7 @@ describe("model whitelist stays consistent across its copies", () => {
   })
 
   // Core keeps per-token text prices only (packages/core/src/models-dev.ts `cost`), so a media model priced per image
-  // or per second reads as cost 0. free() must still tell it from a free tier: `paidMedia` (and `paid` for the plan
+  // or per second has an empty cost list. free() must still tell it from a free tier: `paidMedia` (and `paid` for the plan
   // providers) lists the billed ones. Billed here means the catalog's own text names a `price` above zero: read off the
   // raw snapshot, not through the sync script's `priced()`, so the two are checked against each other.
   // (A multiplier's `price` scales a price, so `multipliers` is dropped before the text is read.)
@@ -156,7 +157,7 @@ describe("model whitelist stays consistent across its copies", () => {
         .map((model) => ({
           providerID,
           id: String(model.id),
-          cost: model.cost[0],
+          cost: catalogCost(model.cost),
           billed: billed(raw[providerID]?.models?.[String(model.modelID)]?.cost),
         })),
     )

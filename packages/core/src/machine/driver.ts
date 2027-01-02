@@ -1,12 +1,11 @@
-import { Machine, Refusal, type Transport } from "@opencode/schema/machine"
+import { Refusal, type Transport, UpdateState } from "@opencode/schema/machine"
 import { CrossSpawnSpawner } from "@opencode/util/cross-spawn-spawner"
 import { posix, win32 } from "node:path"
-import { Cause, Deferred, Duration, Effect, PlatformError, Queue, Redacted, Schema, Sink, Stream, Struct } from "effect"
+import { Cause, Deferred, Duration, Effect, PlatformError, Queue, Redacted, Schema, Sink, Stream } from "effect"
 import { ChildProcess, ChildProcessSpawner } from "effect/process"
 import { Environment } from "../environment/index.js"
 import { Failed, isValidReadRange, NotFound, WrongKind, type DirEntry, type FileInfo, type StreamOptions } from "../environment/files.js"
-import { Frames } from "./frames.js"
-import { Mux } from "./mux.js"
+import { MAX_MESSAGE, ResetCode, type Bulk, type BulkChannel, type BulkError } from "./link.js"
 import {
   ListResult,
   ProcessID,
@@ -32,11 +31,10 @@ const DRAIN_GRACE = "5 seconds"
 const UPDATE_DEADLINE = "30 seconds"
 /** The worker refuses a stdin write larger than 64 KiB. */
 const MAX_STDIN_CHUNK_SIZE = 64 * 1024
-/** Files over 64 KiB (and all unbounded reads/streams) use binary `mux-v1` `bulk` channels when available. */
+/** Files over 64 KiB (and all unbounded reads/streams) use native bulk streams when available. */
 const BULK_THRESHOLD = 64 * 1024
-/** Cap whole-file buffered `files.read` over `bulk-read` (64 MiB on Node/Bun, 16 MiB on workerd's 128 MB isolates; use `stream` for larger files). */
+/** Cap whole-file buffered `files.read` over `bulk-read` (64 MiB; use `stream` for larger files). */
 const MAX_BUFFERED_BULK_READ = 64 * 1024 * 1024
-const MAX_WORKERD_BUFFERED_BULK_READ = 16 * 1024 * 1024
 const utf8 = new TextEncoder()
 
 export { Refusal }
@@ -45,10 +43,10 @@ export const describeRefusal = (refusal: Refusal) => {
   switch (refusal.type) {
     case "protocol-mismatch":
       return `worker speaks protocol ${refusal.worker}, this server needs ${refusal.server}; ${
-        refusal.worker < refusal.server ? "update opencode-worker on that machine" : "update OpenCode on this server"
+        refusal.worker < refusal.server ? "update opencode-link on that machine" : "update OpenCode on this server"
       }`
     case "protocol-error":
-      return "worker sent a first message this server can't read; update opencode-worker on that machine"
+      return "worker sent a first message this server can't read; update opencode-link on that machine"
   }
 }
 
@@ -145,7 +143,12 @@ export class UpdateTimeout extends Schema.TaggedError<UpdateTimeout>()("Machine.
 }
 
 /** What a worker answered an update with: where the update is, and the work in progress it waits for. */
-export const UpdateResult = Schema.Struct(Struct.omit(Machine.UpdateResult.fields, ["machine"]))
+export const UpdateResult = Schema.Struct({
+  version: Version,
+  state: UpdateState,
+  runningProcesses: Schema.optionalKey(Schema.Int),
+  activeForwards: Schema.optionalKey(Schema.Int),
+})
 export type UpdateResult = typeof UpdateResult.Type
 
 export interface UpdateOptions {
@@ -190,8 +193,8 @@ export interface Connection {
   readonly send: (message: ToWorker) => void
   /** The messages after `hello`. Ends when the connection is lost. */
   readonly messages: Stream.Stream<Exclude<FromWorker, Hello>>
-  /** Present on protocol 4 (`mux-v1`) connections for binary bulk, MCP, forward, and PTY channels. */
-  readonly mux?: Mux.Session<Exclude<FromWorker, Hello>, ToWorker>
+  /** Present on multiplexed connections (e.g. `blood-p2p`) for native binary bulk file streams. */
+  readonly bulk?: Bulk
   /**
    * Told once when the connection is served, then on every change while it is current, whether the machine has work in
    * flight on it: a process, a file call, stdin write, peer request or update not yet answered, or a peer link up. Work in
@@ -231,6 +234,8 @@ export interface Interface {
   readonly connected: Effect.Effect<Hello, NotSent>
   /** Whether file paths on this machine ignore case by default (`darwin` or `win32`), from its newest hello; `undefined` before any hello. */
   readonly caseInsensitive: () => boolean | undefined
+  /** Number of currently running processes tracked on this worker. */
+  readonly runningProcesses: () => number
   readonly status: () => Status
   /** Sends one peer request on the current connection and waits for its answer. */
   readonly peer: (request: PeerRequest) => Effect.Effect<void, PeerFailed | NotSent | Unknown>
@@ -262,7 +267,7 @@ interface Link {
   readonly busy: Connection["busy"]
   readonly hello: Hello
   readonly send: Connection["send"]
-  readonly mux?: Connection["mux"]
+  readonly bulk?: Connection["bulk"]
   /** Told as the worker reports a link over, for the home to forget what it asked it to close. */
   readonly closed?: (link: PeerLink) => void
   /** Completed once this link is no longer current (`"drain"` on same-instance replacement, `"lost"` otherwise). */
@@ -339,7 +344,7 @@ export const make = (id: Environment.ID): Interface => {
       current.pending.size > 0 ||
       current.links.size > 0 ||
       draining.size > 0 ||
-      (current.mux?.openChannels() ?? 0) > 0
+      (current.bulk?.openCount() ?? 0) > 0
     if (current.told === busy) return
     current.told = busy
     current.busy(busy)
@@ -372,12 +377,12 @@ export const make = (id: Environment.ID): Interface => {
     current.pending.forEach((entry) => entry.fail(error))
     current.pending.clear()
     current.links.clear()
+    current.bulk?.close(ResetCode.Superseded)
     if (wasDraining) report()
   }
 
   const drainLink = (previous: Link) => {
     draining.add(previous)
-    previous.mux?.goAway(Mux.ResetCode.Superseded, "link superseded")
     // Detach `previous` from `state` before process reconciliation runs so `processes.delete` never reports `busy` on it.
     if (link() === previous) state = disconnected
     Deferred.doneUnsafe(previous.detached, Effect.succeed("drain"))
@@ -449,12 +454,12 @@ export const make = (id: Environment.ID): Interface => {
         for (const old of [...draining]) lose(old)
       }
       if (!restarted && previous)
-        (previous.pending.size > 0 || (previous.mux?.openChannels() ?? 0) > 0 ? drainLink : lose)(previous)
+        (previous.pending.size > 0 || (previous.bulk?.openCount() ?? 0) > 0 ? drainLink : lose)(previous)
       // Links this home ended while the worker was away are not links of this connection: they are left out before
       // anything counts them busy, and closed once the connection is served.
       const ended = new Set(options?.closeLinks ?? [])
       const checkDrained = () => {
-        if (draining.has(current) && current.pending.size === 0 && (current.mux?.openChannels() ?? 0) === 0)
+        if (draining.has(current) && current.pending.size === 0 && (current.bulk?.openCount() ?? 0) === 0)
           Deferred.doneUnsafe(current.drained, Effect.void)
         report()
       }
@@ -463,7 +468,7 @@ export const make = (id: Environment.ID): Interface => {
         busy: connection.busy,
         hello: connection.hello,
         send: connection.send,
-        mux: connection.mux,
+        bulk: connection.bulk,
         closed: options?.linkClosed,
         detached: Deferred.makeUnsafe(),
         drained: Deferred.makeUnsafe(),
@@ -505,8 +510,8 @@ export const make = (id: Environment.ID): Interface => {
       state = { _tag: "Connected", link: current }
       report()
       // The worker kept links this home ended while it was away: they close here, in the same step the connection is
-      // served, so a removal or a re-pair it missed leaves no Iroh link behind. Any `peer` reply is final (a pending
-      // or absent link sends no `peer-closed`, and a worker built without Iroh replies `ok: false`), so forget it then.
+      // served, so a removal or a re-pair it missed leaves no P2P link behind. Any `peer` reply is final (a pending
+      // or absent link sends no `peer-closed`, and a worker without P2P replies `ok: false`), so forget it then.
       for (const stale of ended) {
         const closeReq = ++req
         current.pending.set(closeReq, {
@@ -535,7 +540,7 @@ export const make = (id: Environment.ID): Interface => {
           ),
         ),
       )
-      const unwatchMux = current.mux?.onChannelsChange(checkDrained)
+      const unwatchBulk = current.bulk?.onCountChange(checkDrained)
       return connection.messages.pipe(
         Stream.interruptWhen(stop),
         Stream.runForEach((message) =>
@@ -543,7 +548,7 @@ export const make = (id: Environment.ID): Interface => {
         ),
         Effect.ensuring(
           Effect.sync(() => {
-            unwatchMux?.()
+            unwatchBulk?.()
             lose(current)
           }),
         ),
@@ -701,7 +706,7 @@ export const make = (id: Environment.ID): Interface => {
         if (input.outputFile !== undefined && !current.hello.capabilities?.includes("output-file"))
           return Effect.fail(
             platform("spawn")(
-              new Error(`${id}'s worker does not support output-file; update opencode-worker on that machine`),
+              new Error(`${id}'s worker does not support output-file; update opencode-link on that machine`),
             ),
           )
         processes.set(processID, process)
@@ -933,7 +938,7 @@ export const make = (id: Environment.ID): Interface => {
       if (request.call === "read" && request.range !== undefined && !isValidReadRange(request.range)) {
         return Effect.fail(new Failed({ path, cause: new Error("Invalid read range") }))
       }
-      const maxMessage = current.mux ? Mux.MAX_CONTROL_MESSAGE : Frames.MAX_MESSAGE
+      const maxMessage = MAX_MESSAGE
       if (fsBytes(req + 1, request) > maxMessage) {
         return Effect.fail(
           new Failed({
@@ -998,7 +1003,7 @@ export const make = (id: Environment.ID): Interface => {
             new UpdateFailed({
               machine: id,
               reason: "unsupported",
-              detail: "worker predates remote updates; update opencode-worker on that machine manually once",
+              detail: "worker predates remote updates; update opencode-link on that machine manually once",
             }),
           )
         if (options.version === undefined && atLeast(current.hello.version, WORKER_VERSION))
@@ -1035,58 +1040,48 @@ export const make = (id: Environment.ID): Interface => {
 
   const caseInsensitive = () => (reported ? rules(reported).caseInsensitive : undefined)
 
-  const isRelayedLink = (current: Link) => {
-    const desc = current.describe?.()
-    return desc?.type === "iroh" && desc.route?.path === "relayed"
-  }
-
-  function mapChannelError(path: string, error: Mux.ChannelError): Failed
-  function mapChannelError(path: string, error: Mux.ChannelError, read: true): NotFound | WrongKind | Failed
-  function mapChannelError(path: string, error: Mux.ChannelError, read = false): NotFound | WrongKind | Failed {
+  function mapBulkError(path: string, error: BulkError): Failed
+  function mapBulkError(path: string, error: BulkError, read: true): NotFound | WrongKind | Failed
+  function mapBulkError(path: string, error: BulkError, read = false): NotFound | WrongKind | Failed {
     const fsError = error.fsError
     if (fsError) {
       if (read && fsError.kind === "not_found") return new NotFound({ path })
       if (read && fsError.kind === "wrong_kind") return new WrongKind({ path, actual: fsError.actual })
       return new Failed({ path, cause: new Error(fsError.message) })
     }
-    const transient = error.code === Mux.ResetCode.Superseded || error.code === Mux.ResetCode.Cancel
+    const transient = error.code === ResetCode.Superseded || error.code === ResetCode.Cancel
     return new Failed({ path, cause: error, ...(transient ? { transient: true } : {}) })
   }
 
   const openBulkRead = (
-    current: Link,
-    mux: Mux.Session<Exclude<FromWorker, Hello>, ToWorker>,
+    bulk: Bulk,
     path: string,
     range?: { readonly offset: number; readonly length: number },
   ) => {
     if (range !== undefined && !isValidReadRange(range))
       return Effect.fail(new Failed({ path, cause: new Error("Invalid read range") }))
-    const credit = isRelayedLink(current) ? Mux.RELAYED_PER_CHANNEL_BULK_CREDIT : Mux.PER_CHANNEL_BULK_CREDIT
-    return mux
-      .open({ kind: "bulk-read", path, ...(range === undefined ? {} : { range }), initialCredit: credit }, "bulk")
-      .pipe(
-        Effect.mapError((error) => mapChannelError(path, error, true)),
-        Effect.flatMap((channel) => {
-          const info = channel.ack.info
-          if (!info) {
-            channel.reset(Mux.ResetCode.ProtocolError, "missing FileInfo on bulk-read ack")
-            return Effect.fail(new Failed({ path, cause: new Error("Worker omitted FileInfo on bulk-read") }))
-          }
-          return Effect.succeed({ info, channel })
-        }),
-      )
+    return bulk.open({ kind: "bulk-read", path, ...(range === undefined ? {} : { range }) }).pipe(
+      Effect.mapError((error) => mapBulkError(path, error, true)),
+      Effect.flatMap((channel) => {
+        const info = channel.ack.info
+        if (!info) {
+          channel.reset(ResetCode.ProtocolError)
+          return Effect.fail(new Failed({ path, cause: new Error("Worker omitted FileInfo on bulk-read") }))
+        }
+        return Effect.succeed({ info, channel })
+      }),
+    )
   }
 
   const bulkReadAll = (
-    current: Link,
-    mux: Mux.Session<Exclude<FromWorker, Hello>, ToWorker>,
+    bulk: Bulk,
     path: string,
     range?: { readonly offset: number; readonly length: number },
   ) =>
     Effect.acquireUseRelease(
-      openBulkRead(current, mux, path, range),
+      openBulkRead(bulk, path, range),
       ({ info, channel }) => {
-        const cap = mux.bulkBudget() <= Mux.WORKERD_BUDGETS.bulk ? MAX_WORKERD_BUFFERED_BULK_READ : MAX_BUFFERED_BULK_READ
+        const cap = MAX_BUFFERED_BULK_READ
         const expectedSize =
           range === undefined ? info.size : Math.min(Math.max(0, info.size - range.offset), range.length)
         if (expectedSize > cap)
@@ -1118,65 +1113,58 @@ export const make = (id: Environment.ID): Interface => {
           offset = next
           return Effect.void
         }).pipe(
-          Effect.mapError((error) => (error instanceof Failed ? error : mapChannelError(path, error, true))),
-          Effect.map(() => ({
-            info,
-            bytes: offset === out.byteLength ? out : out.subarray(0, offset),
-          })),
+          Effect.mapError((error) => (error instanceof Failed ? error : mapBulkError(path, error, true))),
+          Effect.flatMap(() => {
+            if (info.type === "file" && offset < expectedSize)
+              return Effect.fail(
+                new Failed({
+                  path,
+                  cause: new Error(`Truncated bulk read: expected ${expectedSize} bytes, received ${offset}`),
+                  transient: true,
+                }),
+              )
+            return Effect.succeed({
+              info,
+              bytes: offset === out.byteLength ? out : out.subarray(0, offset),
+            })
+          }),
         )
       },
       ({ channel }) =>
-        // Reset is a no-op once the channel already closed cleanly on remote FIN; guarantees zero leaks on early exit/interrupt.
-        Effect.sync(() => channel.reset(Mux.ResetCode.Cancel, "Read finished")),
+        // Reset is a no-op once the stream already closed cleanly on remote FIN; guarantees zero leaks on early exit/interrupt.
+        Effect.sync(() => channel.reset(ResetCode.Cancel)),
     )
 
-  const readBulkWriteOutcome = (path: string, channel: Mux.Channel) =>
-    Stream.runCollect(channel.chunks).pipe(
-      Effect.mapError((error) => mapChannelError(path, error)),
-      Effect.flatMap((replyChunks) => {
-        const replyBytes =
-          replyChunks.length === 0
-            ? new Uint8Array(0)
-            : replyChunks.length === 1
-              ? replyChunks[0]
-              : new Uint8Array(Buffer.concat(replyChunks))
-        const decoded = Mux.decodeBulkWriteOutcome(new TextDecoder().decode(replyBytes))
-        if (decoded._tag === "None")
-          return Effect.fail(new Failed({ path, cause: new Error("Worker returned unreadable bulk-write outcome") }))
-        if (!decoded.value.ok) return Effect.fail(new Failed({ path, cause: new Error(decoded.value.error.message) }))
-        return Effect.void
-      }),
+  const readBulkWriteOutcome = (path: string, channel: BulkChannel) =>
+    channel.readOutcome.pipe(
+      Effect.mapError((error) => mapBulkError(path, error)),
+      Effect.flatMap((outcome) =>
+        outcome.ok ? Effect.void : Effect.fail(new Failed({ path, cause: new Error(outcome.error.message) })),
+      ),
     )
 
   const bulkWriteStream = <E>(
-    mux: Mux.Session<Exclude<FromWorker, Hello>, ToWorker>,
+    bulk: Bulk,
     path: string,
     mode: "write" | "append",
     chunks: Stream.Stream<Uint8Array, E>,
   ): Effect.Effect<void, E | Failed> =>
     Effect.acquireUseRelease(
-      mux
-        .open({ kind: "bulk-write", path, mode, initialCredit: 4096 }, "bulk")
-        .pipe(Effect.mapError((error) => mapChannelError(path, error))),
+      bulk.open({ kind: "bulk-write", path, mode }).pipe(Effect.mapError((error) => mapBulkError(path, error))),
       (channel) => {
         // Read outcome concurrently with sending so a mid-write disk error immediately interrupts blocked senders.
         const sendAll = Stream.runForEach(chunks, (chunk) =>
-          channel.send(chunk).pipe(Effect.mapError((error) => mapChannelError(path, error))),
-        ).pipe(
-          Effect.andThen(channel.finish().pipe(Effect.mapError((error) => mapChannelError(path, error)))),
-        )
+          channel.send(chunk).pipe(Effect.mapError((error) => mapBulkError(path, error))),
+        ).pipe(Effect.andThen(channel.finish().pipe(Effect.mapError((error) => mapBulkError(path, error)))))
         return Effect.all([sendAll, readBulkWriteOutcome(path, channel)], {
           concurrency: 2,
           discard: true,
         })
       },
-      (channel, exit) =>
-        exit._tag === "Failure"
-          ? Effect.sync(() => channel.reset(Mux.ResetCode.Cancel, "Write aborted"))
-          : Effect.void,
+      (channel, exit) => (exit._tag === "Failure" ? Effect.sync(() => channel.reset(ResetCode.Cancel)) : Effect.void),
     )
 
-  const muxStream = (
+  const bulkReadStream = (
     path: string,
     options?: StreamOptions,
   ): Stream.Stream<Uint8Array, NotFound | WrongKind | Failed> => {
@@ -1190,23 +1178,46 @@ export const make = (id: Environment.ID): Interface => {
             new Failed({ path, cause, ...(cause.offline._tag === "Disconnected" ? { transient: true } : {}) }),
           )
         }
-        if (!current.mux) return Effect.fail(new Failed({ path, cause: new Error("Link does not support mux bulk") }))
+        if (!current.bulk) return Effect.fail(new Failed({ path, cause: new Error("Link does not support bulk streams") }))
         const range =
           options?.offset !== undefined || options?.bytesToRead !== undefined
             ? { offset: Math.max(0, options?.offset ?? 0), length: options?.bytesToRead ?? Number.MAX_SAFE_INTEGER }
             : undefined
-        return Effect.acquireRelease(openBulkRead(current, current.mux, path, range), ({ channel }) =>
-          Effect.sync(() => channel.reset(Mux.ResetCode.Cancel, "Stream closed")),
+        return Effect.acquireRelease(openBulkRead(current.bulk, path, range), ({ channel }) =>
+          Effect.sync(() => channel.reset(ResetCode.Cancel)),
         ).pipe(
-          Effect.map(({ channel }) =>
-            channel.chunks.pipe(Stream.mapError((error) => mapChannelError(path, error, true))),
-          ),
+          Effect.map(({ info, channel }) => {
+            const expectedSize =
+              range === undefined ? info.size : Math.min(Math.max(0, info.size - range.offset), range.length)
+            let received = 0
+            return channel.chunks.pipe(
+              Stream.mapError((error) => mapBulkError(path, error, true)),
+              Stream.tap((chunk) =>
+                Effect.sync(() => {
+                  received += chunk.byteLength
+                }),
+              ),
+              Stream.concat(
+                Stream.suspend(() =>
+                  info.type === "file" && received < expectedSize
+                    ? Stream.fail(
+                        new Failed({
+                          path,
+                          cause: new Error(`Truncated bulk read: expected ${expectedSize} bytes, received ${received}`),
+                          transient: true,
+                        }),
+                      )
+                    : Stream.empty,
+                ),
+              ),
+            )
+          }),
         )
       }),
     )
   }
 
-  const muxWriteStream = <E>(path: string, chunks: Stream.Stream<Uint8Array, E>): Effect.Effect<void, E | Failed> =>
+  const bulkWriteFileStream = <E>(path: string, chunks: Stream.Stream<Uint8Array, E>): Effect.Effect<void, E | Failed> =>
     Effect.suspend(() => {
       const current = link()
       if (!current) {
@@ -1215,8 +1226,8 @@ export const make = (id: Environment.ID): Interface => {
           new Failed({ path, cause, ...(cause.offline._tag === "Disconnected" ? { transient: true } : {}) }),
         )
       }
-      if (!current.mux) return Effect.fail(new Failed({ path, cause: new Error("Link does not support mux bulk") }))
-      return bulkWriteStream(current.mux, path, "write", chunks)
+      if (!current.bulk) return Effect.fail(new Failed({ path, cause: new Error("Link does not support bulk streams") }))
+      return bulkWriteStream(current.bulk, path, "write", chunks)
     })
   return {
     connect,
@@ -1230,6 +1241,7 @@ export const make = (id: Environment.ID): Interface => {
     connected,
     links: () => link()?.links ?? new Set(),
     caseInsensitive,
+    runningProcesses: () => processes.size,
     status: () => {
       if (state._tag !== "Connected") return state
       const connection = state.link.describe?.()
@@ -1250,8 +1262,8 @@ export const make = (id: Environment.ID): Interface => {
             read: (path, range) =>
               Effect.suspend(() => {
                 const current = link()
-                if (current?.mux && (range === undefined || range.length > BULK_THRESHOLD))
-                  return bulkReadAll(current, current.mux, path, range)
+                if (current?.bulk && (range === undefined || range.length > BULK_THRESHOLD))
+                  return bulkReadAll(current.bulk, path, range)
                 return call<{ info: FileInfo; bytes: Uint8Array }, NotFound | WrongKind>(path, {
                   call: "read",
                   path,
@@ -1261,22 +1273,22 @@ export const make = (id: Environment.ID): Interface => {
             write: (path, bytes) =>
               Effect.suspend(() => {
                 const current = link()
-                if (current?.mux && bytes.byteLength > BULK_THRESHOLD)
-                  return bulkWriteStream(current.mux, path, "write", Stream.succeed(bytes))
+                if (current?.bulk && bytes.byteLength > BULK_THRESHOLD)
+                  return bulkWriteStream(current.bulk, path, "write", Stream.succeed(bytes))
                 return call<void>(path, { call: "write", path, bytes })
               }),
             append: (path, bytes) =>
               Effect.suspend(() => {
                 const current = link()
-                if (current?.mux && bytes.byteLength > BULK_THRESHOLD)
-                  return bulkWriteStream(current.mux, path, "append", Stream.succeed(bytes))
+                if (current?.bulk && bytes.byteLength > BULK_THRESHOLD)
+                  return bulkWriteStream(current.bulk, path, "append", Stream.succeed(bytes))
                 return call<void>(path, { call: "append", path, bytes })
               }),
             get stream() {
-              return link()?.mux ? muxStream : undefined
+              return link()?.bulk ? bulkReadStream : undefined
             },
             get writeStream() {
-              return link()?.mux ? muxWriteStream : undefined
+              return link()?.bulk ? bulkWriteFileStream : undefined
             },
             remove: (path) => call<void>(path, { call: "remove", path }),
             mkdir: (path) => call<void>(path, { call: "mkdir", path }),

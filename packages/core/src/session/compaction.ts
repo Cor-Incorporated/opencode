@@ -5,7 +5,7 @@ import {
   ai,
   AIError,
   type ContentPart,
-  type LLMRequest,
+  type TextRequest,
   Message,
   type ToolEntry,
   type Usage,
@@ -30,6 +30,7 @@ import type { SessionContext } from "./context.js"
 import { SessionEvent } from "./event.js"
 import { SessionHistory } from "./history.js"
 import type { SessionMessage } from "./message.js"
+import type { SessionSchema } from "./schema.js"
 import { SessionModelRequest } from "./model-request.js"
 import { SessionRunnerModel } from "./runner/model.js"
 import { SessionRunnerRetry } from "./runner/retry.js"
@@ -78,6 +79,8 @@ export interface Interface extends State.Transformable<Editor> {
     context: Effect.Effect<SessionContext.Loaded, E>,
     estimate?: Estimate,
   ) => Effect.Effect<void, E>
+  /** Stops and drops a background summary still being written, so an interrupted Session sends no more requests. */
+  readonly cancel: (sessionID: SessionContext.Loaded["session"]["id"]) => Effect.Effect<void>
 }
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/SessionCompaction") {}
@@ -113,7 +116,7 @@ type Background = {
   readonly usage: (usage: SessionUsage.Recorded) => void
 }
 
-type Destination = { readonly room: number; readonly reserve: number }
+type Destination = { readonly room: number; readonly reserve: number; readonly scale: number }
 
 /** A background summary of everything before `keepID`, held until automatic compaction is due. */
 type Precomputed = {
@@ -137,10 +140,8 @@ const CHECKPOINT_TOO_LARGE: Failure = {
  */
 const SHRINK_STEPS = [0.85, 0.7, 0.5, 0.35]
 /**
- * The most the measured count may correct the character estimate for text density. Ordinary text runs about
- * `ESTIMATE_ERROR` low and dense text such as Japanese about 2.8 times; a wider gap means the count covers content the
- * request no longer carries, such as reasoning the provider dropped, so scaling the fixed instructions by it would
- * shrink the transcript below them.
+ * Bound the correction from estimated to measured tokens. A very large gap can include reasoning dropped by the
+ * provider. Applying it to fixed instructions could leave no room for the transcript.
  */
 const MAX_ESTIMATE_RATIO = 8
 // The least of the window kept free for the last reply before compaction and for the summary itself.
@@ -326,6 +327,7 @@ export const layer = Layer.effect(
       const destination = alternate
         ? {
             room: checkpointRoom(context, buffer),
+            scale: Token.scale(context.model),
             // Guarantee this minimum for the summary by capping the tail at room minus reserve.
             reserve: Math.min(
               SessionModelRequest.outputLimit(context.model.limit),
@@ -399,7 +401,9 @@ export const layer = Layer.effect(
             { location: context.session.location },
           )
           .pipe(
-            Effect.catchDefect((cause) => Effect.logWarning("failed to show context window notice", { sessionID, cause })),
+            Effect.catchDefect((cause) =>
+              Effect.logWarning("failed to show context window notice", { sessionID, cause }),
+            ),
           )
         return {
           status: "failed",
@@ -425,7 +429,8 @@ export const layer = Layer.effect(
       // opens here, before any wait, so a background summary still being written shows as a running compaction.
       if (trigger.reason !== "manual")
         yield* bus.publish(SessionEvent.Compaction.Started, { sessionID: context.session.id, reason: "auto" })
-      const swapped = held ? yield* usePrecomputed(selected, held, budget, native, model.destination) : undefined
+      // The kept tail replays in the session model's context, so size it with the session model's scale.
+      const swapped = held ? yield* usePrecomputed(trigger, held, budget, native, model.destination) : undefined
       const compaction = swapped
         ? Effect.succeed(swapped)
         : native
@@ -534,6 +539,19 @@ export const layer = Layer.effect(
       })
     })
 
+    const cancel = Effect.fnUntraced(function* (sessionID: SessionContext.Loaded["session"]["id"]) {
+      const held = precomputed.get(sessionID)
+      // A finished summary costs nothing to keep, and the next compaction can still use it.
+      if (!held || held.fiber.pollUnsafe() !== undefined) return
+      precomputed.delete(sessionID)
+      yield* Effect.logInfo("background compaction discarded", {
+        sessionID,
+        keepID: held.keepID,
+        reason: "interrupted",
+      })
+      yield* Fiber.interrupt(held.fiber)
+    })
+
     /**
      * The held summary plus everything since it, kept verbatim, when it still describes this conversation and that
      * tail is short. Waits for a summary still being written. Undefined, after stopping the background work, when it
@@ -569,7 +587,7 @@ export const layer = Layer.effect(
       })
       if (Exit.isFailure(exit)) return undefined
       const result = { ...exit.value, metadata: { keepID: held.keepID, ...exit.value.metadata } }
-      if (destination && checkpointSize(context, result) > destination.room) {
+      if (destination && checkpointSize(context, result, destination.scale) > destination.room) {
         yield* Effect.logInfo("background compaction discarded", {
           sessionID: context.session.id,
           keepID: held.keepID,
@@ -620,12 +638,14 @@ export const layer = Layer.effect(
       options: { readonly rejected?: boolean; readonly destination?: Destination; readonly background?: Background },
     ): Effect.fn.Return<Result, Failure> {
       const context = trigger.context
+      const scale = Token.scale(context.model)
       const background = options.background
       const destination = options.destination
       const messages = background?.messages ?? context.messages
       const split = splitConversation(
         messages,
         destination ? Math.min(keep, Math.max(0, destination.room - destination.reserve)) : keep,
+        destination?.scale ?? scale,
       )
       if (split === undefined) return yield* Effect.fail(NOTHING_TO_COMPACT)
       // A background summary covers all of its messages; what follows them is kept when it is swapped in.
@@ -636,7 +656,14 @@ export const layer = Layer.effect(
       const headings = SUMMARY_TEMPLATE.split("\n").filter((line) => line.startsWith("##"))
       const filled = (text: string) => text.split("\n").some((line) => headings.includes(line.trim()))
       const prepared = yield* prepare(context, messages, budget)
-      const tail = destination && keepID ? tailTokens(context, messages.findIndex((message) => message.id === keepID)) : 0
+      const tail =
+        destination && keepID
+          ? tailTokens(
+              context,
+              messages.findIndex((message) => message.id === keepID),
+              destination.scale,
+            )
+          : 0
       // The summary becomes input to the conversation model, whose output limit sizes only the tail reserve.
       const maxTokens = destination
         ? Math.min(prepared.request.maxTokens ?? Infinity, destination.room - tail)
@@ -649,7 +676,7 @@ export const layer = Layer.effect(
 
       // Hooks saw the request without the summary prompt, so it is appended here. A reply that ignores the
       // template gets one reminder before it counts as a failure.
-      const send = (request: LLMRequest, size?: Estimate) =>
+      const send = (request: TextRequest, size?: Estimate) =>
         Effect.gen(function* () {
           if (destination && maxTokens !== undefined && maxTokens <= 0) return yield* Effect.fail(CHECKPOINT_TOO_LARGE)
           const prompted = fitOutput(
@@ -659,7 +686,8 @@ export const layer = Layer.effect(
               messages: [...request.messages, Message.user(prompt)],
             },
             context.model.limit,
-            size && { ...size, estimated: size.estimated + Token.estimate(prompt) },
+            scale,
+            size && { ...size, estimated: size.estimated + Token.estimate(prompt, scale) },
           )
           const reply = yield* stream(context, prompted, prepared, background)
           if (filled(reply.text)) return reply
@@ -667,7 +695,11 @@ export const layer = Layer.effect(
           const nudged = fitOutput(
             { ...prompted, messages: [...prompted.messages, Message.user(NUDGE)] },
             context.model.limit,
-            size && { ...size, estimated: size.estimated + Token.estimate(prompt) + Token.estimate(NUDGE) },
+            scale,
+            size && {
+              ...size,
+              estimated: size.estimated + Token.estimate(prompt, scale) + Token.estimate(NUDGE, scale),
+            },
           )
           const retry = yield* stream(context, nudged, prepared, background)
           if (filled(retry.text)) return retry
@@ -681,7 +713,7 @@ export const layer = Layer.effect(
           })
         })
 
-      const overhead = Token.estimate(prompt) + Token.estimate(NUDGE)
+      const overhead = Token.estimate(prompt, scale) + Token.estimate(NUDGE, scale)
       // Automatic compaction starts past the ceiling, so the whole conversation is sent unchanged while the window can
       // still fit the summary. Below that, the history before the tail is sent instead, as before: unchanged when it fits,
       // which still reuses the cache for that shorter prefix, and as text otherwise. Dropping exchanges to make room
@@ -703,7 +735,7 @@ export const layer = Layer.effect(
       )
       // A compaction hook may choose its own kept range.
       const checkpoint = keepID ? { ...result, metadata: { keepID, ...result.metadata } } : result
-      if (destination && checkpointSize(context, checkpoint) > destination.room)
+      if (destination && checkpointSize(context, checkpoint, destination.scale) > destination.room)
         return yield* Effect.fail(CHECKPOINT_TOO_LARGE)
       return checkpoint
     })
@@ -740,20 +772,19 @@ export const layer = Layer.effect(
           }),
         )
 
-      const send = (request: LLMRequest) => {
+      const send = (request: TextRequest) => {
         if (ai.canCompact(request, { mechanism: "trigger" })) {
           return Effect.gen(function* () {
-            const history = yield* SessionHistory.load(db, context.session.id, "local").pipe(Effect.orDie)
-            const retained = recentUserMessages(history, context.model, keep)
+            const retained = yield* retainedUserMessages(db, context.session.id, context.model, keep)
             const response = yield* llm
-              .compact(request, { ...prepared.options, mechanism: "trigger" })
+              .compact(request, { ...prepared.options, mechanism: "trigger", retry: false })
               .pipe(Effect.provideContext(prepared.context ?? Context.empty()))
             return yield* toResult([...retained, Message.assistant(response.checkpoint)], response.usage)
           })
         }
         if (ai.canCompact(request)) {
           return llm
-            .compact(request, { mechanism: "endpoint", http: prepared.options.http })
+            .compact(request, { mechanism: "endpoint", http: prepared.options.http, retry: false })
             .pipe(Effect.flatMap((response) => toResult(response.replacement, response.usage)))
         }
         return unsupported(`Native compaction is not supported for ${request.model.provider}/${request.model.api.name}`)
@@ -780,10 +811,10 @@ export const layer = Layer.effect(
       trigger: Trigger,
       prepared: Prepared,
       target: number,
-      send: (request: LLMRequest, size?: Estimate) => Effect.Effect<Result, AIError | Failure>,
+      send: (request: TextRequest, size?: Estimate) => Effect.Effect<Result, AIError | Failure>,
       shrink: {
         readonly fit: number
-        readonly history: LLMRequest
+        readonly history: TextRequest
         readonly measured?: Estimate
         readonly text?: boolean
       } = {
@@ -795,17 +826,16 @@ export const layer = Layer.effect(
       const context = trigger.context
       if (prepared.event.result) return yield* fromHook(context, prepared.event.result, background)
 
+      const scale = Token.scale(context.model)
       const policy = yield* SessionRunnerRetry.policy(context.session.id)
+      const initialTarget = target
       let rejections = 0
       let rejected: number | undefined
       let asText = shrink.text ?? false
       let fit = shrink.fit
 
-      // A measured request fixes the size of the whole history more precisely than the character estimate, which runs
-      // `ESTIMATE_ERROR` low on ordinary text and much lower on dense text such as Japanese. Scale the estimate to the
-      // unit the provider counts by the ratio it reported for this request, between that margin and the densest text.
-      // Without a measurement the character estimate is all there is; the provider then rejects a request that does
-      // not fit and the shrink steps take over.
+      // Use measured density to correct the script- and model-aware estimate. Until the provider reports a
+      // measurement, rely on the estimate and shrink if the request is rejected.
       let ratio =
         shrink.measured === undefined
           ? 1
@@ -813,22 +843,22 @@ export const layer = Layer.effect(
               MAX_ESTIMATE_RATIO,
               Math.max(
                 1 + SessionModelRequest.ESTIMATE_ERROR,
-                total(shrink.measured) / Math.max(1, estimateRequest(prepared.request)),
+                total(shrink.measured) / Math.max(1, estimateRequest(prepared.request, scale)),
               ),
             )
-      const measuredEstimate = (request: LLMRequest) => Math.ceil(estimateRequest(request) * ratio)
+      const measuredEstimate = (request: TextRequest) => Math.ceil(estimateRequest(request, scale) * ratio)
       const estimatedTarget = (value: number) => Math.floor(value / ratio)
-      // A previous checkpoint is fixed, already-serialized text. The ratio describes the new conversation the count
-      // measured, not that text, and scaling it would make the checkpoint look larger than it is and rewrite its
-      // retained recent into the transcript. Size the checkpoint as before and correct only the conversation after it.
+      // Keep the checkpoint and its fixed system and tool definitions at the model-aware estimate. Correct only
+      // the new conversation, so a density increase cannot force a fitting checkpoint back into the transcript.
       const previous = previousCompaction(context.messages)
       const checkpoint =
         previous !== undefined && !SessionHistory.isNativeCompaction(previous)
           ? shrink.history.messages.find((message) => message.id === previous.id)
           : undefined
-      const checkpointSize = checkpoint ? estimateMessage(checkpoint) : 0
-      const measuredEstimateHistory = () =>
-        Math.ceil(Math.max(0, estimateRequest(shrink.history) - checkpointSize) * ratio) + checkpointSize
+      const measuredEstimateHistory = () => {
+        const fixed = checkpoint ? estimateRequest({ ...shrink.history, messages: [checkpoint] }, scale) : 0
+        return Math.ceil((estimateRequest(shrink.history, scale) - fixed) * ratio) + fixed
+      }
 
       while (true) {
         const measured = rejections === 0 ? shrink.measured : undefined
@@ -861,52 +891,49 @@ export const layer = Layer.effect(
         const attempt = yield* Effect.result(send(request, size))
         if (Result.isSuccess(attempt)) return attempt.success
         const cause = attempt.failure
-        if (!(cause instanceof AIError)) {
-          if (cause.cut === undefined) return yield* Effect.fail(cause)
-          // A slot server does not reject a prompt that leaves too little room: it fills its window and stops below
-          // the output the request asked for (measured 2026-12-01: a 126856-token prompt in a 131072-token slot
-          // ended `length` at 4216 tokens of a 16384-token request, after a model switch left no measured count and
-          // a Japanese transcript ran the character estimate 2.8 times low). The prompt it reports is the size to
-          // shrink from, and it corrects the character estimate as a measured count would. The request that was cut
-          // does not go out unchanged again.
-          const step = SHRINK_STEPS[rejections]
-          if (step === undefined) return yield* Effect.fail<Failure>(cause)
-          // A slot that cut the reply filled its window: that total is the size to shrink from, whatever an earlier
-          // rejection estimated, and every later cut of the same slot reports the same one.
-          rejected = cause.cut.input + cause.cut.output
-          ratio = Math.min(
-            MAX_ESTIMATE_RATIO,
-            Math.max(1 + SessionModelRequest.ESTIMATE_ERROR, cause.cut.input / Math.max(1, estimateRequest(request))),
-          )
+        const isAIError = cause instanceof AIError
+        const isUnchanged = request === prepared.request || request === shrink.history
+        const tooLarge = isAIError && cause.reason._tag === "PayloadTooLarge"
+
+        if (isAIError && (tooLarge || cause.reason._tag === "MediaLimit") && isUnchanged) {
           asText = true
-          target = Math.floor(rejected * step)
-          fit = target
-          rejections++
           continue
         }
-        const error = toSessionError(cause)
-        const tooLarge = cause.reason._tag === "PayloadTooLarge"
 
         if (
-          (tooLarge || cause.reason._tag === "MediaLimit") &&
-          (request === prepared.request || request === shrink.history)
+          (!isAIError && cause.cut !== undefined) ||
+          tooLarge ||
+          (isAIError && cause.reason._tag === "ContextOverflow")
         ) {
-          asText = true
-          continue
-        }
-
-        if (tooLarge || cause.reason._tag === "ContextOverflow") {
           const step = SHRINK_STEPS[rejections]
-          if (step === undefined) return yield* Effect.fail<Failure>({ error })
-          rejected ??= size ? total(size) : measuredEstimate(request)
+          if (step === undefined) {
+            return yield* Effect.fail<Failure>({ error: isAIError ? toSessionError(cause) : cause.error })
+          }
+          const cut = isAIError ? undefined : cause.cut
+          const est = estimateRequest(request, scale)
+          // Keep targets in provider units until flattening. A slot cut measures the entire window, superseding
+          // an earlier rejection's estimate. Recalibrate the text budget from the prompt the slot actually received.
+          if (cut) {
+            rejected = cut.input + cut.output
+            ratio = Math.min(
+              MAX_ESTIMATE_RATIO,
+              Math.max(1 + SessionModelRequest.ESTIMATE_ERROR, cut.input / Math.max(1, est)),
+            )
+          }
+          rejected ??= Math.min(size ? total(size) : Number.POSITIVE_INFINITY, est * ratio)
           // The characters can still say a rejected request fits, so the conversation or the history before the tail
           // only goes out again as text.
-          if (size || request === shrink.history) asText = true
-          target = Math.floor(rejected * step)
+          if (size || request === shrink.history || cut) asText = true
+          const next = Math.min(Math.floor(rejected * step), cut ? initialTarget : Number.POSITIVE_INFINITY)
+          // Once flattened, aim strictly below what was just sent so an identical transcript is never resent.
+          target = isUnchanged ? next : Math.min(next, Math.floor(est * ratio * SHRINK_STEPS[0]))
           fit = target
           rejections++
           continue
         }
+
+        if (!isAIError) return yield* Effect.fail(cause)
+        const error = toSessionError(cause)
 
         const decision = yield* policy({
           cause,
@@ -933,7 +960,7 @@ export const layer = Layer.effect(
      * detail is lost from the oldest history first and whole exchanges are omitted only as a last resort. The newest
      * exchange is never omitted; undefined when the transcript cannot fit even so.
      */
-    const flattenAndDropOldest = (request: LLMRequest, context: SessionContext.Loaded, target: number) => {
+    const flattenAndDropOldest = (request: TextRequest, context: SessionContext.Loaded, target: number) => {
       const previous = previousCompaction(context.messages)
       const end =
         request.messages.findLastIndex(
@@ -974,12 +1001,13 @@ export const layer = Layer.effect(
       if (exchanges.length === 0) return undefined
       const note = (omitted: number) =>
         omitted ? `[${omitted} older ${omitted === 1 ? "exchange" : "exchanges"} omitted]\n\n` : ""
-      const size = (text: string) => (text ? Token.estimate(text) + 1 : 0)
+      const scale = Token.scale(context.model)
+      const size = (text: string) => (text ? Token.estimate(text, scale) + 1 : 0)
       // Room for the longest possible note is set aside before choosing what to keep.
       const room =
         target -
-        estimateRequest({ system: request.system, tools: [], messages: lead }) -
-        Token.estimate(note(exchanges.length))
+        estimateRequest({ system: request.system, tools: [], messages: lead }, scale) -
+        Token.estimate(note(exchanges.length), scale)
 
       const levels = exchanges.map(() => 0)
       let total = exchanges.reduce((sum, renders) => sum + size(renders[0]), 0)
@@ -1005,14 +1033,14 @@ export const layer = Layer.effect(
 
     const stream = (
       context: SessionContext.Loaded,
-      request: LLMRequest,
+      request: TextRequest,
       prepared: Pick<SessionModelRequest.Prepared, "options" | "context">,
       background?: Background,
     ) => {
       const sessionID = context.session.id
       const unusable = (error: SessionError.Error) => Effect.fail<Failure>({ error })
 
-      return llm.stream(request, prepared.options).pipe(
+      return llm.stream(request, { ...prepared.options, retry: false }).pipe(
         Stream.provideContext(prepared.context ?? Context.empty()),
         Stream.runFoldEffect(
           (): Streamed => ({ text: "" }),
@@ -1044,34 +1072,15 @@ export const layer = Layer.effect(
                       }),
                     )
                   case "length": {
-                    // A reply that used all the output it asked for is a summary that is too long, which shrinking the
-                    // transcript cannot fix. One that stopped short was cut by the provider's own window: a slot server
-                    // fills its window instead of rejecting the prompt, so the estimate undersold it exactly as a
-                    // rejection would, and `deliver` shrinks from the prompt the provider reports. The window as the
-                    // catalog reports it is what was filled, within a little slack; a reply that stopped short of it
-                    // was cut by something else, a provider's own output cap, which shrinking cannot fix either. A
-                    // reply without usage reports nothing, so it fills no window and is not a cut. A model whose
-                    // window the catalog does not report has no gate: every short `length` is then a cut, bounded by
-                    // the steps.
-                    const tokens = event.usage === undefined ? undefined : recorded.tokens
-                    const generated = tokens === undefined ? undefined : tokens.output + tokens.reasoning
-                    const window = inputWindow(context.model.limit)
-                    const filled = tokens === undefined ? 0 : promptTokens(tokens) + (generated ?? 0)
-                    const near = window <= 0 || filled >= window - Math.max(1024, Math.floor(window * 0.02))
-                    if (
-                      tokens !== undefined &&
-                      generated !== undefined &&
-                      request.maxTokens !== undefined &&
-                      generated < request.maxTokens &&
-                      near
-                    )
+                    const actualInput = promptTokens(recorded.tokens)
+                    const actualOutput = recorded.tokens.output + recorded.tokens.reasoning
+                    if (isWindowClamped(context.model.limit, request.maxTokens, actualInput, actualOutput))
                       return Effect.fail<Failure>({
                         error: {
                           type: "compaction.failed",
                           message: "Compaction summary was cut by the provider's window",
                         },
-                        // The prompt counts the summary prompt too, a percent or two of the request: conservative.
-                        cut: { input: promptTokens(tokens), output: generated },
+                        cut: { input: actualInput, output: actualOutput },
                       })
                     return unusable({
                       type: "compaction.failed",
@@ -1096,7 +1105,8 @@ export const layer = Layer.effect(
      * The output limit leaves room for `budget`, the most `deliver` sends. The request prepared here can be larger
      * when the conversation overshot the threshold, and is only shrunk to fit after hooks have seen it, so sizing the
      * output to it would leave next to no room. A prompt the estimate undersells is rejected and shrunk like any
-     * other.
+     * other. A buffer under `RESERVE_MIN` still leaves `RESERVE_MIN` for the summary, as `calculateCeiling` does by
+     * default, so a small buffer does not become the summary's output limit.
      */
     const prepare = (
       context: SessionContext.Loaded,
@@ -1112,8 +1122,9 @@ export const layer = Layer.effect(
         tools: context.tools,
         system: base.system,
         messages: base.messages,
+        messageSeqs: context.messageSeqs,
         webSocket,
-        inputTokens: { measured: budget, estimated: 0 },
+        inputTokens: { measured: Math.min(budget, summaryRoom(context.model.limit)), estimated: 0 },
       })
     }
 
@@ -1211,6 +1222,7 @@ export const layer = Layer.effect(
           Effect.ensuring(Effect.sync(() => spent.delete(trigger.context.session.id))),
         ),
       precompute,
+      cancel,
     })
   }),
 )
@@ -1242,14 +1254,15 @@ const heldIndex = (held: Precomputed, context: SessionContext.Loaded) => {
 }
 
 /** Estimated text a swapped-in summary keeps verbatim: every message from `index` on. */
-const tailTokens = (context: SessionContext.Loaded, index: number) =>
-  Token.estimate(context.messages.slice(index).map(SessionRecentText.messageToText).filter(Boolean).join("\n\n"))
+const tailTokens = (context: SessionContext.Loaded, index: number, scale = Token.scale(context.model)) =>
+  Token.estimate(context.messages.slice(index).map(SessionRecentText.messageToText).filter(Boolean).join("\n\n"), scale)
 
-const checkpointSize = (context: SessionContext.Loaded, result: Result) => {
+const checkpointSize = (context: SessionContext.Loaded, result: Result, scale: number) => {
   const index = context.messages.findIndex((message) => message.id === result.metadata?.keepID)
   const recent = result.metadata?.recent
-  const tail = index >= 0 ? tailTokens(context, index) : typeof recent === "string" ? Token.estimate(recent) : 0
-  return Token.estimate(result.text) + tail
+  const tail =
+    index >= 0 ? tailTokens(context, index, scale) : typeof recent === "string" ? Token.estimate(recent, scale) : 0
+  return Token.estimate(result.text, scale) + tail
 }
 
 const tailLimit = (budget: number) => Math.floor(budget * PRECOMPUTED_TAIL_SHARE)
@@ -1275,7 +1288,6 @@ const transcript = (context: SessionContext.Loaded, messages: ReadonlyArray<Sess
   SessionModelRequest.baseTranscript({
     agent: context.agent.info,
     model: context.model,
-    tools: context.tools,
     initial: context.initial,
     messages,
     attachmentPaths: context.attachmentPaths,
@@ -1285,21 +1297,21 @@ const transcript = (context: SessionContext.Loaded, messages: ReadonlyArray<Sess
  * The newest messages within `keep` tokens, from `keepID` on, are kept verbatim beside the summary.
  * Undefined when there is nothing to compact.
  */
-const splitConversation = (messages: ReadonlyArray<SessionMessage.Info>, keep: number) => {
+const splitConversation = (messages: ReadonlyArray<SessionMessage.Info>, keep: number, scale: number) => {
   const entries = messages.flatMap((message) => {
     const text = SessionRecentText.messageToText(message)
     return text ? [{ message, text }] : []
   })
   if (entries.length === 0) return undefined
 
-  const first = entries[recentStart(entries, keep, previousCompaction(messages))]
+  const first = entries[recentStart(entries, keep, previousCompaction(messages), scale)]
   return {
     keepID: first?.message.id,
   }
 }
 
 /** The request without the retained tail, which starts at the message with ID `from`. */
-const withoutTail = (request: LLMRequest, from: SessionMessage.ID | undefined) => {
+const withoutTail = (request: TextRequest, from: SessionMessage.ID | undefined) => {
   const index = from === undefined ? -1 : request.messages.findIndex((message) => message.id === from)
   if (index < 0) return request
   return { ...request, messages: request.messages.slice(0, index) }
@@ -1312,11 +1324,12 @@ const recentStart = (
   entries: ReadonlyArray<{ readonly message: SessionMessage.Info; readonly text: string }>,
   keep: number,
   previous: SessionMessage.CompactionCompleted | undefined,
+  scale: number,
 ) => {
   // The tail is sent as text and each message carries its own tool calls and results, so it can start at any
   // message. One token more per message covers the separator between them and rounding, so the joined text stays
   // within `keep`. A newest message larger than `keep` on its own is summarized with the rest.
-  const start = oldestToDrop(entries, (entry) => Token.estimate(entry.text) + 1, keep)
+  const start = oldestToDrop(entries, (entry) => Token.estimate(entry.text, scale) + 1, keep)
   if (start > 0) return start
 
   // Everything fits. Keep only the latest exchange rather than duplicating the whole conversation beside the summary.
@@ -1385,19 +1398,53 @@ const clip = (value: string) => {
 /** Keep whole user messages and automation tasks within the token budget, excluding other synthetic context. */
 export const recentUserMessages = (
   messages: ReadonlyArray<SessionMessage.Info>,
-  model: Pick<SessionContext.Loaded["model"], "ref" | "capabilities" | "model">,
+  model: Pick<SessionContext.Loaded["model"], "ref" | "capabilities" | "model" | "family">,
   keep: number,
 ) => {
+  if (keep <= 0) return []
+  const scale = Token.scale(model)
+  const sendable = SessionModelRequest.boundMedia(taskInputMessages(messages, model))
+  return sendable.slice(oldestToDrop(sendable, (message) => estimateMessage(message, scale), keep))
+}
+
+/**
+ * {@link recentUserMessages} over the session's original transcript, read newest first only until older messages
+ * would fall outside `keep`, so a long session is not loaded whole.
+ */
+const retainedUserMessages = Effect.fnUntraced(function* (
+  db: Database.Interface["db"],
+  sessionID: SessionSchema.ID,
+  model: Pick<SessionContext.Loaded["model"], "ref" | "capabilities" | "model" | "family">,
+  keep: number,
+) {
+  if (keep <= 0) return []
+  const scale = Token.scale(model)
+  let converted: ReadonlyArray<Message> = []
+  let cursor: SessionHistory.TaskInputsCursor | undefined
+  // Pages double, so a few large messages read little and many small ones take few queries;
+  // capping at 128 limits how many extra attachments one page hydrates before `keep` is checked.
+  for (let limit = 8; ; limit = Math.min(limit * 2, 128)) {
+    const page = yield* SessionHistory.taskInputs(db, sessionID, limit, cursor).pipe(Effect.orDie)
+    // `toLLMMessages` and `unsupportedParts` are per-message, so convert only the new page before bounding media.
+    converted = [...taskInputMessages(page.messages, model), ...converted]
+    const sendable = SessionModelRequest.boundMedia(converted)
+    const start = oldestToDrop(sendable, (message) => estimateMessage(message, scale), keep)
+    if (start > 0 || page.next === undefined) return sendable.slice(start)
+    cursor = page.next
+  }
+})
+
+const taskInputMessages = (
+  messages: ReadonlyArray<SessionMessage.Info>,
+  model: Pick<SessionContext.Loaded["model"], "ref" | "capabilities" | "model">,
+) => {
   const users = messages.filter(isTaskInput).map((message) => ({ ...message, skills: undefined }))
-  const sendable = SessionModelRequest.boundMedia(
-    SessionModelRequest.unsupportedParts(
-      toLLMMessages(users, model.ref),
-      model.capabilities,
-      model.model.provider,
-      model.model.api.name,
-    ),
+  return SessionModelRequest.unsupportedParts(
+    toLLMMessages(users, model.ref),
+    model.capabilities,
+    model.model.provider,
+    model.model.api.name,
   )
-  return sendable.slice(oldestToDrop(sendable, estimateMessage, keep))
 }
 
 const total = (estimate: Estimate) => estimate.measured + estimate.estimated
@@ -1423,16 +1470,20 @@ export const estimatePrompt = (context: SessionContext.Loaded): Estimate => {
   // The anchor's usage covers its own output, but not its local tool results, which the provider never saw.
   const unmeasured = sent.filter((message) => message.role !== "assistant" || message.id !== anchor?.id)
 
+  const scale = Token.scale(context.model)
   if (anchor?.type !== "assistant" || !anchor.tokens)
     return {
       measured: 0,
-      estimated: estimateRequest({ system: base.system, tools: context.tools.definitions, messages: unmeasured }),
+      estimated: estimateRequest(
+        { system: base.system, tools: context.tools.definitions, messages: unmeasured },
+        scale,
+      ),
     }
 
   const tokens = anchor.tokens
   return {
     measured: tokens.input + tokens.cache.read + tokens.cache.write + tokens.output + tokens.reasoning,
-    estimated: unmeasured.reduce((sum, message) => sum + estimateMessage(message), 0),
+    estimated: unmeasured.reduce((sum, message) => sum + estimateMessage(message, scale), 0),
   }
 }
 
@@ -1457,6 +1508,31 @@ export const calculateCeiling = (limit: SessionContext.Loaded["model"]["limit"],
  */
 const summaryRoom = (limit: SessionContext.Loaded["model"]["limit"], output = RESERVE_MIN) =>
   Math.max(0, inputWindow(limit) - Math.min(RESERVE_MIN, output))
+
+/**
+ * Whether a `length` finish was cut short by the remaining context window rather than exhausting a standalone output
+ * budget. Uses `limit.context` (not `inputWindow`) because `limit.input` caps only the prompt when reported separately.
+ */
+const isWindowClamped = (
+  limit: SessionContext.Loaded["model"]["limit"],
+  maxTokens: number | undefined,
+  actualInput: number,
+  actualOutput: number,
+) => {
+  // A summary that consumed its entire output budget cannot be fixed by shortening the transcript.
+  if (actualInput <= 0 || (maxTokens !== undefined && actualOutput >= maxTokens)) return false
+  const window = limit.context
+  const reserve = limit.output > 0 ? Math.min(RESERVE_MIN, limit.output) : RESERVE_MIN
+  if (window > 0 && actualInput > window - reserve) return true
+  if (maxTokens === undefined) return false
+  if (window <= 0) return actualOutput < maxTokens * 0.9 && actualOutput < RESERVE_MIN
+  const filled = actualInput + actualOutput
+  // A slot that filled the window can stop just short of the requested output, even above 90%.
+  return (
+    filled >= window - Math.max(1024, Math.floor(window * 0.02)) ||
+    (actualOutput < maxTokens * 0.9 && filled >= window * 0.95)
+  )
+}
 
 /**
  * The largest prompt the model takes, or 0 when unknown. Unknown limits are reported as 0, and an unknown input limit
@@ -1493,7 +1569,11 @@ const automaticSize = (context: SessionContext.Loaded, estimate?: Estimate) => {
       context.model.model.api.name,
     ),
   )
-  return { size: Math.max(size, measured + tail.reduce((sum, message) => sum + estimateMessage(message), 0)), previous }
+  const scale = Token.scale(context.model)
+  return {
+    size: Math.max(size, measured + tail.reduce((sum, message) => sum + estimateMessage(message, scale), 0)),
+    previous,
+  }
 }
 
 /**
@@ -1529,10 +1609,15 @@ const measuredPrompt = (context: SessionContext.Loaded) => {
  * window, so that margin alone would cut a summary near its target to the minimum; there it still gets up to
  * `SUMMARY_OUTPUT_FLOOR` of the room left without the margin.
  */
-const fitOutput = (request: LLMRequest, limit: SessionContext.Loaded["model"]["limit"], size?: Estimate) => {
+const fitOutput = (
+  request: TextRequest,
+  limit: SessionContext.Loaded["model"]["limit"],
+  scale: number,
+  size?: Estimate,
+) => {
   const current = request.maxTokens
   if (current === undefined) return request
-  const input = size ?? { measured: 0, estimated: estimateRequest(request) }
+  const input = size ?? { measured: 0, estimated: estimateRequest(request, scale) }
   const maxTokens = Math.min(
     current,
     Math.max(
@@ -1544,39 +1629,44 @@ const fitOutput = (request: LLMRequest, limit: SessionContext.Loaded["model"]["l
   return { ...request, maxTokens }
 }
 
-const estimateRequest = (request: Pick<LLMRequest, "system" | "tools" | "messages">) =>
-  request.system.reduce((sum, part) => sum + Token.estimate(part.text), 0) +
-  request.tools.reduce((sum, tool) => sum + estimateTool(tool), 0) +
-  request.messages.reduce((sum, message) => sum + estimateMessage(message), 0)
+const estimateRequest = (request: Pick<TextRequest, "system" | "tools" | "messages">, scale: number) =>
+  request.system.reduce((sum, part) => sum + Token.estimate(part.text, scale), 0) +
+  request.tools.reduce((sum, tool) => sum + estimateTool(tool, scale), 0) +
+  request.messages.reduce((sum, message) => sum + estimateMessage(message, scale), 0)
 
 /** Only what providers receive; `metadata` and `native` stay local. */
-const estimateTool = (tool: ToolEntry): number => {
-  if (tool.type === "tool") return Token.estimate(tool.name + tool.description + JSON.stringify(tool.inputSchema))
+const estimateTool = (tool: ToolEntry, scale: number): number => {
+  if (tool.type === "tool")
+    return Token.estimate(tool.name + tool.description + JSON.stringify(tool.inputSchema), scale)
   return (
-    Token.estimate(tool.name + (tool.description ?? "")) +
-    tool.tools.reduce((sum, entry) => sum + estimateTool(entry), 0)
+    Token.estimate(tool.name + (tool.description ?? ""), scale) +
+    tool.tools.reduce((sum, entry) => sum + estimateTool(entry, scale), 0)
   )
 }
 
-const estimateMessage = (message: Message) => message.content.reduce((sum, part) => sum + estimatePart(part), 0)
+const estimateMessage = (message: Message, scale: number) =>
+  message.content.reduce((sum, part) => sum + estimatePart(part, scale), 0) +
+  (message.role === "system" ? (message.tools?.add ?? []).reduce((sum, tool) => sum + estimateTool(tool, scale), 0) : 0)
 
-export const estimatePart = (part: ContentPart): number => {
+export const estimatePart = (part: ContentPart, scale = 1): number => {
   // An encrypted native compaction has no locally measurable size.
-  if (part.type === "compaction") return Token.estimate(part.text ?? "")
+  if (part.type === "compaction") return Token.estimate(part.text ?? "", scale)
   if (part.type === "effort") return 0
-  if (part.type === "text" || part.type === "reasoning") return Token.estimate(part.text)
+  if (part.type === "text" || part.type === "reasoning") return Token.estimate(part.text, scale)
   if (part.type === "media") return estimateMedia(part.media.mediaType, SessionModelRequest.mediaBytes(part.media))
-  if (part.type === "tool-call") return Token.estimate(part.name + (JSON.stringify(part.input) ?? ""))
+  if (part.type === "tool-call") return Token.estimate(part.name + (JSON.stringify(part.input) ?? ""), scale)
 
   if (part.result.type === "content")
     return part.result.value.reduce(
       (sum, content) =>
         sum +
-        (content.type === "text" ? Token.estimate(content.text) : estimateMedia(content.mime, content.uri.length)),
+        (content.type === "text"
+          ? Token.estimate(content.text, scale)
+          : estimateMedia(content.mime, content.uri.length)),
       0,
     )
   const value = part.result.value
-  return Token.estimate(typeof value === "string" ? value : (JSON.stringify(value) ?? ""))
+  return Token.estimate(typeof value === "string" ? value : (JSON.stringify(value) ?? ""), scale)
 }
 
 // Audio and video are counted by their size; a video costs at least what one frame, an image, does.

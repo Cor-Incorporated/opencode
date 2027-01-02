@@ -3,14 +3,14 @@ import { randomBytes } from "node:crypto"
 import fs from "node:fs/promises"
 import { tmpdir } from "node:os"
 import path from "node:path"
-import { Deferred, Effect, Fiber, Layer, Option, Stream } from "effect"
+import { Deferred, Effect, Fiber, Layer, Stream } from "effect"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { Environment } from "@opencode/core/environment/index"
 import { FileAccess } from "@opencode/core/file-access"
 import { FileWrite } from "@opencode/core/file-write"
 import { Flag } from "@opencode/core/flag"
 import { Machine } from "@opencode/core/machine/index"
-import { Join } from "@opencode/core/machine/join"
+import { Devices } from "@opencode/core/device"
 import { Location } from "@opencode/core/location"
 import { Machines } from "@opencode/core/machine/machines"
 import { Permission } from "@opencode/core/permission"
@@ -57,6 +57,7 @@ const makeGraph = (options?: { readonly environment?: Environment.Interface; rea
       Environment.node,
       Environments.node,
       Tool.node,
+      Devices.node,
       Machines.node,
       FileAccess.node,
       FileWrite.node,
@@ -81,7 +82,7 @@ const makeGraph = (options?: { readonly environment?: Environment.Interface; rea
 const graph = makeGraph()
 const it = testEffect(graph)
 // The file tools read machine paths only while the flag is on where they run.
-const on = testEffect(Layer.succeed(Flag.Overrides, "machines"))
+const on = testEffect(Layer.succeed(Flag.Overrides, "devices"))
 
 const setup = (overrides: string) =>
   Effect.gen(function* () {
@@ -130,9 +131,9 @@ const paired = (
   },
 ) =>
   Effect.gen(function* () {
+    const devices = yield* Devices.Service
     const id = yield* machines.add(name)
-    const invite = yield* machines.invite(id, { reach: [{ type: "url", url: "https://home.example" }] })
-    yield* machines.join({ secret: Option.getOrThrow(Join.decode(invite)).secret, key: randomBytes(32) })
+    yield* devices.enrollP2pDevice({ role: "worker", key: randomBytes(32), fixedWorkerName: id })
     let held = false
     const worker = yield* makeWorker(
       {
@@ -191,7 +192,7 @@ describe("MachineTools", () => {
 
   it.effect("is registered and returns an empty list while there are no machines", () =>
     Effect.gen(function* () {
-      const registry = yield* setup("machines")
+      const registry = yield* setup("devices")
       expect(yield* paths(registry)).toEqual([
         "machine.copy",
         "machine.forward",
@@ -205,12 +206,12 @@ describe("MachineTools", () => {
 
   it.effect("lists a connected machine and one still waiting to join", () =>
     Effect.gen(function* () {
-      const registry = yield* setup("machines")
+      const registry = yield* setup("devices")
       const machines = yield* Machines.Service
       const gpu = yield* machines.add("gpu")
       yield* machines.add("pro")
-      const invite = yield* machines.invite(gpu, { reach: [{ type: "url", url: "https://home.example" }] })
-      yield* machines.join({ secret: Option.getOrThrow(Join.decode(invite)).secret, key: randomBytes(32) })
+      const devices = yield* Devices.Service
+      yield* devices.enrollP2pDevice({ role: "worker", key: randomBytes(32), fixedWorkerName: gpu })
       const worker = yield* makeWorker({ connect: (connection) => machines.connect(gpu, connection) })
       yield* worker.restore
 
@@ -225,7 +226,7 @@ describe("MachineTools", () => {
 
   on.effect("copies and moves a file between two machines over their peer link", () =>
     Effect.gen(function* () {
-      const registry = yield* setup("machines")
+      const registry = yield* setup("devices")
       const machines = yield* Machines.Service
       const peers = makePeers()
       const gpu = yield* paired(machines, "gpu", peers)
@@ -269,7 +270,7 @@ describe("MachineTools", () => {
       const work = path.join(tmp.path, "work")
       return Effect.gen(function* () {
         yield* Effect.promise(() => fs.mkdir(work, { recursive: true }))
-        const registry = yield* setup("machines")
+        const registry = yield* setup("devices")
         const machines = yield* Machines.Service
         const workspaces = yield* Workspace.Service
         const environments = yield* Environments.Service
@@ -306,7 +307,7 @@ describe("MachineTools", () => {
 
   on.effect("maps a port on one machine to a port on another until unforwarded", () =>
     Effect.gen(function* () {
-      const registry = yield* setup("machines")
+      const registry = yield* setup("devices")
       const machines = yield* Machines.Service
       const peers = makePeers()
       yield* paired(machines, "gpu", peers)
@@ -334,7 +335,7 @@ describe("MachineTools", () => {
 
   on.effect("rejects wildcard or reserved machine names in machine.forward before asking permission", () =>
     Effect.gen(function* () {
-      const registry = yield* setup("machines")
+      const registry = yield* setup("devices")
       assertions.length = 0
       for (const bad of [
         `return await tools.machine.forward({ from: { machine: "*", port: 3000 }, to: { machine: "gpu", port: 8000 } })`,
@@ -354,7 +355,7 @@ describe("MachineTools", () => {
         yield* Effect.promise(() => fs.mkdir(work, { recursive: true }))
         const out = path.join(tmp.path, "out.bin")
         yield* Effect.promise(() => fs.writeFile(out, "old"))
-        const registry = yield* setup("machines")
+        const registry = yield* setup("devices")
         const machines = yield* Machines.Service
         const gpu = yield* paired(machines, "gpu", makePeers())
         yield* gpu.files.mkdir("/data")
@@ -408,7 +409,7 @@ describe("MachineTools", () => {
     }
     return Effect.gen(function* () {
       yield* environment.files.mkdir(work)
-      const registry = yield* setup("machines")
+      const registry = yield* setup("devices")
       const machines = yield* Machines.Service
       const gpu = yield* paired(machines, "gpu", makePeers())
       yield* gpu.files.write("/big.bin", new Uint8Array(4 * 1024 * 1024 + 100))
@@ -444,7 +445,7 @@ describe("MachineTools", () => {
         yield* Effect.promise(() => fs.mkdir(work, { recursive: true }))
         const source = path.join(tmp.path, "source.bin")
         yield* Effect.promise(() => fs.writeFile(source, "weights"))
-        const registry = yield* setup("machines")
+        const registry = yield* setup("devices")
         const machines = yield* Machines.Service
         const gpu = yield* paired(machines, "gpu", makePeers())
         yield* gpu.files.mkdir("/srv")
@@ -484,7 +485,7 @@ describe("MachineTools", () => {
 
   on.effect("refuses to copy or move within the same machine before asking permission", () =>
     Effect.gen(function* () {
-      const registry = yield* setup("machines")
+      const registry = yield* setup("devices")
       const machines = yield* Machines.Service
       const gpu = yield* paired(machines, "gpu", makePeers())
       yield* gpu.files.mkdir("/data")
@@ -512,7 +513,7 @@ describe("MachineTools", () => {
 
   on.effect("refuses a transfer with both paths on this server before asking permission", () =>
     Effect.gen(function* () {
-      const registry = yield* setup("machines")
+      const registry = yield* setup("devices")
       assertions.length = 0
       expect(
         yield* run(registry, `return await tools.machine.copy({ from: "/tmp/a.bin", to: "/tmp/b.bin" })`),
@@ -523,7 +524,7 @@ describe("MachineTools", () => {
 
   on.effect("refuses a transfer through a server with no local filesystem before asking permission", () =>
     Effect.gen(function* () {
-      const registry = yield* setup("machines")
+      const registry = yield* setup("devices")
       const machines = yield* Machines.Service
       yield* paired(machines, "gpu", makePeers())
       assertions.length = 0
@@ -544,7 +545,7 @@ describe("MachineTools", () => {
         yield* Effect.promise(() => fs.writeFile(localFile, "weights"))
         yield* Effect.promise(() => fs.mkdir(localDir, { recursive: true }))
 
-        const registry = yield* setup("machines")
+        const registry = yield* setup("devices")
         const machines = yield* Machines.Service
         const gpu = yield* paired(machines, "gpu", makePeers())
         yield* gpu.files.mkdir("/data")
@@ -598,7 +599,7 @@ describe("MachineTools", () => {
     }
     return Effect.gen(function* () {
       yield* environment.files.write(source, new Uint8Array(4 * 1024 * 1024 + 10))
-      const registry = yield* setup("machines")
+      const registry = yield* setup("devices")
       const machines = yield* Machines.Service
       const gpu = yield* paired(machines, "gpu", makePeers())
       yield* gpu.files.write("/out.bin", bytes("old"))
@@ -608,7 +609,7 @@ describe("MachineTools", () => {
           registry,
           `return await tools.machine.copy({ from: ${JSON.stringify(source)}, to: "gpu:/out.bin" })`,
         ),
-      ).toContain("Unable to copy")
+      ).toMatch(/Unable to copy.*connection dropped/)
       expect(text((yield* gpu.files.read("/out.bin")).bytes)).toBe("old")
       expect((yield* gpu.files.list("/")).map((entry) => entry.name)).toEqual(["out.bin"])
     }).pipe(Effect.provide(makeGraph({ environment, directory: work })))
@@ -631,7 +632,7 @@ describe("MachineTools", () => {
           await fs.chmod(script, 0o755)
           await fs.writeFile(baseline, "default-umask")
         })
-        const registry = yield* setup("machines")
+        const registry = yield* setup("devices")
         const machines = yield* Machines.Service
         const gpu = yield* paired(machines, "gpu", makePeers())
         yield* gpu.files.write("/payload.bin", bytes("updated"))
@@ -699,7 +700,7 @@ describe("MachineTools", () => {
           }
           yield* Effect.gen(function* () {
             yield* environment.files.mkdir(work)
-            const registry = yield* setup("machines")
+            const registry = yield* setup("devices")
             const machines = yield* Machines.Service
             const gpu = yield* paired(machines, "gpu", makePeers())
             yield* gpu.files.write("/big.bin", new Uint8Array(4 * 1024 * 1024 + 10))
@@ -728,7 +729,7 @@ describe("MachineTools", () => {
 
   on.effect("registers no machine tools inside a workspace sandbox Location", () =>
     Effect.gen(function* () {
-      const registry = yield* setup("machines")
+      const registry = yield* setup("devices")
       expect(yield* registry.list()).toEqual([])
       expect(yield* paths(registry)).toEqual([])
     }).pipe(
@@ -742,7 +743,7 @@ describe("MachineTools", () => {
 
   on.effect("still registers machine tools on a bare server Location", () =>
     Effect.gen(function* () {
-      const registry = yield* setup("machines")
+      const registry = yield* setup("devices")
       expect(yield* paths(registry)).toEqual([
         "machine.copy",
         "machine.forward",
@@ -755,7 +756,7 @@ describe("MachineTools", () => {
 
   const relayedDescribe =
     (rtt = 180): NonNullable<Machine.Connection["describe"]> =>
-    () => ({ type: "iroh", route: { path: "relayed", rtt } })
+    () => ({ type: "blood-p2p", route: { path: "relayed", rtt } })
   const makePayload = (size: number) => new Uint8Array(size).map((_, index) => index % 251)
 
   const expectConcurrentUploads = (input: {
@@ -773,7 +774,7 @@ describe("MachineTools", () => {
       const payload = makePayload(input.payloadBytes)
       const source = path.join(work, "payload.bin")
       yield* base.files.write(source, payload)
-      const registry = yield* setup("machines")
+      const registry = yield* setup("devices")
       const machines = yield* Machines.Service
       if (input.customRelays) machines.configureRelays("custom")
       const gpuEntered = yield* Deferred.make<void>()
@@ -839,7 +840,7 @@ describe("MachineTools", () => {
       const payload = makePayload(150_000)
       yield* base.files.write(source, payload)
 
-      const registry = yield* setup("machines")
+      const registry = yield* setup("devices")
       const machines = yield* Machines.Service
       const gpuEntered = yield* Deferred.make<void>()
       const releaseGpu = yield* Deferred.make<void>()
@@ -914,7 +915,7 @@ describe("MachineTools", () => {
     return Effect.gen(function* () {
       yield* environment.files.mkdir(work)
       const payload = makePayload(150_000)
-      const registry = yield* setup("machines")
+      const registry = yield* setup("devices")
       const machines = yield* Machines.Service
       const gpu = yield* paired(machines, "gpu", makePeers(), { describe: relayedDescribe(180) })
       yield* gpu.files.mkdir("/src")
@@ -941,8 +942,8 @@ describe("MachineTools", () => {
     expectConcurrentUploads({
       dir: "opencode-machine-direct-copy",
       payloadBytes: 150_000,
-      firstDescribe: () => ({ type: "iroh", route: { path: "direct", rtt: 12 } }),
-      secondDescribe: () => ({ type: "websocket" }),
+      firstDescribe: () => ({ type: "blood-p2p", route: { path: "direct", rtt: 12 } }),
+      secondDescribe: () => ({ type: "blood-p2p" }),
       expectedChunks: [150_000],
     }),
   )
@@ -971,11 +972,11 @@ describe("MachineTools", () => {
       const payload = makePayload(200_000)
       yield* base.files.write(source, payload)
 
-      const registry = yield* setup("machines")
+      const registry = yield* setup("devices")
       const machines = yield* Machines.Service
       const gpuWrites: number[] = []
       const gpu = yield* paired(machines, "gpu", undefined, {
-        describe: () => ({ type: "iroh", route: { path: pathMode, rtt: pathMode === "relayed" ? 180 : 12 } }),
+        describe: () => ({ type: "blood-p2p", route: { path: pathMode, rtt: pathMode === "relayed" ? 180 : 12 } }),
         writes: gpuWrites,
       })
       yield* gpu.files.mkdir("/out")
@@ -1010,10 +1011,10 @@ describe("MachineTools", () => {
     return Effect.gen(function* () {
       yield* base.files.mkdir(work)
       const payload = makePayload(2 * 1024 * 1024)
-      const registry = yield* setup("machines")
+      const registry = yield* setup("devices")
       const machines = yield* Machines.Service
       const gpu = yield* paired(machines, "gpu", undefined, {
-        describe: () => ({ type: "iroh", route: { path: pathMode, rtt: pathMode === "relayed" ? 180 : 12 } }),
+        describe: () => ({ type: "blood-p2p", route: { path: pathMode, rtt: pathMode === "relayed" ? 180 : 12 } }),
       })
       yield* gpu.files.mkdir("/src")
       yield* gpu.files.write("/src/big.bin", payload)

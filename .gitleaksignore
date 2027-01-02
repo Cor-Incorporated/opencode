@@ -578,3 +578,8 @@ ea5c269094dd28e5269497f21c37d666747f0b41:services/site/src/docs/i18n/stamps/zht.
 
 # Upstream false positive: Rust field access reads like an API key (perf(desktop): slice active memory reclaim, upstream #73359).
 08199151beba0ca7f064720e4fc94ecede61e52a:packages/desktop/apps/desktop/src/shell/memory_reclaim/keep.rs:generic-api-key:101
+
+# Upstream #78017 uses fixed pairing tokens in isolated protocol and HTTP tests.
+925daf4875756dbef264430be92053202ccb6f72:packages/server/test/devices-integration.test.ts:generic-api-key:642
+925daf4875756dbef264430be92053202ccb6f72:packages/server/test/pairing-devices.test.ts:generic-api-key:90
+925daf4875756dbef264430be92053202ccb6f72:packages/worker/pkg/worker_app/app_tests.blood:generic-api-key:194

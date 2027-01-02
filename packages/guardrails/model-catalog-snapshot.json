@@ -1271,7 +1271,7 @@
     },
     "bytedance-seed/seedream-5-5": {
       "context": 0,
-      "priced": false,
+      "priced": true,
       "reasoning": false,
       "release_date": "2026-11-09"
     },
@@ -1310,6 +1310,12 @@
       "priced": true,
       "reasoning": false,
       "release_date": "2026-12-16"
+    },
+    "bytedance/seedance-2.6-flash": {
+      "context": 0,
+      "priced": true,
+      "reasoning": false,
+      "release_date": "2026-12-22"
     },
     "cohere/command-a": {
       "context": 256000,
@@ -1370,6 +1376,11 @@
       "context": 163840,
       "reasoning": true,
       "release_date": "2025-09-29"
+    },
+    "deepseek/deepseek-v3.2:tee": {
+      "context": 163840,
+      "reasoning": true,
+      "release_date": "2025-12-01"
     },
     "deepseek/deepseek-v4-flash": {
       "context": 1048576,
@@ -1442,11 +1453,6 @@
       "reasoning": true,
       "release_date": "2025-07-22"
     },
-    "google/gemini-2.5-pro-preview": {
-      "context": 1048576,
-      "reasoning": true,
-      "release_date": "2025-06-05"
-    },
     "google/gemini-3-flash-preview": {
       "context": 1048576,
       "reasoning": true,
@@ -1458,23 +1464,11 @@
       "reasoning": true,
       "release_date": "2026-05-28"
     },
-    "google/gemini-3-pro-image-preview": {
-      "context": 65536,
-      "priced": true,
-      "reasoning": true,
-      "release_date": "2025-11-20"
-    },
     "google/gemini-3.1-flash-image": {
       "context": 131072,
       "priced": true,
       "reasoning": true,
       "release_date": "2026-05-28"
-    },
-    "google/gemini-3.1-flash-image-preview": {
-      "context": 65536,
-      "priced": true,
-      "reasoning": true,
-      "release_date": "2026-02-26"
     },
     "google/gemini-3.1-flash-lite": {
       "context": 1048576,
@@ -1486,11 +1480,6 @@
       "priced": true,
       "reasoning": true,
       "release_date": "2026-06-30"
-    },
-    "google/gemini-3.1-flash-lite-preview": {
-      "context": 1048576,
-      "reasoning": true,
-      "release_date": "2026-03-03"
     },
     "google/gemini-3.1-pro-preview": {
       "context": 1048576,
@@ -1654,7 +1643,7 @@
     },
     "heygen/heygen-video-1": {
       "context": 0,
-      "priced": false,
+      "priced": true,
       "reasoning": false,
       "release_date": "2026-09-30"
     },
@@ -1662,11 +1651,6 @@
       "context": 131072,
       "reasoning": true,
       "release_date": "2026-08-25"
-    },
-    "inclusionai/ling-3.0-flash": {
-      "context": 262144,
-      "reasoning": true,
-      "release_date": "2026-07-23"
     },
     "inclusionai/ling-3.1-flash": {
       "context": 1048576,
@@ -1768,6 +1752,11 @@
       "release_date": "2026-12-08"
     },
     "meta/muse-glimmer-1.5": {
+      "context": 1048576,
+      "reasoning": true,
+      "release_date": "2026-12-18"
+    },
+    "meta/muse-glimmer-1.5:tee": {
       "context": 1048576,
       "reasoning": true,
       "release_date": "2026-12-18"
@@ -1949,6 +1938,11 @@
       "reasoning": false,
       "release_date": "2024-07-18"
     },
+    "mistralai/mistral-nemo:tee": {
+      "context": 131072,
+      "reasoning": false,
+      "release_date": "2024-07-18"
+    },
     "mistralai/mistral-small-2603": {
       "context": 262144,
       "reasoning": true,
@@ -1999,10 +1993,10 @@
       "reasoning": true,
       "release_date": "2026-10-23"
     },
-    "moonshotai/kimi-k3:tee": {
+    "moonshotai/kimi-k3.2-flash": {
       "context": 1048576,
       "reasoning": true,
-      "release_date": "2026-07-16"
+      "release_date": "2026-12-22"
     },
     "motif-technologies/motif-3": {
       "context": 262144,
@@ -2013,11 +2007,6 @@
       "context": 262144,
       "reasoning": true,
       "release_date": "2026-12-17"
-    },
-    "nvidia/nemotron-3-nano-30b-a3b": {
-      "context": 262144,
-      "reasoning": true,
-      "release_date": "2025-12-15"
     },
     "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free": {
       "context": 256000,
@@ -2350,6 +2339,11 @@
       "reasoning": true,
       "release_date": "2025-08-05"
     },
+    "openai/gpt-oss-120b:tee": {
+      "context": 131072,
+      "reasoning": true,
+      "release_date": "2025-08-05"
+    },
     "openai/gpt-oss-20b": {
       "context": 131072,
       "reasoning": true,
@@ -2370,7 +2364,17 @@
       "reasoning": true,
       "release_date": "2026-02-01"
     },
+    "openrouter/pareto-code": {
+      "context": 2000000,
+      "reasoning": true,
+      "release_date": "2026-04-21"
+    },
     "particle-ai/particle-1": {
+      "context": 1048576,
+      "reasoning": true,
+      "release_date": "2026-10-28"
+    },
+    "particle-ai/particle-1:free": {
       "context": 1048576,
       "reasoning": true,
       "release_date": "2026-10-28"
@@ -2454,6 +2458,11 @@
       "reasoning": false,
       "release_date": "2025-07-28"
     },
+    "qwen/qwen3-30b-a3b-instruct-2507:tee": {
+      "context": 262144,
+      "reasoning": false,
+      "release_date": "2025-07-28"
+    },
     "qwen/qwen3-32b": {
       "context": 131072,
       "reasoning": true,
@@ -2479,6 +2488,11 @@
       "reasoning": false,
       "release_date": "2026-02-03"
     },
+    "qwen/qwen3-coder-next:tee": {
+      "context": 262144,
+      "reasoning": false,
+      "release_date": "2026-02-03"
+    },
     "qwen/qwen3-next-80b-a3b-instruct": {
       "context": 262144,
       "reasoning": false,
@@ -2490,6 +2504,11 @@
       "release_date": "2025-09-23"
     },
     "qwen/qwen3-vl-30b-a3b-instruct": {
+      "context": 262144,
+      "reasoning": false,
+      "release_date": "2025-10-04"
+    },
+    "qwen/qwen3-vl-30b-a3b-instruct:tee": {
       "context": 262144,
       "reasoning": false,
       "release_date": "2025-10-04"
@@ -2805,7 +2824,7 @@
       "reasoning": true,
       "release_date": "2026-08-03"
     },
-    "scaledown/toolcall-fast:free": {
+    "scaledown/toolcall-fast": {
       "context": 100000,
       "reasoning": false,
       "release_date": "2026-12-15"
@@ -2844,6 +2863,12 @@
       "priced": false,
       "reasoning": false,
       "release_date": "2026-10-29"
+    },
+    "sourceful/riverflow-v2.7-pro": {
+      "context": 0,
+      "priced": false,
+      "reasoning": false,
+      "release_date": "2026-12-21"
     },
     "stepfun/step-3.7-flash": {
       "context": 256000,
@@ -2894,6 +2919,16 @@
       "reasoning": true,
       "release_date": "2026-11-16"
     },
+    "tencent/hy4.1-flash": {
+      "context": 1048576,
+      "reasoning": true,
+      "release_date": "2026-12-24"
+    },
+    "tencent/hy4.1-flash:tee": {
+      "context": 1048576,
+      "reasoning": true,
+      "release_date": "2026-12-24"
+    },
     "thinkingmachines/inkling": {
       "context": 1048576,
       "reasoning": true,
@@ -2918,11 +2953,6 @@
       "context": 524288,
       "reasoning": true,
       "release_date": "2026-11-05"
-    },
-    "thinkingmachines/inkling-small": {
-      "context": 524288,
-      "reasoning": true,
-      "release_date": "2026-07-30"
     },
     "upstage/solar-mini-4-5": {
       "context": 524288,
@@ -3169,11 +3199,6 @@
       "release_date": "2026-04-27"
     },
     "~moonshotai/kimi-latest": {
-      "context": 1048576,
-      "reasoning": true,
-      "release_date": "2026-04-27"
-    },
-    "~moonshotai/kimi-latest:tee": {
       "context": 1048576,
       "reasoning": true,
       "release_date": "2026-04-27"

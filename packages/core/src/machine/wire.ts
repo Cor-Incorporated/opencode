@@ -39,10 +39,8 @@ export type Signal = typeof Signal.Type
 
 export const NonNegativeInt = Schema.Int.check(Schema.isGreaterThanOrEqualTo(0))
 
-/** Lowest wire protocol version this home speaks (wire-v3 framed JSON). */
-export const PROTOCOL_MIN = 3
-/** Highest wire protocol version this home speaks (wire-v4 mux-v1). */
-export const PROTOCOL_MAX = 4
+/** Wire protocol version this home speaks (length-prefixed JSON control stream + native bulk streams). */
+export const PROTOCOL = 5
 /** The worker version this home recommends to a worker it refuses, and updates a machine to when none is named. */
 export const WORKER_VERSION = "0.2.0"
 
@@ -85,7 +83,7 @@ const listed = { id: ProcessID, pid: NonNegativeInt, bytes: NonNegativeInt }
 export const Hello = Schema.Struct({
   type: Schema.Literal("hello"),
   /** The version of the messages after the handshake: a home that does not know a worker's version ends the connection. */
-  protocol: Schema.Literals([3, 4]),
+  protocol: Schema.Literal(5),
   /** Node's name for the worker's OS: `win32` gives the machine Windows path rules. */
   os: Schema.String,
   arch: Schema.String,
@@ -194,8 +192,8 @@ export const FileCall = Schema.Union([
 export type FileCall = typeof FileCall.Type
 
 /**
- * Peer requests: the home links two workers over Iroh, then grants single file transfers and port forwards on that link.
- * `key` is the other worker's key, which is also its Iroh endpoint id. Nothing on a link runs without a grant.
+ * Peer requests: the home links two workers over P2P, then grants single file transfers and port forwards on that link.
+ * `key` is the other worker's key, which is also its P2P endpoint id. Nothing on a link runs without a grant.
  */
 export const PeerCall = Schema.Union([
   /** Accepts one connection from `key` naming `link`. Answered once it is up, or after 30 seconds without one. */

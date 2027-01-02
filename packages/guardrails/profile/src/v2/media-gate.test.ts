@@ -30,7 +30,7 @@ const start = Date.UTC(2026, 10, 4)
 const ttl = 60_000
 const textOnly = { input: ["text"], output: ["image"] }
 const withImages = { input: ["text", "image"], output: ["image"] }
-// What core reports for a model's cost: per-token text prices only, so a model priced per image or per second reads as 0.
+// Older hosts reported a zero tier for missing text prices. Current hosts return an empty tier list.
 const perToken = { input: 1.5, output: 9, cache: { read: 0, write: 0 } }
 const zero = { input: 0, output: 0, cache: { read: 0, write: 0 } }
 const image = (id: string, extra: Record<string, unknown> = {}) => ({
@@ -75,7 +75,7 @@ const catalog = [
     providerID: "openrouter",
     type: "image",
     status: "active",
-    cost: [zero],
+    cost: [],
     capabilities: textOnly,
   },
   { id: "recraft/recraft-v4.1-flash-v2:free", providerID: "openrouter", type: "image", status: "active", cost: [zero] },
@@ -229,12 +229,35 @@ afterAll(async () => {
 })
 afterEach(() => setSystemTime())
 
+test("a project allow or ask cannot re-enable Code Mode API access in a guarded session", async () => {
+  const f = fakeCtx()
+  await guardrailV2.setup(f.ctx)
+  for (const effect of ["allow", "ask"]) {
+    const request = ask("opencode_api", "POST /api/session/ses_fixture/generate", effect)
+    request.metadata = { input: { body: "fixture-body" } }
+    await f.fire("permission.evaluate", request)
+    expect(request.effect).toBe("deny")
+    expect(request.message).toContain("opencode_api")
+    expect(await evaluate(f, "webfetch", "https://example.com/", effect)).toEqual(
+      ask("webfetch", "https://example.com/", effect),
+    )
+  }
+  expect(f.lists).toEqual([])
+  const rows = await f.ledger("guardrail.block")
+  expect(rows).toHaveLength(2)
+  for (const row of rows) {
+    expect(row).toMatchObject({ rule: "permission.evaluate", decision: "deny" })
+    expect(row.reason).toContain("opencode_api")
+    expect(JSON.stringify(row)).not.toMatch(/ses_fixture|fixture-body/)
+  }
+})
+
 describe("F8 media gate: generate_image and generate_video go through the whitelist gate", () => {
   test("the catalog facts the tests rely on are the profile's own", () => {
     for (const model of catalog.filter((model) => !outside.includes(model.id)))
       expect(policy.provider[model.providerID]?.whitelist, model.id).toContain(model.id)
     for (const id of outside) expect(policy.provider.openai?.whitelist, id).not.toContain(id)
-    // A media model with no per-token text prices reads as cost 0: openai's are in `paid`, openrouter's in `paidMedia`,
+    // A media model can lack per-token text prices: openai's are in `paid`, openrouter's in `paidMedia`,
     // and a free or unpriced tier is in neither.
     expect(paid.openai.has("gpt-image-2.6-sunburst")).toBe(true)
     expect(paidMedia.openrouter.has("meta/muse-image")).toBe(true)
@@ -293,7 +316,7 @@ describe("F8 media gate: generate_image and generate_video go through the whitel
   })
 
   test("billed or free is the profile's classification: a per-image price passes, a cost set on an unclassified row does not", async () => {
-    // Core keeps per-token text prices only, so muse-image reads as cost 0 although it is billed; `paidMedia` says so.
+    // Core keeps per-token text prices only, so muse-image has no tiers although it is billed; `paidMedia` says so.
     expect(await evaluate(f, "generate_image", "openrouter/meta/muse-image")).toEqual(
       ask("generate_image", "openrouter/meta/muse-image"),
     )
@@ -445,7 +468,7 @@ describe("F8 media gate: generate_image and generate_video go through the whitel
   })
 
   test("an automation's probe, whether the tool may be used at all, is the bare pattern `*`: it names no model and is left as computed", async () => {
-    // core automation/code.ts `authorize` asks for each tool of a Code Mode program with `resources: ["*", ...]`.
+    // core automation/code.ts `authorize` asks for each tool of a Code Mode program with `resources: ["*"]`.
     for (const effect of ["allow", "ask"]) {
       expect(await evaluate(f, "generate_image", "*", effect)).toEqual(ask("generate_image", "*", effect))
       expect(await evaluate(f, "generate_video", "*", effect)).toEqual(ask("generate_video", "*", effect))
@@ -731,7 +754,7 @@ describe("PAIR: the core facts the media gate rests on", () => {
   test("an automation asks whether a tool may be used at all with the bare pattern `*` first, which names no model", () => {
     const code = src("core/src/automation/code.ts")
     expect(code).toMatch(
-      /const request = \(item: string\) => \(\{\s*action: item,\s*resources: Array\.dedupe\(\[\s*"\*",/,
+      /const request = \(item: string\) => \(\{\s*action: item,\s*resources: \["\*"\],/,
     )
     expect(code).toContain("...(invocation ?? { sessionID: session.id, agent: agent.id }),")
     expect(code).toContain(
@@ -785,7 +808,22 @@ describe("PAIR: the core facts the media gate rests on", () => {
   test("a catalog change is published, and the catalog is read through the model list", () => {
     expect(src("core/src/model.ts")).toContain("yield* bus.publish(")
     expect(src("core/src/model.ts")).toContain("Model.Event.Updated,")
-    expect(src("core/src/plugin/host.ts")).toContain("list: (input) => response(models.available(input?.types)),")
+    const host = src("core/src/plugin/host.ts")
+    expect(host).toContain(
+      "list: (input) => fromLocation(input, Model.Service, models, (models) => models.available(input?.types)),",
+    )
+    expect(host).toContain("return use(current).pipe(Effect.map((data) => ({ location: locationInfo(), data })))")
+  })
+
+  test("Code Mode checks opencode_api before dispatching an internal API request", () => {
+    const fetch = src("core/src/codemode/fetch.ts")
+    const check = fetch.indexOf('action: "opencode_api"')
+    expect(check).toBeGreaterThan(0)
+    expect(fetch).toMatch(/yield\* ask\(permission, canonical, \{\s*action: "opencode_api",/)
+    // The unavailable stub fails immediately without dispatch. The live request must follow permission.assert.
+    expect(fetch).toContain("if (!CodeModeApi.isAvailable(api)) return streamingResponse(yield* api.fetch(")
+    expect(fetch.match(/yield\* api\.fetch\(/g)).toHaveLength(2)
+    expect(fetch.indexOf("const response = yield* api.fetch(")).toBeGreaterThan(check)
   })
 
   test("core runs the evaluate hooks before it decides, and a deny carries the hook's message", () => {

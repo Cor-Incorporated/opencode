@@ -2,7 +2,7 @@ export * as AISDK from "./aisdk.js"
 
 import { makeLocationNode } from "@opencode/util/effect/app-node"
 import { httpFetch } from "@opencode/util/effect/app-node-platform"
-import { APICallError } from "@ai-sdk/provider"
+import { APICallError, UnsupportedFunctionalityError } from "@ai-sdk/provider"
 import type {
   JSONSchema7,
   JSONValue,
@@ -22,12 +22,12 @@ import {
   StreamEvent,
   AIError,
   HttpContext,
-  type LanguageModel,
+  type Model,
   Media,
   NativeMetadata,
   ToolResultValue,
   type ContentPart,
-  type LLMRequest,
+  type TextRequest,
   type ToolDefinition,
   type ToolMessage,
   type UsageInput,
@@ -40,6 +40,8 @@ import type { ID, RuntimeInfo } from "./model.js"
 import { AISDKNative } from "./aisdk-native.js"
 import { AISDKProvider } from "./aisdk-provider.js"
 import { foreignConnectionKeys } from "./model/inherit.js"
+import { ClaudeInstructions } from "./plugin/provider/claude-agent/instructions.js"
+import { ClaudeSystemPrompt } from "./plugin/provider/claude-agent/language-model/system-prompt.js"
 import { Provider } from "./provider.js"
 import { State } from "./state.js"
 import { stringify } from "./tool/runtime.js"
@@ -50,6 +52,10 @@ type AssistantContent = Extract<LanguageModelV3Message, { role: "assistant" }>["
 type ToolResultContent = Extract<AssistantContent[number], { type: "tool-result" }>
 
 const decodeJsonRecord = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Record(Schema.String, Schema.Json)))
+// The USD a provider charged, in the usage object it sent (`usage.raw`), as native protocols read it.
+const decodeReportedCost = Schema.decodeUnknownOption(
+  Schema.Struct({ cost: Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0)) }),
+)
 
 export interface SDKEvent {
   readonly model: RuntimeInfo
@@ -151,7 +157,7 @@ export interface Interface {
   readonly runSDK: (event: SDKEvent) => Effect.Effect<SDKEvent>
   readonly runLanguage: (event: LanguageEvent) => Effect.Effect<LanguageEvent>
   readonly language: (model: RuntimeInfo) => Effect.Effect<LanguageModelV3, InitError>
-  readonly model: (model: RuntimeInfo) => Effect.Effect<LanguageModel, InitError>
+  readonly model: (model: RuntimeInfo) => Effect.Effect<Model, InitError>
 }
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/AISDK") {}
@@ -166,6 +172,12 @@ export const locationLayer = Layer.effect(
     // The current identity bearer token of each cached model that sends one.
     const bearers = new Map<string, string>()
     const sdks = new Map<string, SDK>()
+    let generation = 0
+    const invalidate = () => {
+      generation++
+      sdks.clear()
+      languages.clear()
+    }
     const functionIDs = new WeakMap<object, number>()
     let nextFunctionID = 0
     const cacheKey = (input: unknown) =>
@@ -186,10 +198,12 @@ export const locationLayer = Layer.effect(
         const scope = yield* Scope.Scope
         let active = true
         update([...hooks(), callback])
+        invalidate()
         const dispose = Effect.sync(() => {
           if (!active) return
           active = false
           update(hooks().filter((item) => item !== callback))
+          invalidate()
         })
         yield* Scope.addFinalizer(scope, dispose)
         return { dispose }
@@ -255,6 +269,7 @@ export const locationLayer = Layer.effect(
         headers: model.headers,
         body: model.body,
       })
+      const current = generation
       const sdk =
         sdks.get(sdkKey) ??
         (yield* runSDK({ model, package: packageName, options }).pipe(initError(model.providerID))).sdk
@@ -263,13 +278,13 @@ export const locationLayer = Layer.effect(
           providerID: model.providerID,
           cause: new Error("No AISDK provider plugin returned an SDK"),
         })
-      sdks.set(sdkKey, sdk)
+      if (generation === current) sdks.set(sdkKey, sdk)
       const result = yield* runLanguage({ model, sdk, options }).pipe(initError(model.providerID))
       const language = yield* Effect.sync(() => result.language ?? sdk.languageModel(model.modelID ?? model.id)).pipe(
         initError(model.providerID),
       )
       const entry: LanguageEntry = { language, packageName, projected, tls }
-      languages.set(key, entry)
+      if (generation === current) languages.set(key, entry)
       return entry
     })
 
@@ -306,9 +321,15 @@ function modelFromLanguage(info: RuntimeInfo, entry: LanguageEntry) {
       const options = await Promise.try(() => callOptions(request, entry.packageName, modelID, optionKey)).catch(
         invalid,
       )
-      const result = await Promise.try(() =>
-        callFetch.run(context.fetch, () => entry.language.doStream(options)),
-      ).catch(failure)
+      const send = (options: LanguageModelV3CallOptions) =>
+        Promise.try(() => callFetch.run(context.fetch, () => entry.language.doStream(options)))
+      const sendReadable = (options: LanguageModelV3CallOptions): ReturnType<typeof send> =>
+        send(options).catch((error) => {
+          const readable = withoutRefusedMedia(options, error)
+          if (!readable) throw error
+          return sendReadable(readable)
+        })
+      const result = await sendReadable(options).catch(failure)
       const state: StreamState = { toolNames: {}, open: {} }
       for await (const part of result.stream) yield* streamPartEvents(state, part)
     },
@@ -330,6 +351,49 @@ function modelFromLanguage(info: RuntimeInfo, entry: LanguageEntry) {
     capabilities:
       info.capabilities.temperature === undefined ? undefined : { temperature: info.capabilities.temperature },
   })
+}
+
+// Each AI SDK package encodes audio and video itself, and some throw on types others send. The stored media would fail
+// every later turn, so the types the package refused become a notice. Undefined when no audio or video is left to replace.
+function withoutRefusedMedia(
+  options: LanguageModelV3CallOptions,
+  error: unknown,
+): LanguageModelV3CallOptions | undefined {
+  if (!UnsupportedFunctionalityError.isInstance(error)) return
+  const types = new Set(
+    options.prompt.flatMap((message) =>
+      message.role === "user"
+        ? message.content.flatMap((part) =>
+            part.type === "file" && /^(audio|video)\//.test(part.mediaType) ? [part.mediaType] : [],
+          )
+        : [],
+    ),
+  )
+  if (types.size === 0) return
+  const exact = [...types].filter((type) => error.functionality.includes(type))
+  // Some errors name only the kind, e.g. "video understanding" from @ai-sdk/openai.
+  const named = exact.length
+    ? exact
+    : [...types].filter((type) => error.functionality.includes(type.slice(0, type.indexOf("/"))))
+  const refused = named.length ? new Set(named) : types
+  return {
+    ...options,
+    prompt: options.prompt.map((message) =>
+      message.role === "user"
+        ? {
+            ...message,
+            content: message.content.map((part) =>
+              part.type === "file" && refused.has(part.mediaType)
+                ? {
+                    type: "text" as const,
+                    text: `ERROR: Cannot read ${part.filename ? `"${part.filename}"` : part.mediaType.slice(0, part.mediaType.indexOf("/"))} (the ai-sdk API does not support ${part.mediaType} input). Inform the user.`,
+                  }
+                : part,
+            ),
+          }
+        : message,
+    ),
+  }
 }
 
 function invalid(cause: unknown): never {
@@ -438,7 +502,7 @@ function mapBodyToProviderOptions(model: RuntimeInfo, packageName: string) {
 }
 
 function callOptions(
-  request: LLMRequest,
+  request: TextRequest,
   packageName: string | undefined,
   modelID: ID,
   optionKey: string,
@@ -456,11 +520,11 @@ function callOptions(
     tools: request.tools.flatMap((entry) => (entry.type === "tool" ? [tool(entry)] : [])),
     toolChoice: toolChoice(request.toolChoice),
     headers: request.http?.headers,
-    providerOptions: requestProviderOptions(request.native, packageName, modelID, optionKey),
+    providerOptions: requestProviderOptions(request, packageName, modelID, optionKey),
   }
 }
 
-function prompt(request: LLMRequest): LanguageModelV3Prompt {
+function prompt(request: TextRequest): LanguageModelV3Prompt {
   const system = request.system
     .map((part) => part.text)
     .filter(Boolean)
@@ -485,7 +549,7 @@ function prompt(request: LLMRequest): LanguageModelV3Prompt {
   return [{ role: "system", content: system }, ...messages]
 }
 
-function message(input: Exclude<LLMRequest["messages"][number], ToolMessage>): LanguageModelV3Message[] {
+function message(input: Exclude<TextRequest["messages"][number], ToolMessage>): LanguageModelV3Message[] {
   switch (input.role) {
     case "system":
       // The adapter hands chronological system updates over as `<system-update>` user text.
@@ -631,20 +695,29 @@ function tool(input: ToolDefinition): LanguageModelV3FunctionTool {
   }
 }
 
-function toolChoice(input: LLMRequest["toolChoice"]): LanguageModelV3ToolChoice | undefined {
+function toolChoice(input: TextRequest["toolChoice"]): LanguageModelV3ToolChoice | undefined {
   if (!input) return undefined
   if (input.type === "tool") return { type: "tool", toolName: input.name }
   return { type: input.type }
 }
 
 function requestProviderOptions(
-  input: LLMRequest["native"],
+  request: TextRequest,
   packageName: string | undefined,
   modelID: ID,
   optionKey: string,
 ): SharedV3ProviderOptions | undefined {
-  if (!input) return undefined
-  const options = jsonObject(input)
+  const options = request.native ? jsonObject(request.native) : undefined
+  if (packageName === "@opencode/claude-agent") {
+    // Capture after all session hooks run, before prompt() flattens request.system and drops part metadata.
+    return {
+      [optionKey]: {
+        ...options,
+        [ClaudeSystemPrompt.INSTRUCTIONS_OPTION]: ClaudeInstructions.fromSystem(request.system),
+      },
+    }
+  }
+  if (!options) return undefined
   if (packageName === "@ai-sdk/gateway") return gatewayProviderOptions(modelID, options)
   if (packageName === "@ai-sdk/azure") return { openai: options, azure: options }
   return { [optionKey]: options }
@@ -743,7 +816,10 @@ function streamPartEvents(state: StreamState, event: LanguageModelV3StreamPart):
         StreamEvent.toolResult({
           id: event.toolCallId,
           name: event.toolName,
-          result: ToolResultValue.make(event.result, event.isError ? "error" : "json"),
+          result: ToolResultValue.make(
+            event.result,
+            event.isError ? "error" : typeof event.result === "string" ? "text" : "json",
+          ),
           providerExecuted: true,
           native: nativeMetadata(event.providerMetadata),
         }),
@@ -796,6 +872,9 @@ function usage(input: Extract<LanguageModelV3StreamPart, { type: "finish" }>["us
       input.inputTokens.total === undefined || input.outputTokens.total === undefined
         ? undefined
         : input.inputTokens.total + input.outputTokens.total,
+    cost: Option.getOrUndefined(
+      Option.map(decodeReportedCost(input.raw), (raw) => ({ usd: raw.cost, source: "provider" as const })),
+    ),
   }
   return Object.values(output).some((value) => value !== undefined) ? output : undefined
 }

@@ -81,19 +81,16 @@ describe("packaged 2.x provider configuration", () => {
     })
   }
 
-  // Upstream's `cd` tool stores a session cwd that core resolves every bare path against while the `machines` flag
-  // is on (the default in local and dev builds), and under the same flag a machine-prefixed path names a file the
-  // guardrail reads as a plain file name. The plugin cannot follow either and judges a path at the session's
-  // Location, so a path could reach the plugin-owned `.opencode/guardrails` state unjudged (2026-11-28 reviews of
-  // the upstream sync). Both profiles deny the tool and switch the flag off; the launcher also sets `-machines` in
-  // OPENCODE_FLAGS, which a project config cannot shadow (machines-flag.test.ts). A denied tool is not offered to the
-  // model at all (measured on the 2.4.1 CLI: it reports that no cd tool exists).
+  // Test what core actually decodes. A removed experimental key can be present in JSON but ignored by core.
   for (const [name, config] of Object.entries({ managed, profile })) {
-    test(`${name}: the cd tool is denied and the machines and opencode_api flags are off`, () => {
-      const typed = config as { permission: Record<string, unknown>; experimental: Record<string, unknown> }
-      expect(typed.permission.cd).toBe("deny")
-      expect(typed.experimental.machines).toBe(false)
-      expect(typed.experimental.opencode_api).toBe(false)
+    test(`${name}: keep paths local and deny signed-in Code Mode API requests`, () => {
+      const result = ConfigNormalize.normalize(config)
+      if (result.type !== "normalized") throw new Error("profile rejected")
+      expect(result.encoded.experimental?.devices).toBe(false)
+      const policy = PermissionPolicy.fromRules(result.encoded.permissions ?? [])
+      expect(PermissionPolicy.evaluate(policy, "cd", "*").effect).toBe("deny")
+      expect(PermissionPolicy.evaluate(policy, "opencode_api", "GET /api/session").effect).toBe("deny")
+      expect(PermissionPolicy.evaluate(policy, "opencode_api", "POST /api/session").effect).toBe("deny")
     })
   }
 

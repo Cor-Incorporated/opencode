@@ -946,12 +946,15 @@ describe("F5 relative paths are judged at ctx.location.directory, not at the ser
     const core = join(import.meta.dir, "..", "..", "..", "..", "core", "src")
     const src = (file: string) => readFileSync(join(core, file), "utf-8")
     expect(src("file-access.ts")).toContain(
-      "export const resolvePath = (directory: string, input: string, home = Global.Path.home) => {",
+      "export const resolvePath = (directory: string, input: string, home = Global.Path.home) =>",
     )
-    expect(src("file-access.ts")).toContain('normalized === "~"')
-    expect(src("file-access.ts")).toContain('normalized.startsWith("~/")')
+    expect(src("file-access.ts")).toContain("path.resolve(directory, FSUtil.expandHome(FSUtil.windowsPath(input), home))")
+    const util = src("../../util/src/fs-util.ts")
+    expect(util).toContain('if (input === "~") return home')
+    expect(util).toContain('if (!input.startsWith("~/")')
+    expect(util).toContain("return rules.join(home, input.slice(2))")
     // A bare path is resolved against the session's working directory: the Location's directory unless the `cd` tool
-    // moved it under the `machines` flag (upstream #65445, #65633: one `place` for every caller of file access). The
+    // moved it under the `devices` flag (upstream #65445, #65633: one `place` for every caller of file access). The
     // guardrail judges at the Location's directory, so both profiles deny `cd` (native-config.test.ts).
     expect(src("environment/index.ts")).toContain(
       "const fallback = { absolute: location.directory, environment }",
@@ -962,8 +965,9 @@ describe("F5 relative paths are judged at ctx.location.directory, not at the ser
     expect(src("file-access.ts")).toContain("const workingDirectory = yield* currentWorkingDirectory")
     expect(src("file-access.ts")).toContain("yield* place(input.path, input.base, enabled, workingDirectory)")
     expect(src("file-access.ts")).toContain("const from = base ?? workingDirectory")
-    // A typed environment path (only with `machines`, which both profiles keep off) starts at the Location's directory.
-    expect(src("file-access.ts")).toContain('const enabled = yield* flags.enabled("machines")')
+    // A typed environment path (only with `devices`, which both profiles keep off) starts at the Location's directory.
+    expect(src("file-access.ts")).toContain('const workersEnabled = flags.enabled("devices")')
+    expect(src("file-access.ts")).toContain("const enabled = yield* workersEnabled")
     expect(src("file-access.ts")).toContain("const crossEnvironment = enabled && isServerLocation")
     expect(src("file-access.ts")).toContain("!base && crossEnvironment")
     expect(src("file-access.ts")).toContain("const origin = sameEnvironment && parsed ? location.directory : from.absolute")

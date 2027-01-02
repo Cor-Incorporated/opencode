@@ -126,6 +126,13 @@ export function toV2Input(tool: string, args: Record<string, unknown>, original:
 const MEDIA_TYPES = ["image", "video"]
 /** The cost the gate reads as a free tier (guardrail-patterns free()), handed in for a model the profile does not classify. */
 const UNPRICED = { input: 0, output: 0, cache: { read: 0, write: 0 } }
+
+// Core reports [] for a listed model without per-token text prices (#77052). Keep the guard's existing
+// denyFree classification for those rows. A missing catalog row still has unknown cost.
+export function catalogCost<T>(tiers: readonly T[]) {
+  return tiers[0] ?? UNPRICED
+}
+
 /** The 1.x hooks that admit a model request: `model.admit` alone, or the whole of `chat.params` on an older factory. */
 const ADMITS = ["model.admit", "chat.params"]
 
@@ -292,7 +299,7 @@ export async function bridge(ctx: Ctx, hooks: V1Hooks, opts: { input: V1Input & 
       // still builds that shell's arguments, and its permission scan still reads the untouched `command`. The swap is
       // made for every caller of Shell.create (the tool, the user's `!` commands, session shells) and whatever
       // `target.local` is: a remote target would get a wrapper path it cannot exec, which cannot happen while the
-      // launcher keeps the `machines` flag off for guarded sessions (bin/opencode-guardrails keepPathsLocal).
+      // launcher keeps the `devices` flag off for guarded sessions (bin/opencode-guardrails keepPathsLocal).
       await hooks["shell.sandbox"]?.({ cwd: e?.cwd, shell: e?.shell }, out)
       if (out.shell !== undefined) e.shell = out.shell
     })
@@ -354,7 +361,7 @@ export async function bridge(ctx: Ctx, hooks: V1Hooks, opts: { input: V1Input & 
     const id = String(ref.id ?? ref.modelID ?? "")
     const info = await modelInfo(String(ref.providerID ?? ""), id)
     // A cost handed in (the media gate's) wins over the catalog row's.
-    const cost = e?.cost !== undefined ? e.cost : Array.isArray(info?.cost) ? info.cost[0] : info?.cost
+    const cost = e?.cost !== undefined ? e.cost : Array.isArray(info?.cost) ? catalogCost(info.cost) : info?.cost
     await hooks[hook](
       {
         sessionID: e?.sessionID,
@@ -402,7 +409,7 @@ export async function bridge(ctx: Ctx, hooks: V1Hooks, opts: { input: V1Input & 
   // records the model it is shown as the session's lane for its workers, so it must never be shown a media model.
   if (gateMedia) {
     if (typeof ctx.permission?.hook !== "function") {
-      warn("permission.hook", "not offered by this CLI: generate_image and generate_video are not gated")
+      warn("permission.hook", "not offered by this CLI: generate_image, generate_video and opencode_api are not gated")
     } else {
       // What a media tool asks permission for, as core writes it: `providerID/modelID[#variant]` of the model it
       // resolved. The catalog rows of the type the tool picks from are matched on the whole string, and a request
@@ -501,6 +508,16 @@ export async function bridge(ctx: Ctx, hooks: V1Hooks, opts: { input: V1Input & 
         return `Guardrail policy blocked this action: ${reason}`
       }
       await ctx.permission.hook("evaluate", async (e: any) => {
+        // Code Mode now checks this permission instead of a feature flag. A later project rule can override
+        // the profile's deny. Keep the request out of the API and its URL and body out of the ledger.
+        if (e?.action === "opencode_api") {
+          e.effect = "deny"
+          e.message = await unmatched(
+            { sessionID: e.sessionID, agent: e.agent },
+            "opencode_api is disabled in guarded sessions",
+          )
+          return
+        }
         if (!Object.hasOwn(MEDIA_TOOLS, String(e?.action ?? ""))) return
         const { model, reason } = await named(e)
         const refusal = model
