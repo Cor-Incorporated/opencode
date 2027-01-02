@@ -492,9 +492,11 @@ export type DeviceTransport = { type: "p2p"; route?: { path: "direct" | "relayed
 
 export type MachineRefusal = { type: "protocol-mismatch"; worker: number; server: number } | { type: "protocol-error" }
 
-export type DeviceSelfKeyResult = { id: string; serverPub: string; relays: Array<string> }
+export type DeviceSelfKeyResult = { id: string; serverPub: string; serverPeerId: string; relays: Array<string> }
 
-export type DevicePairResult = { id: string; code: string; expires: number }
+export type DevicePairResult = { id: string; code: string; expires: number; serverPub?: string | undefined }
+
+export type DevicePairJoinResult = { id: string; name: string; serverPub: string }
 
 export type DevicePairState = "pending" | "paired" | "cancelled" | "expired" | "policy"
 
@@ -5690,6 +5692,16 @@ export type ExperimentalPairCreateInput = {
 }
 
 export type ExperimentalPairCreateOutput = { data: DevicePairResult }["data"]
+
+export type ExperimentalPairJoinInput = {
+  readonly code: string
+  readonly key: string
+  readonly sig: string
+  readonly name?: string | undefined
+  readonly platform?: string | undefined
+}
+
+export type ExperimentalPairJoinOutput = { data: DevicePairJoinResult }["data"]
 
 export type ExperimentalPairCancelInput = { readonly id: string }
 

@@ -87,15 +87,44 @@ export const PairPayload = Schema.Struct({
 }).annotate({ identifier: "Device.PairPayload" })
 export type PairPayload = typeof PairPayload.Type
 
+const PublicKeyHex = Schema.String.check(Schema.isPattern(/^[0-9a-f]{64}$/))
+
 /** Response body for `POST /api/experimental/pair`. */
 export const PairResult = Schema.Struct({
   id: Schema.String,
   code: Schema.String,
   expires: Schema.Int.annotate({ description: "When the pairing code expires, in milliseconds since the Unix epoch." }),
+  /** Server's 32-byte Ed25519 public key encoded as 64-character lowercase hex, when available. */
+  serverPub: Schema.optional(PublicKeyHex),
 }).annotate({ identifier: "Device.PairResult" })
 export type PairResult = typeof PairResult.Type
+const SignatureHex = Schema.String.check(Schema.isPattern(/^[0-9a-f]{128}$/))
 
-const PublicKeyHex = Schema.String.check(Schema.isPattern(/^[0-9a-f]{64}$/))
+/** Request body for `POST /api/experimental/pair/join`: enroll a worker directly using a pairing code. */
+export const PairJoinPayload = Schema.Struct({
+  /** Single-use 22-character pairing token. */
+  code: Schema.String,
+  /** Worker's 32-byte Ed25519 public key encoded as 64-character lowercase hex. */
+  key: PublicKeyHex,
+  /** Ed25519 signature (128-character lowercase hex) by `key` over `"opencode-link-direct.v1.pair-join\0" || code`. */
+  sig: SignatureHex,
+  /** Optional proposed worker name (ignored when the pairing invitation has a pre-assigned worker name). */
+  name: optional(Schema.String),
+  /** Optional platform string (for example `darwin/arm64` or `linux/x64`). */
+  platform: optional(Schema.String),
+}).annotate({ identifier: "Device.PairJoinPayload" })
+export type PairJoinPayload = typeof PairJoinPayload.Type
+
+/** Response body for `POST /api/experimental/pair/join`. */
+export const PairJoinResult = Schema.Struct({
+  /** Enrolled device ID. */
+  id: Schema.String,
+  /** Assigned worker machine name. */
+  name: Schema.String,
+  /** Server's 32-byte Ed25519 public key encoded as 64-character lowercase hex. */
+  serverPub: PublicKeyHex,
+}).annotate({ identifier: "Device.PairJoinResult" })
+export type PairJoinResult = typeof PairJoinResult.Type
 
 /** Request body for `PUT /api/experimental/device/self/key`. */
 export const RegisterSelfKeyPayload = Schema.Struct({
@@ -114,6 +143,8 @@ export const SelfKeyResult = Schema.Struct({
   id: Schema.String,
   /** Server's 32-byte Ed25519 public key encoded as 64-character lowercase hex. */
   serverPub: PublicKeyHex,
+  /** Server's 32-byte hashed blood-p2p v2 peer ID encoded as 64-character lowercase hex. */
+  serverPeerId: PublicKeyHex,
   /** Active P2P relay WebSocket URLs this server listens on. */
   relays: Schema.Array(Schema.String),
 }).annotate({ identifier: "Device.SelfKeyResult" })

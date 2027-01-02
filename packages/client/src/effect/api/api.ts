@@ -2867,6 +2867,7 @@ export type ExperimentalDeviceSelfKeyInput = {
 export type ExperimentalDeviceSelfKeyOutput = {
   readonly id: string
   readonly serverPub: string
+  readonly serverPeerId: string
   readonly relays: ReadonlyArray<string>
 }
 export type ExperimentalDeviceSelfKeyOperation<E = never> = (
@@ -2877,10 +2878,27 @@ export type ExperimentalPairCreateInput = {
   readonly name?: string | undefined
   readonly workerOnly?: boolean | undefined
 }
-export type ExperimentalPairCreateOutput = { readonly id: string; readonly code: string; readonly expires: number }
+export type ExperimentalPairCreateOutput = {
+  readonly id: string
+  readonly code: string
+  readonly expires: number
+  readonly serverPub?: string | undefined
+}
 export type ExperimentalPairCreateOperation<E = never> = (
   input?: ExperimentalPairCreateInput,
 ) => Effect.Effect<ExperimentalPairCreateOutput, E>
+
+export type ExperimentalPairJoinInput = {
+  readonly code: string
+  readonly key: string
+  readonly sig: string
+  readonly name?: string | undefined
+  readonly platform?: string | undefined
+}
+export type ExperimentalPairJoinOutput = { readonly id: string; readonly name: string; readonly serverPub: string }
+export type ExperimentalPairJoinOperation<E = never> = (
+  input: ExperimentalPairJoinInput,
+) => Effect.Effect<ExperimentalPairJoinOutput, E>
 
 export type ExperimentalPairCancelInput = { readonly id: string }
 export type ExperimentalPairCancelOutput = void
@@ -3133,6 +3151,7 @@ export interface ExperimentalApi<E = never> {
   }
   readonly pair: {
     readonly create: ExperimentalPairCreateOperation<E>
+    readonly join: ExperimentalPairJoinOperation<E>
     readonly cancel: ExperimentalPairCancelOperation<E>
     readonly status: ExperimentalPairStatusOperation<E>
   }
