@@ -239,12 +239,15 @@ export function createIntegrity(state: string, project: string, dir = integrityD
     }
   }
 
-  /** Removes the lock directory, looking again while Windows is still removing it. */
+  /** Removes the lock directory, retrying when Windows reports it is still in use. */
   function clear() {
     for (let attempt = 0; attempt < 10 && holderAge() !== undefined; attempt++) {
       try {
         rmSync(mutex, { recursive: true, force: true })
-      } catch {
+        // Another writer can already own a new directory at this path.
+        return
+      } catch (error) {
+        if (code(error) === "ENOENT") return
         // In use by the process that is looking at it; the next attempt looks again.
       }
       if (holderAge() !== undefined) pause(1)

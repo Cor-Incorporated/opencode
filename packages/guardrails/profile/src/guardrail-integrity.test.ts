@@ -13,7 +13,7 @@
  *
  * Run from packages/guardrails: bun test profile/src/guardrail-integrity.test.ts
  */
-import { describe, expect, test } from "bun:test"
+import { describe, expect, spyOn, test } from "bun:test"
 import { createHash } from "node:crypto"
 import {
   chmodSync,
@@ -514,6 +514,30 @@ describe("two writers at once", () => {
     expect(await f.ctx.read()).toMatchObject({ active_task_count: 1, read_count: 5 })
     expect(f.blocks("state.tampered")).toHaveLength(0)
     expect(readFileSync(f.record, "utf8")).toContain(sha256(readFileSync(f.state)))
+  })
+
+  test("releasing a lock leaves the next holder's directory intact", async () => {
+    const dir = project()
+    const state = path.join(dir, "state.json")
+    const mutex = `${state}.lock`
+    const integrity = createIntegrity(state, dir, dir)
+    const fs = await import("node:fs")
+    const remove = fs.rmSync
+    let acquired = false
+    // The next writer can take the lock as soon as the directory is removed.
+    const spy = spyOn(fs, "rmSync").mockImplementation((file, options) => {
+      remove(file, options)
+      if (file !== mutex || acquired) return
+      mkdirSync(mutex)
+      acquired = true
+    })
+    try {
+      integrity.locked(() => expect(existsSync(mutex)).toBe(true))
+      expect(acquired).toBe(true)
+      expect(existsSync(mutex)).toBe(true)
+    } finally {
+      spy.mockRestore()
+    }
   })
 
   // A writer in another process replaces the state, then the record. A reader in between must not report it.
